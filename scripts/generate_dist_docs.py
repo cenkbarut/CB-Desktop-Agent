@@ -1,13 +1,13 @@
 import os
 
-dist_dir = os.path.join("dist", "CB Desktop Agent v1.2.2")
+dist_dir = os.path.join("dist", "CB Desktop Agent v1.2.3")
 os.makedirs(dist_dir, exist_ok=True)
 
 files = {
     "VERSION.txt": """CB Desktop Agent
-Version: 1.2.2
-Build Number: 1.2.2.20261227
-Build Date: 2026-12-27
+Version: 1.2.3
+Build Number: 1.2.3.20261228
+Build Date: 2026-12-28
 Target Platform: Windows 10 (19041+) & Windows 11 x64
 Runtime: .NET 10.0 (Self-Contained win-x64)
 Developer: Cenk Barut
@@ -15,6 +15,16 @@ Developer: Cenk Barut
 
     "CHANGELOG.txt": """CB Desktop Agent — Changelog
 Developed by Cenk Barut
+
+[v1.2.3] — 2026-12-28
+Dinamik Dayanıklılık, Kesinti Hafızası, HTML5 Drag & Akıllı Kenar Koruması:
+- Dinamik bölüm tamamlama disiplini: Çok öğeli herhangi bir form, liste, kontrol paneli veya test sayfasında 'Next / Save & Next / İleri' düğmesine basmadan önce tüm görünür/aşağıdaki maddeleri tarayıp tamamlama kuralı eklendi (statik prompt cache'li, $0 ek maliyet).
+- Kesinti / Takeover hafıza koruması: Görev kullanıcı kontrol devri (Takeover), 'dur' iptali, döngü kırıcı veya duraklama ile kesildiğinde gezilen benzersiz ekranlar ve progress_note özetleri tasks.json, summary.md ve session.json içine kaydedilir; hemen ardından 'şu ana kadar ne yaptın?' sorulduğunda geçmiş ilerleme eksiksiz hatırlanır.
+- HTML5 / modern UI Drag-and-Drop motoru: DragAsync başlangıçta 8 px dragstart eşiği, mesafeye göre 10-18 kademeli ara hareket ve hedef üstü drop yerleşimi ile Chromium/React/SortableJS/Explorer sürükle-bırak işlemlerini güvenilir kılar.
+- Akıllı koordinat kenar koruması: scroll/move/drag kenar dışına taşan koordinatları güvenli alana çeker; click off-by-one kenar yuvarlamalarını (<=16 px) tolere ederken aşırı hatalı tıklamaları yine engeller.
+- Sekme değişimine dayanıklı focus_window: Tarayıcıda yeni sekme açılıp başlık değiştiğinde bileşik başlık site/uygulama segmentinden ('| ...', '- Brave/- Chrome/- Edge/- VS Code') akıllı odaklama yapılır.
+- Güvenliği gevşetmeden çalışma alanı silme düzeltmesi: Shift+Delete, Dosya Gezgini, Gmail/Outlook, WhatsApp/Telegram/sosyal medya silmeleri %100 katı koruma altında kalırken, sıradan web/editör çalışma alanlarında metin/öğe silme yanlış kapsam engeline takılmaz.
+- Doğru ekran değişim logu: wait_for_screen_change artık yanıltıcı 'diff=%0,0' yerine gerçek değişim nedenini (window_change / diff / dhash_bits) raporlar.
 
 [v1.2.2] — 2026-12-27
 Çok Sayfalı Akış Sürekliliği, Türkçe Yönlendirme ve Hassas Döngü Düzeltmeleri:

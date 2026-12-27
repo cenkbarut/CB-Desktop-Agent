@@ -488,7 +488,7 @@ public sealed class ComputerUseEngine
                     if (!action.X.HasValue || !action.Y.HasValue)
                         return new ActionExecutionResult { Success = false, Message = "Missing x/y coordinates for click." };
 
-                    var (sx, sy) = _input.MapImageToScreen(action.X.Value, action.Y.Value, snapshot, action.SourceImageWidth, action.SourceImageHeight);
+                    var (sx, sy) = _input.MapImageToScreen(action.X.Value, action.Y.Value, snapshot, action.SourceImageWidth, action.SourceImageHeight, edgeTolerancePx: 16);
                     if (uiaSnap.FoundBounds && double.Hypot(uiaSnap.Cx - sx, uiaSnap.Cy - sy) <= 220)
                     {
                         sx = uiaSnap.Cx;
@@ -509,7 +509,7 @@ public sealed class ComputerUseEngine
                 {
                     if (!action.X.HasValue || !action.Y.HasValue)
                         return new ActionExecutionResult { Success = false, Message = "Missing x/y for move." };
-                    var (sx, sy) = _input.MapImageToScreen(action.X.Value, action.Y.Value, snapshot, action.SourceImageWidth, action.SourceImageHeight);
+                    var (sx, sy) = _input.MapImageToScreen(action.X.Value, action.Y.Value, snapshot, action.SourceImageWidth, action.SourceImageHeight, clampToBounds: true);
                     await _input.MoveMouseAsync(sx, sy, speed, ct).ConfigureAwait(false);
                     return new ActionExecutionResult { Success = true, LayerUsed = ActionExecutionLayer.NativeSendInput, Message = $"Moved cursor to ({sx},{sy})." };
                 }
@@ -518,8 +518,8 @@ public sealed class ComputerUseEngine
                 {
                     if (!action.X.HasValue || !action.Y.HasValue || !action.EndX.HasValue || !action.EndY.HasValue)
                         return new ActionExecutionResult { Success = false, Message = "Missing coordinates for drag." };
-                    var (s1x, s1y) = _input.MapImageToScreen(action.X.Value, action.Y.Value, snapshot, action.SourceImageWidth, action.SourceImageHeight);
-                    var (s2x, s2y) = _input.MapImageToScreen(action.EndX.Value, action.EndY.Value, snapshot, action.SourceImageWidth, action.SourceImageHeight);
+                    var (s1x, s1y) = _input.MapImageToScreen(action.X.Value, action.Y.Value, snapshot, action.SourceImageWidth, action.SourceImageHeight, clampToBounds: true);
+                    var (s2x, s2y) = _input.MapImageToScreen(action.EndX.Value, action.EndY.Value, snapshot, action.SourceImageWidth, action.SourceImageHeight, clampToBounds: true);
                     using (EnterOverlayClickThrough())
                     {
                         await _input.DragAsync(s1x, s1y, s2x, s2y, speed, ct).ConfigureAwait(false);
@@ -534,7 +534,7 @@ public sealed class ComputerUseEngine
                     {
                         if (action.X.HasValue && action.Y.HasValue)
                         {
-                            var (sx, sy) = _input.MapImageToScreen(action.X.Value, action.Y.Value, snapshot, action.SourceImageWidth, action.SourceImageHeight);
+                            var (sx, sy) = _input.MapImageToScreen(action.X.Value, action.Y.Value, snapshot, action.SourceImageWidth, action.SourceImageHeight, clampToBounds: true);
                             await _input.MoveMouseAsync(sx, sy, speed, ct, turboMode).ConfigureAwait(false);
                         }
                         else
@@ -599,7 +599,7 @@ public sealed class ComputerUseEngine
                         };
                     if (action.X.HasValue && action.Y.HasValue)
                     {
-                        var (sx, sy) = _input.MapImageToScreen(action.X.Value, action.Y.Value, snapshot, action.SourceImageWidth, action.SourceImageHeight);
+                        var (sx, sy) = _input.MapImageToScreen(action.X.Value, action.Y.Value, snapshot, action.SourceImageWidth, action.SourceImageHeight, clampToBounds: true);
                         await _input.MoveMouseAsync(sx, sy, speed, ct).ConfigureAwait(false);
                     }
                     else
@@ -989,11 +989,26 @@ public sealed class ComputerUseEngine
                         var probe = await _screen.CaptureNowAsync(includeOcr: false, ct: ct).ConfigureAwait(false);
                         if (probe != null && (baseline != null && ScreenCaptureEngine.HasChanged(baseline, probe, []) || (baselineHwnd != IntPtr.Zero && probe.ActiveWindowHandle != baselineHwnd)))
                         {
+                            bool windowChanged = (baselineHwnd != IntPtr.Zero && probe.ActiveWindowHandle != baselineHwnd) ||
+                                (baseline != null && !string.Equals(baseline.ActiveWindowTitle, probe.ActiveWindowTitle, StringComparison.Ordinal));
+                            double effectiveDiff = probe.ChangeRatioFromPrevious;
+                            if (baseline?.Thumbnail is { Length: > 0 } bt && probe.Thumbnail is { Length: > 0 } pt && bt.Length == pt.Length)
+                            {
+                                int changedCells = 0;
+                                for (int idx = 0; idx < bt.Length; idx++)
+                                    if (Math.Abs(bt[idx] - pt[idx]) > 14) changedCells++;
+                                effectiveDiff = Math.Max(effectiveDiff, (double)changedCells / bt.Length);
+                            }
+                            string reason = windowChanged
+                                ? "reason=window_change"
+                                : (effectiveDiff >= 0.005
+                                    ? $"diff={effectiveDiff:P1}"
+                                    : $"dhash_bits={System.Numerics.BitOperations.PopCount((baseline?.PerceptualHash ?? 0) ^ probe.PerceptualHash)}");
                             return new ActionExecutionResult
                             {
                                 Success = true,
                                 LayerUsed = ActionExecutionLayer.LocalSystemCommand,
-                                Message = $"Screen change detected after {startSw.ElapsedMilliseconds}ms (diff={probe.ChangeRatioFromPrevious:P1}, win='{probe.ActiveWindowTitle}')."
+                                Message = $"Screen change detected after {startSw.ElapsedMilliseconds}ms ({reason}, win='{probe.ActiveWindowTitle}')."
                             };
                         }
                     }

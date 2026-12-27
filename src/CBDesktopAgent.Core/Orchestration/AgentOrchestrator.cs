@@ -1131,7 +1131,8 @@ public sealed class AgentOrchestrator : IDisposable
         catch (OperationCanceledException)
         {
             history.Succeeded = false;
-            history.StatusSummary = "Görev iptal edildi veya değiştirildi.";
+            if (string.IsNullOrWhiteSpace(history.StatusSummary))
+                history.StatusSummary = "Görev iptal edildi veya değiştirildi.";
             return history;
         }
         catch (Exception ex)
@@ -1281,11 +1282,14 @@ public sealed class AgentOrchestrator : IDisposable
         string originalGoal = userCommand;
         var steeringHistory = new List<string>();
         var taskNotes = new List<string>();
+        var visitedContexts = new List<string>();
         var recentCoreSignatures = new Queue<string>();
         var tried = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var approvedCategoriesForTask = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         bool verificationPending = false;
         int successfulStepsInTask = 0;
+        int lastStepReached = 0;
+        bool recordedSessionSummary = false;
         bool lastBatchHadHardError = false;
         int consecutiveFailures = 0;
         int consecutiveNoEffect = 0;
@@ -1326,6 +1330,36 @@ public sealed class AgentOrchestrator : IDisposable
                 taskNotes.RemoveAt(0);
         }
 
+        void RecordVisitedContext(string? windowTitle)
+        {
+            var label = CleanWindowContextLabel(windowTitle);
+            if (string.IsNullOrEmpty(label)) return;
+            if (visitedContexts.Count > 0 && string.Equals(visitedContexts[^1], label, StringComparison.OrdinalIgnoreCase))
+                return;
+            if (!visitedContexts.Contains(label, StringComparer.OrdinalIgnoreCase))
+            {
+                visitedContexts.Add(label);
+                while (visitedContexts.Count > 14)
+                    visitedContexts.RemoveAt(0);
+            }
+        }
+
+        void RecordInterruptedSummary(string baseReason, bool emitToUi)
+        {
+            var summary = BuildInterruptedProgressSummary(baseReason, lastStepReached, taskNotes, visitedContexts);
+            history.StatusSummary = summary;
+            if (!recordedSessionSummary)
+            {
+                recordedSessionSummary = true;
+                _memory.AddSessionTurn("assistant", summary);
+            }
+            if (emitToUi)
+                AssistantStreamUpdated?.Invoke(summary, true);
+        }
+
+        if (currentSnap != null)
+            RecordVisitedContext(currentSnap.ActiveWindowTitle);
+
         void ResetChainForFreshContext()
         {
             prevResponseId = null;
@@ -1341,9 +1375,12 @@ public sealed class AgentOrchestrator : IDisposable
         if (turboMode)
             AssistantStreamUpdated?.Invoke("⚡ Hızlı Mod aktif...", true);
 
+        try
+        {
         for (int step = 1; !ct.IsCancellationRequested; step++)
         {
             ct.ThrowIfCancellationRequested();
+            lastStepReached = step;
             if (!_settings.ScreenTrackingEnabled || !_settings.ComputerControlEnabled)
             {
                 history.StatusSummary = "Kontrol veya ekran takibi kapalı.";
@@ -1351,12 +1388,11 @@ public sealed class AgentOrchestrator : IDisposable
             }
             if (!continuousLoop && (stepsWithoutRealProgress >= StagnationCheckpointSteps || step > NonContinuousMaxStepCeiling))
             {
-                var notesSummary = taskNotes.Count > 0 ? $" Son durum: {taskNotes[^1]}" : string.Empty;
                 history.Succeeded = false;
-                history.StatusSummary = stepsWithoutRealProgress >= StagnationCheckpointSteps
-                    ? $"Son {StagnationCheckpointSteps} adımda belirgin ilerleme görülmediği için görev duraklatıldı.{notesSummary} Devam etmemi istersen söylemen yeterli."
-                    : $"Görev {NonContinuousMaxStepCeiling} adım güvenlik sınırına ulaştığı için kontrol amaçlı duraklatıldı.{notesSummary} Devam etmemi istersen söylemen yeterli.";
-                AssistantStreamUpdated?.Invoke(history.StatusSummary, true);
+                var pauseReason = stepsWithoutRealProgress >= StagnationCheckpointSteps
+                    ? $"Son {StagnationCheckpointSteps} adımda belirgin ilerleme görülmediği için görev duraklatıldı."
+                    : $"Görev {NonContinuousMaxStepCeiling} adım güvenlik sınırına ulaştığı için kontrol amaçlı duraklatıldı.";
+                RecordInterruptedSummary($"{pauseReason} Devam etmemi istersen söylemen yeterli.", emitToUi: true);
                 LogDiag($"[Guard] Checkpoint reached at step {step} (stagnation={stepsWithoutRealProgress}).");
                 return;
             }
@@ -1374,6 +1410,7 @@ public sealed class AgentOrchestrator : IDisposable
                 AssistantStreamUpdated?.Invoke(history.StatusSummary, true);
                 return;
             }
+            RecordVisitedContext(currentSnap.ActiveWindowTitle);
 
             // Smart Compaction: reset Responses chain every 12 steps (or when context grows > 24k tokens)
             // while carrying forward MASTER GOAL + TASK_SCRATCHPAD so working memory is NEVER lost!
@@ -1635,6 +1672,7 @@ public sealed class AgentOrchestrator : IDisposable
                         ? $"İşlem tam doğrulanamadı: {turn.CompletionSummary}"
                         : (turn.AssistantText.Length > 0 ? turn.AssistantText : "Sonuç doğrulanamadı."));
                 AssistantStreamUpdated?.Invoke(history.StatusSummary, true);
+                recordedSessionSummary = true;
                 _memory.AddSessionTurn("assistant", history.StatusSummary);
                 if (history.Succeeded && history.StepsExecuted.Count > 0 && history.StepsExecuted.All(s => !s.Contains("ERR")))
                 {
@@ -1687,10 +1725,8 @@ public sealed class AgentOrchestrator : IDisposable
                 LogDiag($"[Loop Breaker] Step {step}: A<->B ping-pong cycle detected (#{pingPongWarnings}).");
                 if (pingPongWarnings >= 2)
                 {
-                    var notesHint = taskNotes.Count > 0 ? $" İlerleme: {taskNotes[^1]}" : string.Empty;
                     history.Succeeded = false;
-                    history.StatusSummary = $"Aynı adımlar arasında döngü algılandığı için işlem durduruldu.{notesHint}";
-                    AssistantStreamUpdated?.Invoke(history.StatusSummary, true);
+                    RecordInterruptedSummary("Aynı adımlar arasında döngü algılandığı için işlem durduruldu.", emitToUi: true);
                     return;
                 }
                 recentCoreSignatures.Clear();
@@ -1770,7 +1806,7 @@ public sealed class AgentOrchestrator : IDisposable
                 if (!resumed)
                 {
                     history.Succeeded = false;
-                    history.StatusSummary = "Kullanıcı kontrolü devraldı; görev duraklatıldı.";
+                    RecordInterruptedSummary("Kullanıcı kontrolü devraldı; görev duraklatıldı.", emitToUi: false);
                     return;
                 }
 
@@ -1851,6 +1887,7 @@ public sealed class AgentOrchestrator : IDisposable
                 {
                     currentSnap = freshSnap;
                     hasFreshSnapFromVerify = true;
+                    RecordVisitedContext(freshSnap.ActiveWindowTitle);
                 }
                 obstacleNote = "FOCUS_SHIFTED: The active window changed before the remaining actions ran. Inspect the new ACTIVE WINDOW / OPEN WINDOWS and continue cleanly (use focus_window if you need another window).";
             }
@@ -1863,6 +1900,7 @@ public sealed class AgentOrchestrator : IDisposable
                 {
                     currentSnap = verifySnap;
                     hasFreshSnapFromVerify = true;
+                    RecordVisitedContext(verifySnap.ActiveWindowTitle);
                     bool screenUnchanged = verifySnap.PerceptualHash == preHash && verifySnap.ActiveWindowHandle == preHwnd &&
                         before.ActiveWindowTitle == verifySnap.ActiveWindowTitle &&
                         !before.IsRegionalCrop && !ScreenCaptureEngine.HasChanged(before, verifySnap, turn.PlannedActions);
@@ -1973,6 +2011,17 @@ public sealed class AgentOrchestrator : IDisposable
         }
 
         ct.ThrowIfCancellationRequested();
+        }
+        finally
+        {
+            if (!recordedSessionSummary && lastStepReached > 0 && (taskNotes.Count > 0 || visitedContexts.Count > 0))
+            {
+                string fallbackReason = !string.IsNullOrWhiteSpace(history.StatusSummary)
+                    ? history.StatusSummary
+                    : (ct.IsCancellationRequested ? "Görev kullanıcı tarafından durduruldu." : "Görev ara durumda sonlandı.");
+                RecordInterruptedSummary(fallbackReason, emitToUi: false);
+            }
+        }
     }
 
     private async Task HandleRealtimeToolCallAsync(RealtimeToolInvocation inv)
@@ -2206,6 +2255,7 @@ public sealed class AgentOrchestrator : IDisposable
         - For reading, creating, appending, or editing local text/report/code/HTML/CSV/MD files on Desktop/Documents/Downloads, ALWAYS prefer list_directory, read_text_file, and write_text_file (with open_after=true if the user wants to view the updated file in VS Code/editor)—1 instant 0ms step instead of 20 slow GUI scrolls or Ctrl+F searches!
         - When extracting long email/page content, you may select/copy + read_clipboard in 1 turn instead of scrolling many times.
         - On multi-item tasks (e.g., reading several emails/pages then writing a report), ALWAYS pass a concise progress_note in execute_desktop_actions capturing the key facts you already extracted so your working memory stays 100% intact across turns!
+        - SECTION COMPLETENESS RULE: On any multi-item page, form, checklist, wizard, or practice suite, BEFORE clicking a page-advance button ('Next', 'Save & Next', 'Continue', 'İleri', 'Sonraki'), scroll through the ENTIRE current view/section and complete every actionable unfinished item shown (check any visible progress bar/counter or 'To do' markers first). Only skip a genuinely non-GUI item (e.g. external code/DevTools-only task), record why in progress_note, and then advance.
         - LIVE STATUS RULE: Set a brief 3-6 word user-language description on the first action of each turn (e.g. 'Gmail açılıyor', 'Rapor dosyası güncelleniyor' in Turkish or matching the user's language) so the compact live step strip stays clear.
         - Use copy_latest_download when copying a freshly downloaded file to Desktop/Documents. Use regional zoom only for tiny illegible controls.
         Verify the requested state (exact file/folder name, field value, player state or game turn). Never toggle twice blindly. If one method fails, DO NOT give up or blame Windows—persistently try 2–3 distinct in-scope alternative methods before reporting a blocker. Wait locally for external changes. Escalate only after distinct physical failures. Stop at OS UAC/admin denial or user denial.
@@ -2269,6 +2319,45 @@ public sealed class AgentOrchestrator : IDisposable
             "wait" or "wait_for_screen_change" => turkish ? "Ekran güncellenmesi bekleniyor" : "Waiting for screen update",
             _ => turkish ? "İşlem yürütülüyor" : "Executing action"
         };
+    }
+
+    internal static string CleanWindowContextLabel(string? windowTitle)
+    {
+        if (string.IsNullOrWhiteSpace(windowTitle)) return string.Empty;
+        var clean = windowTitle.Trim();
+        clean = Regex.Replace(clean, @"(?i)\s[-—–]\s(?:Brave|Google Chrome|Microsoft Edge|Mozilla Firefox|Opera|Vivaldi)\s*$", "").Trim();
+        if (clean.Length > 48) clean = clean[..48].TrimEnd() + "…";
+        return clean;
+    }
+
+    internal static string BuildInterruptedProgressSummary(
+        string reason,
+        int stepCount,
+        IReadOnlyList<string> taskNotes,
+        IReadOnlyList<string> visitedContexts)
+    {
+        var sb = new StringBuilder();
+        var baseReason = (reason ?? string.Empty).Trim();
+        if (baseReason.Length == 0) baseReason = "Görev duraklatıldı.";
+        sb.Append(baseReason);
+        if (stepCount > 0)
+            sb.Append($" ({stepCount} adım)");
+
+        if (visitedContexts is { Count: > 0 })
+        {
+            var shown = visitedContexts.TakeLast(8).ToList();
+            string prefix = visitedContexts.Count > shown.Count ? "… → " : string.Empty;
+            sb.Append($" | Gezilen ekranlar ({visitedContexts.Count}): {prefix}{string.Join(" → ", shown)}");
+        }
+
+        if (taskNotes is { Count: > 0 })
+        {
+            var notes = taskNotes.TakeLast(2).Select(n => n.Length > 110 ? n[..110] + "…" : n);
+            sb.Append($" | İlerleme: {string.Join("; ", notes)}");
+        }
+
+        var result = sb.ToString();
+        return result.Length <= 560 ? result : result[..557] + "...";
     }
 
     internal static string ComputeNormalizedCoreSignature(IReadOnlyList<DesktopAction> actions)

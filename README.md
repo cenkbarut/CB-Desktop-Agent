@@ -1,9 +1,17 @@
-# CB Desktop Agent v1.2.2
+# CB Desktop Agent v1.2.3
 
 **Developed by Cenk Barut**  
 Target Platform: Windows 10 (Build 19041+) & Windows 11 x64 (.NET 10 / WPF)
 
 Modern, multilingual, economical, adaptive Windows AI Computer Use Agent powered by your own OpenAI API key (BYOK), with **text-only animated streaming responses** (AI voice output / TTS permanently disabled).
+
+## What's New in v1.2.3
+
+- **Dynamic Section Completeness Discipline:** Before advancing multi-item pages, forms, checklists, or practice suites (`Next`, `Save & Next`, `Continue`, `İleri`), the agent scans the entire active view and completes all actionable unfinished items first, logging only genuinely non-GUI skips in `progress_note` (\$0 extra cached cost).
+- **Interrupted Task Progress Memory:** Unique visited window/page contexts and accumulated `progress_note` milestones are automatically persisted into `tasks.json`, `summary.md`, and `session.json` even when a long run ends via User Takeover, `"dur"` cancellation, loop breaker, or stagnation pause — so follow-up `"what did you do so far?"` questions recall the entire run accurately.
+- **HTML5 & Modern UI Drag-and-Drop Engine:** `DragAsync` now emits an 8 px `dragstart` threshold nudge followed by 10–18 smoothly blended waypoints and a 70 ms drop-zone settle so Chromium, React DnD, SortableJS, Kanban boards, and Windows Explorer recognize drags reliably.
+- **Boundary-Safe Coordinate Clamping & Tab-Resilient `focus_window`:** `scroll`, `move`, and `drag` safely clamp edge-boundary coordinates (`click` tolerates <=16 px off-by-one rounding while still guarding wild coordinates); `focus_window` falls back across compound site segments and inferred browser/editor suffixes (`- Brave`, `- Chrome`, `- Edge`, `- Visual Studio Code`) if a tab title changes.
+- **Workspace Editing Delete Polish & Accurate Change Telemetry:** Preserves 100% strict confirmation/blocking for `Shift+Delete`, permanent deletes, File Explorer, email, messaging, social, and AI apps while avoiding false `delete_selection`/item-edit blocks inside non-sensitive web/editor workspaces; `wait_for_screen_change` logs true change causes (`reason=window_change` / `diff` / `dhash_bits`).
 
 ## What's New in v1.2.2
 

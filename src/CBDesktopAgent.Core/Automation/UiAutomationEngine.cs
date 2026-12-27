@@ -408,8 +408,26 @@ public sealed class UiAutomationEngine
             return new[] { "steam", "steamwebhelper" };
         if (lower.Contains("chrome") || lower.Contains("tarayıcı") || lower.Contains("google"))
             return new[] { "chrome", "google chrome" };
+        if (lower.Contains("brave"))
+            return new[] { "brave", "brave browser" };
+        if (lower.Contains("firefox"))
+            return new[] { "firefox", "mozilla firefox" };
+        if (lower.Contains("opera"))
+            return new[] { "opera" };
+        if (lower.Contains("vivaldi"))
+            return new[] { "vivaldi" };
         if (lower.Contains("edge"))
             return new[] { "msedge", "microsoft edge" };
+        if (lower.Contains("telegram"))
+            return new[] { "telegram" };
+        if (lower.Contains("discord"))
+            return new[] { "discord" };
+        if (lower.Contains("whatsapp"))
+            return new[] { "whatsapp" };
+        if (lower.Contains("spotify"))
+            return new[] { "spotify" };
+        if (lower.Contains("obsidian"))
+            return new[] { "obsidian" };
         if (lower.Contains("winrar") || lower is "zip" or "arşiv")
             return new[] { "winrar", ".zip", ".rar" };
         if (lower.Contains("paint"))
@@ -564,6 +582,44 @@ public sealed class UiAutomationEngine
         return (query, explicitProcHint);
     }
 
+    internal static string? InferAppHintFromWindowTitle(string query)
+    {
+        if (string.IsNullOrWhiteSpace(query)) return null;
+        var m = System.Text.RegularExpressions.Regex.Match(
+            query,
+            @"(?i)(?:\s[-—–]\s|\|)\s*(brave|google chrome|chrome|microsoft edge|edge|mozilla firefox|firefox|opera|vivaldi|visual studio code|notepad\+?\+?|not defteri|word|excel|powerpoint|obsidian|discord|slack|telegram|whatsapp|spotify)\s*$");
+        if (!m.Success) return null;
+        return m.Groups[1].Value.Trim().ToLowerInvariant() switch
+        {
+            "google chrome" or "chrome" => "chrome",
+            "brave" => "brave",
+            "microsoft edge" or "edge" => "msedge",
+            "mozilla firefox" or "firefox" => "firefox",
+            "opera" => "opera",
+            "vivaldi" => "vivaldi",
+            "visual studio code" => "code",
+            "notepad" or "not defteri" => "notepad",
+            "notepad++" => "notepad++",
+            "word" => "winword",
+            "excel" => "excel",
+            "powerpoint" => "powerpnt",
+            var other => other
+        };
+    }
+
+    internal static string[] ExtractCompoundTitleSegments(string query)
+    {
+        if (string.IsNullOrWhiteSpace(query)) return Array.Empty<string>();
+        var parts = query.Split(new[] { " | ", " — ", " – ", " - " }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (parts.Length <= 1) return Array.Empty<string>();
+        // Prefer secondary/trailing brand or site segments (e.g. "QA Playground" in "Switch Windows | QA Playground")
+        return parts.Skip(1)
+            .Select(p => p.TrimEnd('…', '.').Trim())
+            .Where(p => p.Length >= 5)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+    }
+
     private IntPtr FindWindowHandleByTitle(string titleContains)
     {
         if (string.IsNullOrWhiteSpace(titleContains)) return IntPtr.Zero;
@@ -573,10 +629,15 @@ public sealed class UiAutomationEngine
         var tokens = ExpandAppMatchTokens(query);
         if (!string.IsNullOrWhiteSpace(explicitProcHint))
             tokens = tokens.Concat(ExpandAppMatchTokens(explicitProcHint)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        var secondarySegments = ExtractCompoundTitleSegments(query);
+        var inferredProc = explicitProcHint ?? InferAppHintFromWindowTitle(query);
+        var inferredProcTokens = !string.IsNullOrWhiteSpace(inferredProc) ? ExpandAppMatchTokens(inferredProc) : Array.Empty<string>();
 
         // EnumWindows iterates in top-to-bottom Z-order, so the first matching non-shell window is the most recently used!
         IntPtr bestTitleMatch = IntPtr.Zero;
         IntPtr bestProcessMatch = IntPtr.Zero;
+        IntPtr bestSegmentMatch = IntPtr.Zero;
+        IntPtr bestInferredProcMatch = IntPtr.Zero;
 
         foreach (var (hwnd, title) in ListOpenWindows())
         {
@@ -609,9 +670,24 @@ public sealed class UiAutomationEngine
             {
                 bestProcessMatch = hwnd;
             }
+
+            if (bestSegmentMatch == IntPtr.Zero && secondarySegments.Length > 0 &&
+                secondarySegments.Any(seg => title.Contains(seg, StringComparison.OrdinalIgnoreCase)))
+            {
+                bestSegmentMatch = hwnd;
+            }
+
+            if (bestInferredProcMatch == IntPtr.Zero && !string.IsNullOrEmpty(proc) && inferredProcTokens.Length > 0 &&
+                inferredProcTokens.Any(t => proc.Equals(t, StringComparison.OrdinalIgnoreCase)))
+            {
+                bestInferredProcMatch = hwnd;
+            }
         }
 
-        return bestTitleMatch != IntPtr.Zero ? bestTitleMatch : bestProcessMatch;
+        if (bestTitleMatch != IntPtr.Zero) return bestTitleMatch;
+        if (bestProcessMatch != IntPtr.Zero) return bestProcessMatch;
+        if (bestSegmentMatch != IntPtr.Zero) return bestSegmentMatch;
+        return bestInferredProcMatch;
     }
 
     private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);

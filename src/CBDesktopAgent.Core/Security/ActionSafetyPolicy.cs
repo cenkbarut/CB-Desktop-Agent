@@ -304,12 +304,14 @@ public sealed class ActionSafetyPolicy
         bool isEditorOrWebWorkspace = isLocalEditorOrOffice || (!isFileManagerWindow && Match(title, @"(?i)(sheets|e-?tablo|excel|libreoffice|calc|word|docs|belge|notepad|not defteri|visual studio|vs code|code|chrome|edge|firefox|brave|opera|notion|canva|figma|photoshop|premiere|capcut|powerpoint|slayt|slides|obsidian|paint|wordpad)"));
         bool isPlainKeyboardDelete = action.Type == "hotkey" && keys is "del" or "delete";
         bool explicitNoDelete = Match(StripBenignGerundsAndPayloads(userCmd), @"\b(silme|don'?t\s+delete)\b");
+        bool interactiveMultiStepWorkspaceTask = isEditorOrWebWorkspace && !sensitiveField && !isFileManagerWindow && !explicitNoDelete &&
+            Asked(@"\b(tüm\s+(?:test\w*|görev\w*|alıştırma\w*|adım\w*)|all\s+(?:tests?|tasks?|exercises?)|düzenle\w*|edit\w*|tamamla\w*|form\w*|uygula\w*|test\s*et)\b");
         if (action.Type == "copy_latest_download" &&
             !Asked(@"\b(kaydet\w*|dışa|aktar\w*|taşı\w*|kopyala\w*|masaüstü\w*|desktop|belge\w*|documents|klasör\w*|export\w*|save\w*|copy|move|download\w*|indir\w*|pdf|excel|xlsx)\b"))
             return Deny("unrequested file copy");
-        if ((action.Type == "delete_selection" ||
+        if (((action.Type == "delete_selection" && (!isEditorOrWebWorkspace || sensitiveField || explicitNoDelete)) ||
              (isPlainKeyboardDelete && (!isEditorOrWebWorkspace || explicitNoDelete)) ||
-             control && Match(label, @"^(sil|delete|remove|löschen|supprimer|eliminar|удалить|删除|削除)\b")) &&
+             (control && Match(label, @"^(sil|delete|remove|löschen|supprimer|eliminar|удалить|删除|削除)\b") && !interactiveMultiStepWorkspaceTask)) &&
             !Asked(@"\b(sil|siler|silin|kaldır|delete|remove|löschen|supprimer|eliminar|удалить|删除|削除)\b"))
             return Deny("delete");
         if (control && Match(label, @"^(üzerine yaz|overwrite|replace|değiştir|move to|taşı)\b") &&

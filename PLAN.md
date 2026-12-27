@@ -128,3 +128,17 @@ Durum: **Uygulandı ve Doğrulandı**
 2. **Türkçe Fiil Ekleri & Onay Devamlılığı (`AdaptiveModelRouter.cs`, `AgentOrchestrator.cs`):** `tıkla\w*`, `doldur\w*`, `tüm testler\w*`, `dur diyene kadar` doğrudan masaüstü yoluna yönlenir; `"evet başla"` / `"izin veriyorum"` onayları önceki masaüstü isteğini ve `continuousLoop` niyetini devralır.
 3. **Kırpılmış Pencere Başlığı Eşleşmesi (`UiAutomationEngine.cs`):** `focus_window` sorgusundaki `…` / `...` kırpmaları ve `[proc]` etiketleri temizlenerek ilk denemede pencere odaklanır.
 4. **Hassas Ping-Pong İmzası & Token Tasarrufu (`AgentOrchestrator.cs`, `ComputerUseEngine.cs`):** `type_text` metni ve satır aralığı imzaya eklendi (ardışık PNG/TXT dosya yüklemeleri sahte döngü sayılmaz); `list_directory` 25 en güncel girişle sınırlandırıldı.
+
+---
+
+# CB Desktop Agent v1.2.3 — Dinamik Dayanıklılık, Kesinti Hafızası, HTML5 Drag & Kenar Koruması
+
+Tarih: 2026-12-28 | Geliştirici: Cenk Barut  
+Durum: **Uygulandı ve Doğrulandı**
+
+1. **Dinamik Bölüm Tamamlama Disiplini (`AgentOrchestrator.cs`):** Herhangi bir çok maddeli sayfa/form/panelde geçiş butonuna (`Next` / `Save & Next` / `İleri`) basmadan önce tüm bölümün kaydırılarak taranması ve tamamlanabilir tüm maddelerin bitirilmesi kuralı (statik cache'li, \$0 ek maliyet).
+2. **Kesinti / Takeover Hafıza Koruması (`AgentOrchestrator.cs`, `MemoryStore.cs`):** Gezilen benzersiz ekranlar ve `progress_note` özetleri Takeover/iptal/döngü/stagnation kesintilerinde `tasks.json`, `summary.md` ve `session.json` içine kaydedilir; takip rapor soruları geçmiş tüm ilerlemeyi hatırlar.
+3. **HTML5 & Modern UI Drag-and-Drop Motoru (`NativeInputEngine.cs`):** 8 px `dragstart` başlangıç hareketi + mesafeye göre 10–18 kademeli akıcı adım + hedef üstü 70 ms yerleşim ile web ve masaüstü sürükle-bırak güvenilirliği artırıldı.
+4. **Akıllı Koordinat Kenar Koruması (`NativeInputEngine.cs`, `ComputerUseEngine.cs`):** `scroll`/`move`/`drag` sınır dışı koordinatları güvenle clamp edilir; `click` <=16 px kenar yuvarlamalarını tolere ederken absürt koordinatları reddeder.
+5. **Sekme Değişimine Dayanıklı `focus_window` (`UiAutomationEngine.cs`):** Bileşik pencere başlık segmentleri (`| ...`) ve uygulama son ekleri (`- Brave`, `- Chrome`, `- Edge`, `- Visual Studio Code` vb.) üzerinden akıllı fallback.
+6. **Çalışma Alanı Silme Politikası & Doğru Değişim Logu (`ActionSafetyPolicy.cs`, `ComputerUseEngine.cs`):** `Shift+Delete`, Dosya Gezgini, e-posta, mesajlaşma ve sosyal medya silmeleri %100 katı koruma altında tutulurken, sıradan web/editör çalışma alanlarındaki metin/öğe silme yanlış kapsam engeline takılmaz; `wait_for_screen_change` gerçek değişim kaynağını loglar.

@@ -19,7 +19,7 @@ public sealed class NativeInputEngine
     private bool _rightButtonDown;
     private readonly object _stateLock = new();
 
-    public (int X, int Y) MapImageToScreen(int imageX, int imageY, ScreenSnapshot? snapshot, int? explicitImgW = null, int? explicitImgH = null)
+    public (int X, int Y) MapImageToScreen(int imageX, int imageY, ScreenSnapshot? snapshot, int? explicitImgW = null, int? explicitImgH = null, bool clampToBounds = false, int edgeTolerancePx = 0)
     {
         if (snapshot == null)
             return (imageX, imageY);
@@ -29,8 +29,25 @@ public sealed class NativeInputEngine
         if (srcW <= 0 || srcH <= 0)
             return (imageX, imageY);
 
-        if (imageX < 0 || imageY < 0 || imageX >= srcW || imageY >= srcH)
-            throw new ArgumentOutOfRangeException(nameof(imageX), "Point outside the source image.");
+        if (clampToBounds)
+        {
+            imageX = Math.Clamp(imageX, 0, srcW - 1);
+            imageY = Math.Clamp(imageY, 0, srcH - 1);
+        }
+        else if (imageX < 0 || imageY < 0 || imageX >= srcW || imageY >= srcH)
+        {
+            if (edgeTolerancePx > 0 &&
+                imageX >= -edgeTolerancePx && imageX < srcW + edgeTolerancePx &&
+                imageY >= -edgeTolerancePx && imageY < srcH + edgeTolerancePx)
+            {
+                imageX = Math.Clamp(imageX, 0, srcW - 1);
+                imageY = Math.Clamp(imageY, 0, srcH - 1);
+            }
+            else
+            {
+                throw new ArgumentOutOfRangeException(nameof(imageX), "Point outside the source image.");
+            }
+        }
         if (snapshot.IsRegionalCrop)
         {
             double sx = (double)imageX / srcW;
@@ -121,18 +138,73 @@ public sealed class NativeInputEngine
         }
     }
 
+    /// <summary>
+    /// Builds a reliable pointer trajectory for HTML5/Chromium/SortableJS/Explorer drag-and-drop:
+    /// 1) Initial threshold nudge (~8px toward target) to fire pointer/dragstart reliably,
+    /// 2) 10-18 smooth cubic-eased waypoints so dragenter/dragover fire over drop targets.
+    /// </summary>
+    internal static List<(int X, int Y)> BuildDragWaypoints(int startX, int startY, int endX, int endY)
+    {
+        var points = new List<(int X, int Y)>();
+        double dx = endX - startX;
+        double dy = endY - startY;
+        double dist = double.Hypot(dx, dy);
+        if (dist < 1.0)
+        {
+            points.Add((endX, endY));
+            return points;
+        }
+
+        // First waypoint crosses typical 5-8px HTML5/OS drag-initiation threshold
+        double nudgeDist = Math.Min(8.0, dist * 0.5);
+        int nudgeX = startX + (int)Math.Round((dx / dist) * nudgeDist);
+        int nudgeY = startY + (int)Math.Round((dy / dist) * nudgeDist);
+        if (nudgeX == startX && nudgeY == startY)
+        {
+            nudgeX = startX + Math.Sign(dx);
+            nudgeY = startY + Math.Sign(dy);
+        }
+        points.Add((nudgeX, nudgeY));
+
+        int steps = Math.Clamp((int)Math.Ceiling(dist / 28.0), 10, 18);
+        for (int i = 1; i <= steps; i++)
+        {
+            double t = (double)i / steps;
+            double ease = t < 0.5 ? 4.0 * t * t * t : 1.0 - Math.Pow(-2.0 * t + 2.0, 3.0) / 2.0;
+            // Blend linear + ease so every drag tick advances steadily across sortable/drop-zone boundaries
+            double progress = 0.65 * t + 0.35 * ease;
+            int px = i == steps ? endX : nudgeX + (int)Math.Round((endX - nudgeX) * progress);
+            int py = i == steps ? endY : nudgeY + (int)Math.Round((endY - nudgeY) * progress);
+            if (points[^1] != (px, py) || i == steps)
+                points.Add((px, py));
+        }
+
+        if (points[^1] != (endX, endY))
+            points.Add((endX, endY));
+        return points;
+    }
+
     public async Task DragAsync(int startX, int startY, int endX, int endY, MouseSpeedMode speed, CancellationToken ct)
     {
         await MoveMouseAsync(startX, startY, speed, ct).ConfigureAwait(false);
-        await Task.Delay(20, ct).ConfigureAwait(false);
+        await Task.Delay(25, ct).ConfigureAwait(false);
         lock (_stateLock) _leftButtonDown = true;
         SendMouseFlags(MOUSEEVENTF_LEFTDOWN);
-        await Task.Delay(30, ct).ConfigureAwait(false);
+        await Task.Delay(45, ct).ConfigureAwait(false);
 
         try
         {
-            await MoveMouseAsync(endX, endY, speed == MouseSpeedMode.Instant ? MouseSpeedMode.Fast : speed, ct).ConfigureAwait(false);
-            await Task.Delay(25, ct).ConfigureAwait(false);
+            var waypoints = BuildDragWaypoints(startX, startY, endX, endY);
+            for (int i = 0; i < waypoints.Count; i++)
+            {
+                ct.ThrowIfCancellationRequested();
+                SendMouseAbsoluteMove(waypoints[i].X, waypoints[i].Y);
+                if (i == 0 && waypoints.Count > 1)
+                    await Task.Delay(35, ct).ConfigureAwait(false); // Let dragstart activate cleanly
+                else if (i < waypoints.Count - 1)
+                    await Task.Delay(10, ct).ConfigureAwait(false);
+            }
+            await Task.Delay(70, ct).ConfigureAwait(false); // Let drop zone register dragover before mouseup
         }
         finally
         {

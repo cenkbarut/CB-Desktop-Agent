@@ -726,4 +726,257 @@ public sealed class V12ArchitectureTests : IDisposable
         Assert.Equal(41, turn);
         Assert.Contains("step-40", await File.ReadAllTextAsync(logFile));
     }
+
+    // ─── v1.2.3: Dynamic Resilience, Interrupted Progress Memory, HTML5 Drag, Clamping & Safe Workspace Editing ───
+
+    [Fact]
+    public void V123_MapImageToScreen_ClampsScrollAndEdgeRounding_WhileGuardingWildClicks()
+    {
+        var input = new NativeInputEngine();
+        var snap = new ScreenSnapshot { Width = 1920, Height = 1200, VirtualLeft = 0, VirtualTop = 0, VirtualWidth = 1920, VirtualHeight = 1200 };
+
+        // 1. Strict default preserves out-of-bounds exception for direct callers
+        Assert.Throws<ArgumentOutOfRangeException>(() => input.MapImageToScreen(1920, 600, snap));
+
+        // 2. clampToBounds=true (scroll / move / drag) never throws on edge or outside coordinates (fixes live S262 error!)
+        var clampedRight = input.MapImageToScreen(1955, 1240, snap, clampToBounds: true);
+        Assert.InRange(clampedRight.X, 0, 1920);
+        Assert.InRange(clampedRight.Y, 0, 1200);
+        var clampedNeg = input.MapImageToScreen(-30, -15, snap, clampToBounds: true);
+        Assert.Equal((0, 0), clampedNeg);
+
+        // 3. edgeTolerancePx=16 (clicks) gracefully handles off-by-one boundary rounding while rejecting wild coordinates
+        var edgeClick = input.MapImageToScreen(1920, 1200, snap, edgeTolerancePx: 16);
+        Assert.InRange(edgeClick.X, 1915, 1920);
+        Assert.InRange(edgeClick.Y, 1195, 1200);
+        Assert.Throws<ArgumentOutOfRangeException>(() => input.MapImageToScreen(2050, 600, snap, edgeTolerancePx: 16));
+        Assert.Throws<ArgumentOutOfRangeException>(() => input.MapImageToScreen(-50, 600, snap, edgeTolerancePx: 16));
+    }
+
+    [Fact]
+    public void V123_BuildDragWaypoints_ProducesHtml5DragStartNudgeAndSmoothSteps()
+    {
+        // Short vertical sortable drag (exact real coordinates from live run S239)
+        var shortDrag = NativeInputEngine.BuildDragWaypoints(692, 574, 692, 483);
+        Assert.True(shortDrag.Count >= 11, $"HTML5 drag needs >=11 intermediate steps to trigger dragstart/dragover, got {shortDrag.Count}.");
+        Assert.Equal((692, 566), shortDrag[0]); // 8px upward dragstart nudge
+        Assert.Equal((692, 483), shortDrag[^1]); // Exact landing on drop target
+
+        // Long horizontal kanban/slider drag
+        var longDrag = NativeInputEngine.BuildDragWaypoints(200, 400, 980, 400);
+        Assert.InRange(longDrag.Count, 12, 20);
+        Assert.Equal((208, 400), longDrag[0]); // 8px rightward dragstart nudge
+        Assert.Equal((980, 400), longDrag[^1]);
+        for (int i = 1; i < longDrag.Count; i++)
+            Assert.True(longDrag[i].X >= longDrag[i - 1].X, "Horizontal drag waypoints must progress monotonically.");
+
+        // Zero-distance edge case
+        var zero = NativeInputEngine.BuildDragWaypoints(500, 500, 500, 500);
+        Assert.Equal(new[] { (500, 500) }, zero);
+    }
+
+    [Fact]
+    public void V123_FocusWindowHelpers_InferAppSuffixAndCompoundBrandSegments()
+    {
+        Assert.Equal("brave", UiAutomationEngine.InferAppHintFromWindowTitle("Switch Windows and Tabs Practice | QA Playground - Brave"));
+        Assert.Equal("chrome", UiAutomationEngine.InferAppHintFromWindowTitle("Inbox (3) - Google Chrome"));
+        Assert.Equal("msedge", UiAutomationEngine.InferAppHintFromWindowTitle("Dashboard - Microsoft Edge"));
+        Assert.Equal("code", UiAutomationEngine.InferAppHintFromWindowTitle("AgentOrchestrator.cs - Visual Studio Code"));
+        Assert.Equal("excel", UiAutomationEngine.InferAppHintFromWindowTitle("Bütçe.xlsx - Excel"));
+        Assert.Null(UiAutomationEngine.InferAppHintFromWindowTitle("Sadece Notlar"));
+
+        // Truncated compound title preserves site/brand fallback segment when active tab changes (live run S228!)
+        var segs = UiAutomationEngine.ExtractCompoundTitleSegments("Switch Windows and Tabs Practice | QA Playground…");
+        Assert.Contains("QA Playground", segs);
+
+        var multiSegs = UiAutomationEngine.ExtractCompoundTitleSegments("Sprint Board — Linear — Brave");
+        Assert.Contains("Linear", multiSegs);
+        Assert.Contains("Brave", multiSegs);
+    }
+
+    [Fact]
+    public void V123_SafetyPolicy_AllowsWorkspaceEditingDelete_WhilePreservingStrictProtection()
+    {
+        var policy = new ActionSafetyPolicy();
+
+        // 1. delete_selection inside non-sensitive browser/editor workspace -> SafeAuto
+        var wsDeleteSel = policy.EvaluateAction(
+            new DesktopAction { Type = "delete_selection" },
+            activeWindowTitle: "Deep DOM Practice | QA Playground - Brave",
+            userTaskContext: "bu sayfadaki tüm test görevlerini adım adım yap",
+            activeProcessName: "brave");
+        Assert.Equal(ActionRiskLevel.SafeAuto, wsDeleteSel.Risk);
+
+        // 2. Clicking in-page "Delete" button inside non-sensitive web workspace during an interactive task -> SafeAuto
+        var wsDeleteBtn = policy.EvaluateAction(
+            new DesktopAction { Type = "click", TargetName = "Delete" },
+            activeWindowTitle: "Dynamic List Practice | QA Playground - Brave",
+            userTaskContext: "bu sayfadaki tüm test görevlerini örnek test verileriyle adım adım yap",
+            activeProcessName: "brave");
+        Assert.Equal(ActionRiskLevel.SafeAuto, wsDeleteBtn.Risk);
+
+        // 3. STILL BLOCKED in File Explorer, Gmail, WhatsApp, or when user says "silme"!
+        var explorerDel = policy.EvaluateAction(
+            new DesktopAction { Type = "delete_selection" },
+            activeWindowTitle: "Dosya Gezgini",
+            userTaskContext: "tüm görevleri kontrol et",
+            activeProcessName: "explorer");
+        Assert.Equal(ActionRiskLevel.Blocked, explorerDel.Risk);
+
+        var gmailDel = policy.EvaluateAction(
+            new DesktopAction { Type = "click", TargetName = "Delete" },
+            activeWindowTitle: "Gelen Kutusu - Gmail - Brave",
+            userTaskContext: "tüm görevleri düzenle",
+            activeProcessName: "brave");
+        Assert.Equal(ActionRiskLevel.Blocked, gmailDel.Risk);
+
+        var explicitNoDel = policy.EvaluateAction(
+            new DesktopAction { Type = "delete_selection" },
+            activeWindowTitle: "Notes - Brave",
+            userTaskContext: "formu düzenle ama hiçbir şeyi silme",
+            activeProcessName: "brave");
+        Assert.Equal(ActionRiskLevel.Blocked, explicitNoDel.Risk);
+
+        // 4. Shift+Delete STILL ALWAYS requires explicit confirmation even in a web workspace!
+        var permDel = policy.EvaluateAction(
+            new DesktopAction { Type = "hotkey", Keys = new() { "Shift", "Delete" } },
+            activeWindowTitle: "Deep DOM Practice | QA Playground - Brave",
+            userTaskContext: "bu sayfadaki tüm test görevlerini adım adım yap",
+            activeProcessName: "brave");
+        Assert.Equal(ActionRiskLevel.RequiresConfirmation, permDel.Risk);
+    }
+
+    [Fact]
+    public async Task V123_InterruptedTaskProgressMemory_PreservesContextAcrossTakeoverAndFollowUpReport()
+    {
+        var replay = new MockReplayHandler();
+        using var http = new HttpClient(replay) { Timeout = TimeSpan.FromSeconds(10) };
+        var settings = new AppSettings { MicrophoneEnabled = false, EnableLocalOcr = false, SaveDiagnosticLogs = false, DailyBudgetUsd = 5 };
+        var secrets = new DpapiSecretStore(_dir.FullName);
+        secrets.SaveApiKey("local-test-only");
+        using var memory = new MemoryStore(_dir.FullName);
+        using var budget = new CostBudgetTracker(settings, _dir.FullName);
+        var decisions = new DecisionsClient(http, settings, secrets, budget);
+        var fast = new LocalFastPathExecutor();
+        using var screen = new ScreenCaptureEngine(settings);
+        var input = new NativeInputEngine();
+        var uia = new UiAutomationEngine();
+        using var monitor = new UserTakeoverMonitor();
+        var safety = new ActionSafetyPolicy();
+        var responses = new ResponsesClient(http, settings, secrets, budget);
+        using var agent = new AgentOrchestrator(settings, secrets, screen, new(settings), input, uia, monitor,
+            new(settings, input, uia, screen, safety, new(), monitor), new(http, settings, secrets, budget),
+            new(settings, secrets, budget), decisions, responses, new(settings, fast, decisions, memory),
+            fast, memory, budget, safety, new());
+
+        static string SseCall(string id, string fnName, object args)
+        {
+            var evt = new
+            {
+                type = "response.completed",
+                response = new
+                {
+                    id,
+                    output = new object[]
+                    {
+                        new { type = "function_call", call_id = $"c_{id}", name = fnName, arguments = JsonSerializer.Serialize(args) }
+                    }
+                }
+            };
+            return "data: " + JsonSerializer.Serialize(evt) + "\n\n";
+        }
+
+        static string SseText(string id, string text)
+        {
+            var evt = new
+            {
+                type = "response.completed",
+                response = new
+                {
+                    id,
+                    output = new object[]
+                    {
+                        new { type = "message", content = new object[] { new { type = "output_text", text } } }
+                    }
+                }
+            };
+            return "data: " + JsonSerializer.Serialize(evt) + "\n\n";
+        }
+
+        var takeoverShown = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        agent.TakeoverPromptShown += s => takeoverShown.TrySetResult(s);
+
+        var outFile = Path.Combine(_dir.FullName, "progress_mem.txt");
+        int turn = 0;
+        string? followUpPromptSent = null;
+
+        replay.Reply = (body, ct) =>
+        {
+            if (body["questions"] != null)
+            {
+                var qText = body["input"]?.ToJsonString() ?? "";
+                bool isReportQuery = qText.Contains("raporla", StringComparison.OrdinalIgnoreCase);
+                return Task.FromResult(isReportQuery
+                    ? """{"answers":[{"name":"route_target","choice":"chat_only","confidence":0.95}]}"""
+                    : """{"answers":[{"name":"route_target","choice":"routine_desktop","confidence":0.99}]}""");
+            }
+
+            turn++;
+            if (turn == 1)
+            {
+                return Task.FromResult(SseCall("t1", "execute_desktop_actions", new
+                {
+                    progress_note = "Dialogs (%100) ve iFrame (%100) tamamlandı; Auth Flows aşamasına geçildi.",
+                    actions = new object[]
+                    {
+                        new { type = "write_text_file", app_or_path = outFile, text = "milestone-1", mode = "overwrite" }
+                    }
+                }));
+            }
+            if (turn == 2)
+            {
+                _ = Task.Run(async () =>
+                {
+                    for (int i = 0; i < 40; i++)
+                    {
+                        if (monitor.TriggerTakeoverForTest("mouse_move")) break;
+                        await Task.Delay(15);
+                    }
+                });
+                return Task.FromResult(SseCall("t2", "execute_desktop_actions", new
+                {
+                    actions = new object[] { new { type = "wait", wait_ms = 2500 } }
+                }));
+            }
+
+            // Turn 3: follow-up "şu ana kadar ne yaptın kısaca raporla" chat turn!
+            followUpPromptSent = body["input"]!.AsArray().Last()!["content"]![0]!["text"]!.GetValue<string>();
+            return Task.FromResult(SseText("t3", "Dialogs ve iFrame tamamlandı, ardından Auth Flows'ta durduruldu."));
+        };
+
+        var runningTask = agent.SubmitCommandAsync("Bu sayfadaki tüm test görevlerini adım adım yap, dur diyene kadar durma");
+        await takeoverShown.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await agent.SubmitCommandAsync("Kendim devam edeceğim", InputOrigin.Voice);
+        var interrupted = await runningTask.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.False(interrupted.Succeeded);
+        Assert.Contains("duraklatıldı", interrupted.StatusSummary);
+        Assert.Contains("Dialogs (%100)", interrupted.StatusSummary);
+
+        // Immediately ask what the agent did so far -> MUST receive full preserved progress in PREVIOUS_COMPLETED_TURNS!
+        var report = await agent.SubmitCommandAsync("şu ana kadar ne yaptın kısaca raporla?");
+        Assert.True(report.Succeeded);
+        Assert.NotNull(followUpPromptSent);
+        Assert.Contains("Dialogs (%100)", followUpPromptSent!);
+        Assert.Contains("Auth Flows", followUpPromptSent!);
+    }
+
+    [Fact]
+    public void V123_DesktopInstructions_EnforcesDynamicSectionCompletenessRule()
+    {
+        Assert.Contains("SECTION COMPLETENESS RULE", AgentOrchestrator.DesktopInstructions);
+        Assert.Contains("scroll through the ENTIRE current view/section", AgentOrchestrator.DesktopInstructions);
+        Assert.Contains("progress_note", AgentOrchestrator.DesktopInstructions);
+        Assert.DoesNotContain("randomly.online", AgentOrchestrator.DesktopInstructions, StringComparison.OrdinalIgnoreCase);
+    }
 }
