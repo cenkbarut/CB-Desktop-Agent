@@ -1,9 +1,16 @@
-# CB Desktop Agent v1.2.3
+# CB Desktop Agent v1.2.4
 
 **Developed by Cenk Barut**  
 Target Platform: Windows 10 (Build 19041+) & Windows 11 x64 (.NET 10 / WPF)
 
 Modern, multilingual, economical, adaptive Windows AI Computer Use Agent powered by your own OpenAI API key (BYOK), with **text-only animated streaming responses** (AI voice output / TTS permanently disabled).
+
+## What's New in v1.2.4
+
+- **Zero Double-Wait & Faster Early-Wake (`wait`):** Early-wake threshold lowered from `900 ms` to `350 ms` (probing at `160 ms`), redundant `160 ms` post-click settle eliminated (`0 ms`) whenever a batch already ended with `wait`/`wait_for_screen_change`, fresh wait probe snapshots reused (<140 ms), and normal click/key verify delays tightened (`95 ms` / `45 ms`).
+- **Smarter Multi-Action Batch & Wait Hygiene:** Encourages batching all visible independent/sequential actions on the same screen into a single turn and omits unnecessary `wait(...)` calls after local typing, key presses, checkbox clicks, or scrolling (`reasoning.effort = "medium"` strictly preserved).
+- **Parallel Perception, Smart OCR & Faster Routine JPEG:** Screen capture and open-window enumeration run concurrently; heavy Windows OCR (~140 ms) is skipped on rich UIA windows (browsers, VS Code, Explorer, Office) while preserved for sparse UIA canvases/games/PDFs; routine turns use fast Bilinear downscaling + leaner JPEG while obstacle/crop turns retain HighQualityBicubic.
+- **HTTP/2 Keep-Alive & Direct Routing Polish:** Shared `SocketsHttpHandler` enables HTTP/2 multiplexing, keep-alive pings, and `gzip`/`brotli` compression; clear edit/update/sort/filter desktop verbs bypass the `Decisions API` hop directly into `gpt-6-luna (medium)`.
 
 ## What's New in v1.2.3
 

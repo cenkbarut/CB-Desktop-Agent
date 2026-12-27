@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Text;
@@ -85,6 +86,29 @@ public sealed class ResponsesClient
             if (value.HasValue) writer.WriteNumberValue(value.Value);
             else writer.WriteNullValue();
         }
+    }
+
+    /// <summary>
+    /// Creates a shared HTTP/2-capable, keep-alive, gzip/brotli-compressed HttpClient to eliminate cold TLS handshakes
+    /// and minimize streaming latency on OpenAI API calls.
+    /// </summary>
+    public static HttpClient CreateOptimizedHttpClient(TimeSpan? timeout = null)
+    {
+        var handler = new SocketsHttpHandler
+        {
+            AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Brotli | DecompressionMethods.Deflate,
+            EnableMultipleHttp2Connections = true,
+            PooledConnectionLifetime = TimeSpan.FromMinutes(10),
+            PooledConnectionIdleTimeout = TimeSpan.FromMinutes(3),
+            KeepAlivePingDelay = TimeSpan.FromSeconds(30),
+            KeepAlivePingTimeout = TimeSpan.FromSeconds(10),
+            KeepAlivePingPolicy = HttpKeepAlivePingPolicy.WithActiveRequests,
+            ConnectTimeout = TimeSpan.FromSeconds(15)
+        };
+        return new HttpClient(handler, disposeHandler: true)
+        {
+            Timeout = timeout ?? TimeSpan.FromSeconds(75)
+        };
     }
 
     public ResponsesClient(HttpClient http, AppSettings settings, DpapiSecretStore secrets, CostBudgetTracker budget)
@@ -233,7 +257,11 @@ public sealed class ResponsesClient
         {
             try
             {
-                using var req = new HttpRequestMessage(HttpMethod.Post, $"{_settings.OpenAiBaseUrl.TrimEnd('/')}/responses");
+                using var req = new HttpRequestMessage(HttpMethod.Post, $"{_settings.OpenAiBaseUrl.TrimEnd('/')}/responses")
+                {
+                    Version = HttpVersion.Version20,
+                    VersionPolicy = HttpVersionPolicy.RequestVersionOrLower
+                };
                 req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
                 req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
                 req.Content = new StringContent(payload.ToJsonString(), Encoding.UTF8, "application/json");

@@ -158,7 +158,16 @@ public sealed class ScreenCaptureEngine : IDisposable
         return baseFps;
     }
 
-    public async Task<ScreenSnapshot?> CaptureNowAsync(bool includeOcr = true, CancellationToken ct = default)
+    internal static (InterpolationMode Interp, SmoothingMode Smooth, PixelOffsetMode Offset, int JpegQuality) ResolveCaptureEncodingProfile(int configuredQuality, bool highQuality)
+    {
+        if (highQuality)
+            return (InterpolationMode.HighQualityBicubic, SmoothingMode.HighQuality, PixelOffsetMode.HighQuality, Math.Clamp(configuredQuality + 6, 75, 92));
+
+        // Routine auto-detail turns: fast Bilinear downscale + slightly leaner JPEG cuts capture/upload latency with zero coordinate loss
+        return (InterpolationMode.Bilinear, SmoothingMode.HighSpeed, PixelOffsetMode.HighSpeed, Math.Clamp(configuredQuality - 4, 65, 85));
+    }
+
+    public async Task<ScreenSnapshot?> CaptureNowAsync(bool includeOcr = true, CancellationToken ct = default, bool highQuality = false)
     {
         if (!_settings.ScreenTrackingEnabled || new Security.ElevationService().IsSecureDesktopActive()) return null;
         var sw = Stopwatch.StartNew();
@@ -185,22 +194,23 @@ public sealed class ScreenCaptureEngine : IDisposable
             outH = Math.Max(1, (int)Math.Round(outH * scale));
         }
 
+        var (interpMode, smoothMode, offsetMode, jpegQuality) = ResolveCaptureEncodingProfile(_settings.ImageJpegQuality, highQuality);
         byte[] jpegBytes;
         if (outW != rawBmp.Width || outH != rawBmp.Height)
         {
             using var resized = new Bitmap(outW, outH, PixelFormat.Format24bppRgb);
             using (var g = Graphics.FromImage(resized))
             {
-                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                g.SmoothingMode = SmoothingMode.HighQuality;
-                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                g.InterpolationMode = interpMode;
+                g.SmoothingMode = smoothMode;
+                g.PixelOffsetMode = offsetMode;
                 g.DrawImage(rawBmp, 0, 0, outW, outH);
             }
-            jpegBytes = EncodeJpeg(resized, _settings.ImageJpegQuality);
+            jpegBytes = EncodeJpeg(resized, jpegQuality);
         }
         else
         {
-            jpegBytes = EncodeJpeg(rawBmp, _settings.ImageJpegQuality);
+            jpegBytes = EncodeJpeg(rawBmp, jpegQuality);
         }
 
         var (hwnd, title, procName) = GetActiveWindowInfo();

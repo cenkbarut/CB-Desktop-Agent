@@ -1,12 +1,12 @@
 import os
 
-dist_dir = os.path.join("dist", "CB Desktop Agent v1.2.3")
+dist_dir = os.path.join("dist", "CB Desktop Agent v1.2.4")
 os.makedirs(dist_dir, exist_ok=True)
 
 files = {
     "VERSION.txt": """CB Desktop Agent
-Version: 1.2.3
-Build Number: 1.2.3.20261228
+Version: 1.2.4
+Build Number: 1.2.4.20261228
 Build Date: 2026-12-28
 Target Platform: Windows 10 (19041+) & Windows 11 x64
 Runtime: .NET 10.0 (Self-Contained win-x64)
@@ -15,6 +15,13 @@ Developer: Cenk Barut
 
     "CHANGELOG.txt": """CB Desktop Agent — Changelog
 Developed by Cenk Barut
+
+[v1.2.4] — 2026-12-28
+Tepkime Süresi ve Gecikme Optimizasyonu (reasoning = medium %100 korunur):
+- Çifte beklemeyi kaldırma + hızlı erken uyanma: wait erken uyanma eşiği 900 ms -> 350 ms indirildi (ilk kontrol 160 ms); wait ile biten batch'lerde ekstra 160 ms doğrulama uykusu 0 ms yapıldı ve taze ekran görüntüsü (<140 ms) yeniden yakalama yapmadan doğrudan kullanılır. Normal tık/klavye sonrası bekleme 160/80 ms -> 95/45 ms çekildi.
+- Akıllı çoklu aksiyon batch & wait hijyeni: Aynı ekranda görünen ardışık alanlar tek turda batch'lenir; yerel yazma, tuş basma, checkbox tıklama ve scroll sonrasında gereksiz wait(...) eklenmez.
+- Paralel algı + akıllı OCR + hafif rutin JPEG: Ekran yakalama ve OPEN WINDOWS taraması paralel yürür; zengin UIA pencerelerinde (Chrome/Brave/VS Code/Office) gereksiz ~140 ms ağır OCR atlanır (Canvas/oyun/PDF gibi seyrek UIA pencerelerinde OCR tam korunur). Rutin turlarda hızlı Bilinear küçültme + hafif JPEG kullanılır.
+- HTTP/2 Keep-Alive + sıkıştırmalı akış & hızlı yönlendirme: OpenAI HttpClient artık SocketsHttpHandler üzerinden HTTP/2 çoklu bağlantı, keep-alive ping ve gzip/brotli sıkıştırma kullanır; açık düzenleme/güncelleme/sıralama komutları Decisions API turuna girmeden doğrudan Luna Medium'a yönlenir.
 
 [v1.2.3] — 2026-12-28
 Dinamik Dayanıklılık, Kesinti Hafızası, HTML5 Drag & Akıllı Kenar Koruması:

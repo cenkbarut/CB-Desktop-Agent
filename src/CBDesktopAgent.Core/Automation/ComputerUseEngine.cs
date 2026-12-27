@@ -424,6 +424,15 @@ public sealed class ComputerUseEngine
         return !string.IsNullOrWhiteSpace(userTaskContext);
     }
 
+    internal static (int InitialDelayMs, int PollIntervalMs, int PostChangeSettleMs, bool WaitForSettle) ComputeWaitSchedule(int budgetMs)
+    {
+        if (budgetMs >= 3000)
+            return (300, 220, 850, true);
+        if (budgetMs >= 900)
+            return (200, 150, 140, false);
+        return (160, 120, 70, false);
+    }
+
     private async Task<ActionExecutionResult> ExecuteSingleActionAsync(DesktopAction action, ScreenSnapshot? snapshot, CancellationToken ct, bool turboMode = false, string? userTaskContext = null)
     {
         var type = (action.Type ?? string.Empty).Trim().ToLowerInvariant();
@@ -927,14 +936,15 @@ public sealed class ComputerUseEngine
                 {
                     int ms = Math.Clamp(action.WaitMs ?? 500, 50, 10000);
                     // Stream-aware early-wake wait:
-                    // - Short waits (900..2999ms): wake immediately on first screen/window change (fast page load!).
-                    // - Long waits (>=3000ms, e.g. AI reply streaming / download / render): wait until change STARTS and then STABILIZES (~900ms quiet)
-                    //   so we wake in 1 clean turn the instant generation finishes instead of 5 premature 620ms wakes!
-                    if (ms >= 900 && _settings.ScreenTrackingEnabled && snapshot != null)
+                    // - Short waits (350..899ms): probe early (~160ms) so UI updates wake immediately instead of sleeping the full budget!
+                    // - Medium waits (900..2999ms): wake on first screen/window change with brief settle (140ms).
+                    // - Long waits (>=3000ms, e.g. AI reply streaming / download / render): wait until change STARTS and then STABILIZES (~850ms quiet)
+                    //   so we wake in 1 clean turn the instant generation finishes instead of premature wakes!
+                    if (ms >= 350 && _settings.ScreenTrackingEnabled && snapshot != null)
                     {
-                        bool waitForSettle = ms >= 3000;
+                        var (initialDelayMs, pollIntervalMs, postChangeSettleMs, waitForSettle) = ComputeWaitSchedule(ms);
                         var waitSw = Stopwatch.StartNew();
-                        await Task.Delay(350, ct).ConfigureAwait(false);
+                        await Task.Delay(Math.Min(initialDelayMs, ms), ct).ConfigureAwait(false);
                         var prevProbe = snapshot;
                         bool sawAnyChange = false;
                         long lastChangeMs = 0;
@@ -955,18 +965,20 @@ public sealed class ComputerUseEngine
                                     prevProbe = probe;
                                     if (!waitForSettle)
                                     {
-                                        await Task.Delay(Math.Min(220, Math.Max(0, ms - (int)waitSw.ElapsedMilliseconds)), ct).ConfigureAwait(false);
+                                        int settle = Math.Min(postChangeSettleMs, Math.Max(0, ms - (int)waitSw.ElapsedMilliseconds));
+                                        if (settle > 0)
+                                            await Task.Delay(settle, ct).ConfigureAwait(false);
                                         return new ActionExecutionResult { Success = true, LayerUsed = ActionExecutionLayer.LocalSystemCommand, Message = $"Woke early on screen change after {waitSw.ElapsedMilliseconds}ms (budget {ms}ms)." };
                                     }
                                 }
-                                else if (waitForSettle && sawAnyChange && (waitSw.ElapsedMilliseconds - lastChangeMs) >= 900)
+                                else if (waitForSettle && sawAnyChange && (waitSw.ElapsedMilliseconds - lastChangeMs) >= postChangeSettleMs)
                                 {
                                     return new ActionExecutionResult { Success = true, LayerUsed = ActionExecutionLayer.LocalSystemCommand, Message = $"Stream/render settled after {waitSw.ElapsedMilliseconds}ms (budget {ms}ms)." };
                                 }
                             }
                             int rem = ms - (int)waitSw.ElapsedMilliseconds;
                             if (rem <= 0) break;
-                            await Task.Delay(Math.Min(waitForSettle ? 250 : 200, rem), ct).ConfigureAwait(false);
+                            await Task.Delay(Math.Min(pollIntervalMs, rem), ct).ConfigureAwait(false);
                         }
                         return new ActionExecutionResult { Success = true, LayerUsed = ActionExecutionLayer.LocalSystemCommand, Message = $"Waited {waitSw.ElapsedMilliseconds}ms." };
                     }

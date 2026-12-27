@@ -1396,12 +1396,38 @@ public sealed class AgentOrchestrator : IDisposable
                 LogDiag($"[Guard] Checkpoint reached at step {step} (stagnation={stepsWithoutRealProgress}).");
                 return;
             }
+            string? precomputedOpenWindows = null;
+            bool wantHighQualityCapture = consecutiveNoEffect > 0 || consecutiveFailures > 0;
             if (!hasFreshSnapFromVerify || currentSnap == null)
             {
-                bool runOcr = _settings.EnableLocalOcr && (step == 1 || step % 6 == 0);
-                currentSnap = await _screen.CaptureNowAsync(includeOcr: runOcr, ct: ct).ConfigureAwait(false);
+                // Parallel Perception: capture screenshot and enumerate OPEN WINDOWS simultaneously!
+                var captureTask = _screen.CaptureNowAsync(includeOcr: false, ct: ct, highQuality: wantHighQualityCapture);
+                var openWinTask = Task.Run(() => _uia.FormatOpenWindowsForPrompt(10), ct);
+                await Task.WhenAll(captureTask, openWinTask).ConfigureAwait(false);
+                currentSnap = captureTask.Result;
+                precomputedOpenWindows = openWinTask.Result;
                 if (currentSnap != null)
+                {
                     _metrics.RecordMs("screen_capture", currentSnap.CaptureDurationMs);
+                    // Pre-warm UIA tree before deciding whether heavy Windows OCR (~140ms) is actually needed (skip OCR on rich UIA apps!)
+                    if (currentSnap.ActiveWindowHandle != IntPtr.Zero)
+                    {
+                        if (_uiaCache.Hwnd != currentSnap.ActiveWindowHandle || _uiaCache.Title != currentSnap.ActiveWindowTitle ||
+                            Environment.TickCount64 - _uiaCache.At > 1800 || currentSnap.ChangeRatioFromPrevious > 0.035)
+                            _uiaCache = (currentSnap.ActiveWindowHandle, currentSnap.ActiveWindowTitle, Environment.TickCount64,
+                                _uia.FormatForegroundTreeForPrompt(28, currentSnap.ActiveWindowHandle, currentSnap));
+                    }
+                    bool richUia = HasRichUiaTree(_uiaCache.Tree);
+                    if (ShouldRunHeavyOcrForWindow(_settings.EnableLocalOcr, step, richUia))
+                    {
+                        var ocrSnap = await _screen.CaptureNowAsync(includeOcr: true, ct: ct, highQuality: wantHighQualityCapture).ConfigureAwait(false);
+                        if (ocrSnap != null)
+                        {
+                            currentSnap = ocrSnap;
+                            _metrics.RecordMs("screen_capture", currentSnap.CaptureDurationMs);
+                        }
+                    }
+                }
             }
             hasFreshSnapFromVerify = false;
             if (currentSnap == null)
@@ -1470,7 +1496,8 @@ public sealed class AgentOrchestrator : IDisposable
                 userCommand, currentSnap, memorySnippet, includeUiaTree: true, stepIndex: step, history.StepsExecuted,
                 continuousLoopMode: continuousLoop, obstacleNote: obstacleNote, liveSteering: liveSteering,
                 isChainedTurn: isChainedTurn, taskNotes: taskNotes,
-                lastSentUiaTree: ref lastSentUiaTree, lastSentOpenWindows: ref lastSentOpenWindows);
+                lastSentUiaTree: ref lastSentUiaTree, lastSentOpenWindows: ref lastSentOpenWindows,
+                precomputedOpenWindows: precomputedOpenWindows);
             obstacleNote = null;
             // ALWAYS reset overlay text cleanly on each new step so old step status lines NEVER stack and bloat the box!
             bool resetNext = true;
@@ -1894,8 +1921,25 @@ public sealed class AgentOrchestrator : IDisposable
             else if (hadVisualInteraction && !ct.IsCancellationRequested)
             {
                 var before = currentSnap;
-                await Task.Delay(turboMode ? 25 : (lastTurnHadMouseClick ? 160 : 80), ct).ConfigureAwait(false);
-                var verifySnap = await _screen.CaptureNowAsync(includeOcr: false, ct: ct).ConfigureAwait(false);
+                bool endedWithWait = turn.PlannedActions.Count > 0 &&
+                    turn.PlannedActions[^1].Type is "wait" or "wait_for_screen_change";
+                int verifyDelayMs = ComputePostBatchVerifyDelayMs(turboMode, endedWithWait, lastTurnHadMouseClick);
+                if (verifyDelayMs > 0)
+                    await Task.Delay(verifyDelayMs, ct).ConfigureAwait(false);
+
+                // Reuse the fresh snapshot just captured by early-wake wait/wait_for_screen_change (<140ms old) to avoid duplicate GDI capture!
+                ScreenSnapshot? verifySnap = null;
+                if (endedWithWait)
+                {
+                    var latest = _screen.LatestSnapshot;
+                    if (latest != null && !latest.IsRegionalCrop &&
+                        (DateTimeOffset.UtcNow - latest.CapturedAt).TotalMilliseconds <= 140)
+                        verifySnap = latest;
+                }
+                verifySnap ??= await _screen.CaptureNowAsync(
+                    includeOcr: false,
+                    ct: ct,
+                    highQuality: consecutiveNoEffect > 0 || consecutiveFailures > 0).ConfigureAwait(false);
                 if (verifySnap != null)
                 {
                     currentSnap = verifySnap;
@@ -2249,7 +2293,7 @@ public sealed class AgentOrchestrator : IDisposable
         FIRST-TRY SURGICAL CLICK PRECISION RULE: UIA CONTROLS listed below ALREADY have exact screenshot image coordinates click=(x,y) matching the attached image 1:1! When a target button/tab/link/menu/dropdown/email/slider appears in UIA CONTROLS, ALWAYS use its exact click=(x,y) (and include target_name) or ui_invoke on the VERY FIRST try—never guess rough coordinates and correct by trial-and-error!
         PURPOSEFUL CURSOR RULE: NEVER move the mouse to empty/random areas or click blank space! Move the cursor ONLY directly onto the exact target button, control, link, input, or an in-path obstacle close button (X / Kapat / Skip / Sessize al). Once a keyboard-driven game or editor is focused, keep the mouse completely still and use pure keyboard actions!
         Distinguish viewing, drafting and committing. Never send, post, like, extract, move, delete, overwrite, close other windows or search without that intent in the CURRENT goal. 'Çık / çıkar mısın / exit / leave' means back/close, NEVER 'Hedefe Ayıkla / Extract' unless explicitly commanded ('ayıkla / zipten çıkar / extract'). Clarify ambiguous risky targets once.
-        Use execute_desktop_actions with surgical precision: click ONLY the exact target once (never spam redundant clicks). Batch up to 12 smooth sequential actions per turn (e.g. clicking a cell, typing, pressing Enter, formatting) to minimize round-trips and latency!
+        Use execute_desktop_actions with surgical precision: click ONLY the exact target once (never spam redundant clicks). BATCH & WAIT HYGIENE RULE: Batch up to 12 smooth sequential actions visible on the SAME screen into ONE call (e.g. clicking & filling multiple visible inputs, ticking multiple checkboxes, typing + Enter, formatting) to minimize round-trips and latency! Do NOT append wait(...) after local typing, key presses, checkbox clicks, or scrolling—ONLY use wait when triggering a real network load, animation, or dialog transition!
         WINDOW SWITCHING & LOCAL FILE EFFICIENCY RULE:
         - Check OPEN WINDOWS below and use focus_window(target_name=...) directly instead of blind Alt+Tab or taskbar clicks!
         - For reading, creating, appending, or editing local text/report/code/HTML/CSV/MD files on Desktop/Documents/Downloads, ALWAYS prefer list_directory, read_text_file, and write_text_file (with open_after=true if the user wants to view the updated file in VS Code/editor)—1 instant 0ms step instead of 20 slow GUI scrolls or Ctrl+F searches!
@@ -2320,6 +2364,21 @@ public sealed class AgentOrchestrator : IDisposable
             _ => turkish ? "İşlem yürütülüyor" : "Executing action"
         };
     }
+
+    internal static int ComputePostBatchVerifyDelayMs(bool turboMode, bool endedWithWait, bool lastTurnHadMouseClick)
+    {
+        if (endedWithWait) return 0; // Batch already waited/settled — never double-wait!
+        if (turboMode) return 25;
+        return lastTurnHadMouseClick ? 95 : 45;
+    }
+
+    internal static bool HasRichUiaTree(string? uiaTree)
+        => !string.IsNullOrWhiteSpace(uiaTree) &&
+           !uiaTree.Contains("No accessible UIA", StringComparison.OrdinalIgnoreCase) &&
+           uiaTree.Count(ch => ch == '\n') >= 7;
+
+    internal static bool ShouldRunHeavyOcrForWindow(bool enableLocalOcr, int step, bool hasRichUiaTree)
+        => enableLocalOcr && !hasRichUiaTree && (step == 1 || step % 6 == 0);
 
     internal static string CleanWindowContextLabel(string? windowTitle)
     {
@@ -2424,7 +2483,8 @@ public sealed class AgentOrchestrator : IDisposable
         bool isChainedTurn,
         List<string>? taskNotes,
         ref string? lastSentUiaTree,
-        ref string? lastSentOpenWindows)
+        ref string? lastSentOpenWindows,
+        string? precomputedOpenWindows = null)
     {
         var sb = new StringBuilder();
 
@@ -2469,7 +2529,7 @@ public sealed class AgentOrchestrator : IDisposable
 
         if (includeUiaTree && _settings.ScreenTrackingEnabled)
         {
-            var openWinSummary = _uia.FormatOpenWindowsForPrompt(10);
+            var openWinSummary = precomputedOpenWindows ?? _uia.FormatOpenWindowsForPrompt(10);
             if (!isChainedTurn || !string.Equals(openWinSummary, lastSentOpenWindows, StringComparison.Ordinal))
             {
                 sb.AppendLine($"OPEN WINDOWS: {openWinSummary}");

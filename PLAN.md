@@ -142,3 +142,15 @@ Durum: **Uygulandı ve Doğrulandı**
 4. **Akıllı Koordinat Kenar Koruması (`NativeInputEngine.cs`, `ComputerUseEngine.cs`):** `scroll`/`move`/`drag` sınır dışı koordinatları güvenle clamp edilir; `click` <=16 px kenar yuvarlamalarını tolere ederken absürt koordinatları reddeder.
 5. **Sekme Değişimine Dayanıklı `focus_window` (`UiAutomationEngine.cs`):** Bileşik pencere başlık segmentleri (`| ...`) ve uygulama son ekleri (`- Brave`, `- Chrome`, `- Edge`, `- Visual Studio Code` vb.) üzerinden akıllı fallback.
 6. **Çalışma Alanı Silme Politikası & Doğru Değişim Logu (`ActionSafetyPolicy.cs`, `ComputerUseEngine.cs`):** `Shift+Delete`, Dosya Gezgini, e-posta, mesajlaşma ve sosyal medya silmeleri %100 katı koruma altında tutulurken, sıradan web/editör çalışma alanlarındaki metin/öğe silme yanlış kapsam engeline takılmaz; `wait_for_screen_change` gerçek değişim kaynağını loglar.
+
+---
+
+# CB Desktop Agent v1.2.4 — Tepkime Süresi ve Gecikme Optimizasyonu (`reasoning = medium` Korunur)
+
+Tarih: 2026-12-28 | Geliştirici: Cenk Barut  
+Durum: **Uygulandı ve Doğrulandı**
+
+1. **Çifte Bekleme Kaldırma + Hızlı Erken Uyanma (`ComputerUseEngine.cs`, `AgentOrchestrator.cs`):** `wait` erken uyanma eşiği `900 ms → 350 ms` indirildi (`160 ms` ilk kontrol); `wait`/`wait_for_screen_change` ile biten batch'lerde ekstra `160 ms` uykusu `0 ms` yapıldı ve taze snapshot (<140 ms) yeniden yakalama yapmadan kullanılır; normal tık/klavye beklemesi `95 ms / 45 ms` çekildi.
+2. **Batch & Wait Hijyeni (`AgentOrchestrator.cs`):** Aynı ekranda görünen ardışık alanları tek turda batch'leme ve yerel yazma/tıklama/scroll sonrası gereksiz `wait` kullanmama kuralı (statik cache'li, \$0 ek maliyet).
+3. **Paralel Algı + Akıllı OCR + Hafif Rutin JPEG (`ScreenCaptureEngine.cs`, `AgentOrchestrator.cs`):** Ekran yakalama ile `OPEN WINDOWS` paralel çalışır; zengin UIA pencerelerinde gereksiz `~140 ms` OCR atlanır (seyrek UIA/Canvas/oyunlarda korunur); rutin turlarda hızlı `Bilinear` + hafif JPEG kullanılır.
+4. **HTTP/2 Keep-Alive + Sıkıştırmalı Akış & Hızlı Yönlendirme (`ResponsesClient.cs`, `App.xaml.cs`, `AdaptiveModelRouter.cs`):** `SocketsHttpHandler` ile HTTP/2 çoklu bağlantı, keep-alive ve `gzip`/`brotli` sıkıştırma etkinleştirildi; açık düzenleme/güncelleme/sıralama fiilleri doğrudan `Luna Medium`'a yönlenir.

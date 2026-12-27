@@ -979,4 +979,165 @@ public sealed class V12ArchitectureTests : IDisposable
         Assert.Contains("progress_note", AgentOrchestrator.DesktopInstructions);
         Assert.DoesNotContain("randomly.online", AgentOrchestrator.DesktopInstructions, StringComparison.OrdinalIgnoreCase);
     }
+
+    // ─── v1.2.4: Latency & Responsiveness Optimizations (L1-L4, Reasoning Effort Strictly Preserved at Medium) ───
+
+    [Fact]
+    public void V124_WaitScheduleAndDoubleWaitElimination_AcceleratesRoutineStepsWithoutBreakingStreamSettle()
+    {
+        // Short waits (350..899ms) now probe early at 160ms instead of sleeping the full budget!
+        var shortWait = ComputerUseEngine.ComputeWaitSchedule(500);
+        Assert.Equal(160, shortWait.InitialDelayMs);
+        Assert.Equal(70, shortWait.PostChangeSettleMs);
+        Assert.False(shortWait.WaitForSettle);
+
+        // Medium waits (900..2999ms) wake cleanly with brief settle
+        var medWait = ComputerUseEngine.ComputeWaitSchedule(1500);
+        Assert.Equal(200, medWait.InitialDelayMs);
+        Assert.False(medWait.WaitForSettle);
+
+        // Long waits (>=3000ms, e.g. AI streaming/downloads) preserve full settle stabilization
+        var streamWait = ComputerUseEngine.ComputeWaitSchedule(4000);
+        Assert.True(streamWait.WaitForSettle);
+        Assert.Equal(850, streamWait.PostChangeSettleMs);
+
+        // Zero double-wait when batch already ended with wait/wait_for_screen_change!
+        Assert.Equal(0, AgentOrchestrator.ComputePostBatchVerifyDelayMs(turboMode: false, endedWithWait: true, lastTurnHadMouseClick: true));
+        Assert.Equal(95, AgentOrchestrator.ComputePostBatchVerifyDelayMs(turboMode: false, endedWithWait: false, lastTurnHadMouseClick: true));
+        Assert.Equal(45, AgentOrchestrator.ComputePostBatchVerifyDelayMs(turboMode: false, endedWithWait: false, lastTurnHadMouseClick: false));
+        Assert.Equal(25, AgentOrchestrator.ComputePostBatchVerifyDelayMs(turboMode: true, endedWithWait: false, lastTurnHadMouseClick: true));
+    }
+
+    [Fact]
+    public void V124_SmartOcrAndEncodingProfile_SkipsHeavyOcrOnRichUiaAndUsesFastRoutineJpeg()
+    {
+        // Rich UIA tree (e.g. Chrome/Brave/VS Code with >=8 lines) skips ~140ms heavy Windows OCR
+        string richTree = string.Join("\n", Enumerable.Range(1, 12).Select(i => $"[Button] Item {i} click=(100,{i * 30})"));
+        Assert.True(AgentOrchestrator.HasRichUiaTree(richTree));
+        Assert.False(AgentOrchestrator.ShouldRunHeavyOcrForWindow(enableLocalOcr: true, step: 1, hasRichUiaTree: true));
+        Assert.False(AgentOrchestrator.ShouldRunHeavyOcrForWindow(enableLocalOcr: true, step: 6, hasRichUiaTree: true));
+
+        // Sparse UIA window (Canvas/Game/PDF/Image) STILL gets OCR on step 1 and every 6th step!
+        Assert.False(AgentOrchestrator.HasRichUiaTree("No accessible UIA controls."));
+        Assert.True(AgentOrchestrator.ShouldRunHeavyOcrForWindow(enableLocalOcr: true, step: 1, hasRichUiaTree: false));
+        Assert.False(AgentOrchestrator.ShouldRunHeavyOcrForWindow(enableLocalOcr: true, step: 2, hasRichUiaTree: false));
+        Assert.True(AgentOrchestrator.ShouldRunHeavyOcrForWindow(enableLocalOcr: true, step: 6, hasRichUiaTree: false));
+        Assert.False(AgentOrchestrator.ShouldRunHeavyOcrForWindow(enableLocalOcr: false, step: 1, hasRichUiaTree: false));
+
+        // Routine capture uses fast Bilinear + leaner JPEG; obstacle/high-detail uses HighQualityBicubic + crisper JPEG
+        var routine = ScreenCaptureEngine.ResolveCaptureEncodingProfile(76, highQuality: false);
+        Assert.Equal(System.Drawing.Drawing2D.InterpolationMode.Bilinear, routine.Interp);
+        Assert.Equal(72, routine.JpegQuality);
+
+        var highQ = ScreenCaptureEngine.ResolveCaptureEncodingProfile(76, highQuality: true);
+        Assert.Equal(System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic, highQ.Interp);
+        Assert.Equal(82, highQ.JpegQuality);
+    }
+
+    [Fact]
+    public async Task V124_OptimizedHttpClient_And_DirectRouting_KeepMediumReasoningAndLowerLatency()
+    {
+        using var optClient = ResponsesClient.CreateOptimizedHttpClient(TimeSpan.FromSeconds(45));
+        Assert.Equal(TimeSpan.FromSeconds(45), optClient.Timeout);
+        Assert.Equal("medium", new AppSettings().ReasoningEffort);
+
+        var replay = new MockReplayHandler();
+        using var http = new HttpClient(replay) { Timeout = TimeSpan.FromSeconds(10) };
+        var settings = new AppSettings { MicrophoneEnabled = false, EnableLocalOcr = false, SaveDiagnosticLogs = false };
+        var secrets = new DpapiSecretStore(_dir.FullName);
+        secrets.SaveApiKey("local-test-only");
+        using var memory = new MemoryStore(_dir.FullName);
+        using var budget = new CostBudgetTracker(settings, _dir.FullName);
+        var decisions = new DecisionsClient(http, settings, secrets, budget);
+        var router = new AdaptiveModelRouter(settings, new LocalFastPathExecutor(), decisions, memory);
+
+        int decisionCalls = 0;
+        replay.Reply = (_, _) => { decisionCalls++; return Task.FromResult("""{"answers":[]}"""); };
+
+        // Clear desktop verbs bypass 463ms Decisions API directly to Luna Medium!
+        var r1 = await router.RouteAsync("Tablodaki verileri güncelle ve sırala", InputOrigin.Text, null, 0, "t-v124-1");
+        Assert.True(r1.AllowDesktopActions);
+        Assert.Equal(ModelTier.LunaMedium, r1.PrimaryModel);
+        Assert.Equal(0, decisionCalls);
+
+        var r2 = await router.RouteAsync("Formu düzenle ve kaydet", InputOrigin.Text, null, 0, "t-v124-2");
+        Assert.True(r2.AllowDesktopActions);
+        Assert.Equal(0, decisionCalls);
+    }
+
+    [Fact]
+    public void V124_DesktopInstructions_IncludesBatchAndWaitHygieneRule()
+    {
+        Assert.Contains("BATCH & WAIT HYGIENE RULE", AgentOrchestrator.DesktopInstructions);
+        Assert.Contains("Do NOT append wait(...)", AgentOrchestrator.DesktopInstructions);
+    }
+
+    [Fact]
+    public async Task V124_Orchestrator_PreservesMediumReasoningAndCompletesFastBatchCleanly()
+    {
+        var replay = new MockReplayHandler();
+        using var http = new HttpClient(replay) { Timeout = TimeSpan.FromSeconds(10) };
+        var settings = new AppSettings { MicrophoneEnabled = false, EnableLocalOcr = false, SaveDiagnosticLogs = false, DailyBudgetUsd = 5 };
+        var secrets = new DpapiSecretStore(_dir.FullName);
+        secrets.SaveApiKey("local-test-only");
+        using var memory = new MemoryStore(_dir.FullName);
+        using var budget = new CostBudgetTracker(settings, _dir.FullName);
+        var decisions = new DecisionsClient(http, settings, secrets, budget);
+        var fast = new LocalFastPathExecutor();
+        using var screen = new ScreenCaptureEngine(settings);
+        var input = new NativeInputEngine();
+        var uia = new UiAutomationEngine();
+        using var monitor = new UserTakeoverMonitor();
+        var safety = new ActionSafetyPolicy();
+        var responses = new ResponsesClient(http, settings, secrets, budget);
+        using var agent = new AgentOrchestrator(settings, secrets, screen, new(settings), input, uia, monitor,
+            new(settings, input, uia, screen, safety, new(), monitor), new(http, settings, secrets, budget),
+            new(settings, secrets, budget), decisions, responses, new(settings, fast, decisions, memory),
+            fast, memory, budget, safety, new());
+
+        static string SseCall(string id, string fnName, object args)
+        {
+            var evt = new
+            {
+                type = "response.completed",
+                response = new
+                {
+                    id,
+                    output = new object[]
+                    {
+                        new { type = "function_call", call_id = $"c_{id}", name = fnName, arguments = JsonSerializer.Serialize(args) }
+                    }
+                }
+            };
+            return "data: " + JsonSerializer.Serialize(evt) + "\n\n";
+        }
+
+        var effList = new List<string>();
+        var targetFile = Path.Combine(_dir.FullName, "batch_speed.txt");
+        int turn = 0;
+        replay.Reply = (body, _) =>
+        {
+            if (body["questions"] != null)
+                return Task.FromResult("""{"answers":[{"name":"route_target","choice":"routine_desktop","confidence":0.99}]}""");
+            effList.Add(body["reasoning"]?["effort"]?.GetValue<string>() ?? "");
+            turn++;
+            if (turn == 1)
+            {
+                return Task.FromResult(SseCall("s1", "execute_desktop_actions", new
+                {
+                    actions = new object[]
+                    {
+                        new { type = "write_text_file", app_or_path = targetFile, text = "satir-1\nsatir-2", mode = "overwrite" },
+                        new { type = "read_text_file", app_or_path = targetFile, start_line = 1, max_lines = 10 }
+                    }
+                }));
+            }
+            return Task.FromResult(SseCall("s2", "mark_task_complete", new { summary = "Tek turda yazıldı ve doğrulandı." }));
+        };
+
+        var res = await agent.SubmitCommandAsync("Dosyayı düzenle ve doğrula");
+        Assert.True(res.Succeeded, res.StatusSummary);
+        Assert.All(effList, e => Assert.Equal("medium", e)); // Strictly preserves medium reasoning!
+        Assert.Equal(2, turn);
+    }
 }

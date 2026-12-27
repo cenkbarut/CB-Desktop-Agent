@@ -101,7 +101,7 @@ public partial class App : System.Windows.Application
         _settings = AppSettings.Load();
         _secrets = new DpapiSecretStore();
         _loc = new LocalizationService(_settings.UiLanguage);
-        _httpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(75) };
+        _httpClient = ResponsesClient.CreateOptimizedHttpClient(TimeSpan.FromSeconds(75));
 
         _memory = new MemoryStore();
         _budget = new CostBudgetTracker(_settings);
