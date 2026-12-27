@@ -1,9 +1,16 @@
-# CB Desktop Agent v1.2
+# CB Desktop Agent v1.2.1
 
 **Developed by Cenk Barut**  
 Target Platform: Windows 10 (Build 19041+) & Windows 11 x64 (.NET 10 / WPF)
 
 Modern, multilingual, economical, adaptive Windows AI Computer Use Agent powered by your own OpenAI API key (BYOK), with **text-only animated streaming responses** (AI voice output / TTS permanently disabled).
+
+## What's New in v1.2.1
+
+- **Ultra-Compact Non-Blocking Floating HUD:** 52×52 orb, slim 316px card (~60% less screen area), icon-first micro control dock that fits strictly inside the card width, 1-click minimize-to-orb (`—`), auto-hiding text command box on `Enter`/`Esc` (so idle auto-shrink works cleanly), and multi-monitor DPI-aware screen-edge clamping.
+- **Live Multilingual Step-by-Step Chain Strip:** Shows up to 3 compact live steps (`✓` done / `▸` active) in the user's language at \$0 extra API calls while a task runs, automatically collapsing when finished.
+- **Accurate Completion Verification:** Successful OS/UIA deterministic actions (`ui_invoke`, `media_state`, `volume_*`, local file tools) and tasks with verified prior steps never have their `mark_task_complete` summary overwritten by `"Sonuç doğrulanamadı."`.
+- **Multi-Session Media Control & WASAPI Audio Resilience:** `media_state(pause)` pauses ALL actively playing Windows SMTC sessions cleanly even when multiple apps are open or screen tracking is off; default mic selection prioritizes `Role.Console`/`Multimedia` (preventing Windows Communications ducking / Bluetooth HFP audio cuts) with automatic capture recovery on device switches.
 
 ## What's New in v1.2
 

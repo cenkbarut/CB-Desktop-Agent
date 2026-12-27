@@ -37,6 +37,7 @@ public partial class OverlayWindow : Window
     private readonly DispatcherTimer _idleShrinkTimer;
     private readonly Queue<char> _pendingChars = new();
     private readonly StringBuilder _displayedText = new();
+    private readonly List<(string Label, bool IsDone)> _stepChain = new();
     private ConfirmationRequest? _activeConfirmation;
     private bool _isTextExpanded;
     private bool _isShrunk;
@@ -51,6 +52,7 @@ public partial class OverlayWindow : Window
     private Action<AgentVisualState>? _onVisualStateChanged;
     private Action<string, bool>? _onAssistantStreamUpdated;
     private Action<string, bool>? _onParallelChat;
+    private Action<string, bool, bool>? _onStepProgress;
     private Action<string>? _onTakeoverShown;
     private Action? _onTakeoverCleared;
     private Action<ConfirmationRequest>? _onConfirmationRequested;
@@ -94,6 +96,7 @@ public partial class OverlayWindow : Window
 
         SourceInitialized += OnSourceInitialized;
         Loaded += OnLoaded;
+        SizeChanged += (_, _) => ClampToCurrentWorkArea();
 
         WireEvents();
         ApplyLocalization();
@@ -204,6 +207,8 @@ public partial class OverlayWindow : Window
             ParallelText.Visibility = ParallelText.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
         });
         _orchestrator.ParallelChatUpdated += _onParallelChat;
+        _onStepProgress = (label, markPrevDone, clearAll) => SafeUi(() => UpdateStepChain(label, markPrevDone, clearAll));
+        _orchestrator.StepProgressUpdated += _onStepProgress;
         _onTakeoverShown = _ => SafeUi(() =>
         {
             EnsureVisibleAndTopmost();
@@ -266,6 +271,7 @@ public partial class OverlayWindow : Window
         if (_onVisualStateChanged != null) _orchestrator.VisualStateChanged -= _onVisualStateChanged;
         if (_onAssistantStreamUpdated != null) _orchestrator.AssistantStreamUpdated -= _onAssistantStreamUpdated;
         if (_onParallelChat != null) _orchestrator.ParallelChatUpdated -= _onParallelChat;
+        if (_onStepProgress != null) _orchestrator.StepProgressUpdated -= _onStepProgress;
         if (_onTakeoverShown != null) _orchestrator.TakeoverPromptShown -= _onTakeoverShown;
         if (_onTakeoverCleared != null) _orchestrator.TakeoverPromptCleared -= _onTakeoverCleared;
         if (_onConfirmationRequested != null) _orchestrator.ConfirmationRequested -= _onConfirmationRequested;
@@ -279,11 +285,19 @@ public partial class OverlayWindow : Window
     public void ApplyLocalization()
     {
         FlowDirection = _loc.CurrentFlowDirection;
-        LblMic.Text = _loc["btn_mic"];
-        LblScreen.Text = _loc["btn_screen"];
-        LblSysAudio.Text = _loc["btn_sysaudio"];
-        LblControl.Text = _loc["btn_control"];
-        LblStop.Text = _loc["btn_stop"];
+        // Icon-first micro dock: expose full localized tooltips AND UIA AutomationProperties.Name!
+        BtnMic.ToolTip = _loc["btn_mic"];
+        System.Windows.Automation.AutomationProperties.SetName(BtnMic, _loc["btn_mic"]);
+        BtnScreen.ToolTip = _loc["btn_screen"];
+        System.Windows.Automation.AutomationProperties.SetName(BtnScreen, _loc["btn_screen"]);
+        BtnSysAudio.ToolTip = _loc["btn_sysaudio"];
+        System.Windows.Automation.AutomationProperties.SetName(BtnSysAudio, _loc["btn_sysaudio"]);
+        BtnControl.ToolTip = _loc["btn_control"];
+        System.Windows.Automation.AutomationProperties.SetName(BtnControl, _loc["btn_control"]);
+        BtnStop.ToolTip = $"{_loc["btn_stop"]} (Ctrl+Alt+Shift+Esc)";
+        System.Windows.Automation.AutomationProperties.SetName(BtnStop, _loc["btn_stop"]);
+        System.Windows.Automation.AutomationProperties.SetName(TxtUserCommand, _loc["btn_send"]);
+
         LblTakeoverText.Text = _loc["takeover_notice"];
         BtnLeaveToAgent.Content = _loc["btn_leave_to_agent"];
         BtnContinueMyself.Content = _loc["btn_continue_myself"];
@@ -355,6 +369,64 @@ public partial class OverlayWindow : Window
     private string _lastWsLabel = "STT ✓";
     private string _lastAppLabel = "";
 
+    private void UpdateStepChain(string label, bool markPrevDone, bool clearAll)
+    {
+        if (clearAll)
+        {
+            _stepChain.Clear();
+            StepChainList.Children.Clear();
+            StepChainPanel.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        if (markPrevDone && _stepChain.Count > 0)
+        {
+            var last = _stepChain[^1];
+            _stepChain[^1] = (last.Label, true);
+        }
+
+        if (!string.IsNullOrWhiteSpace(label))
+        {
+            var trimmed = label.Trim();
+            if (_stepChain.Count == 0 || !string.Equals(_stepChain[^1].Label, trimmed, StringComparison.OrdinalIgnoreCase))
+            {
+                if (_stepChain.Count > 0 && !_stepChain[^1].IsDone && !trimmed.StartsWith("↳", StringComparison.Ordinal))
+                    _stepChain[^1] = (_stepChain[^1].Label, true);
+                _stepChain.Add((trimmed, trimmed.StartsWith("↳", StringComparison.Ordinal)));
+            }
+            while (_stepChain.Count > 3)
+                _stepChain.RemoveAt(0);
+        }
+
+        StepChainList.Children.Clear();
+        for (int i = 0; i < _stepChain.Count; i++)
+        {
+            var (stepText, done) = _stepChain[i];
+            bool isActive = !done && i == _stepChain.Count - 1;
+            string prefix = stepText.StartsWith("↳", StringComparison.Ordinal) ? "" : (done ? "✓ " : "▸ ");
+            var tb = new TextBlock
+            {
+                Text = prefix + stepText,
+                FontSize = 11,
+                FontFamily = new System.Windows.Media.FontFamily("Segoe UI"),
+                Foreground = isActive
+                    ? new SolidColorBrush(Color.FromRgb(125, 211, 252))
+                    : new SolidColorBrush(Color.FromRgb(148, 163, 184)),
+                FontWeight = isActive ? FontWeights.SemiBold : FontWeights.Normal,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                Margin = new Thickness(0, i == 0 ? 0 : 1.5, 0, 0)
+            };
+            StepChainList.Children.Add(tb);
+        }
+
+        StepChainPanel.Visibility = _stepChain.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        if (_stepChain.Count > 0)
+        {
+            _lastInteraction = DateTimeOffset.UtcNow;
+            ExpandFromShrink();
+        }
+    }
+
     private void UpdateLiveTelemetryPill(string? wsStatus = null, string? activeApp = null)
     {
         if (wsStatus != null)
@@ -362,11 +434,11 @@ public partial class OverlayWindow : Window
         else
             _lastWsLabel = _orchestrator.VoiceStatusLabel;
         if (!string.IsNullOrWhiteSpace(activeApp))
-            _lastAppLabel = activeApp.Length > 14 ? activeApp[..14] : activeApp;
+            _lastAppLabel = activeApp.Length > 11 ? activeApp[..11] : activeApp;
 
         LblLiveTelemetry.Text = string.IsNullOrEmpty(_lastAppLabel)
-            ? $"  •  {_lastWsLabel}"
-            : $"  •  {_lastWsLabel}  •  {_lastAppLabel}";
+            ? $" • {_lastWsLabel}"
+            : $" • {_lastWsLabel} • {_lastAppLabel}";
     }
 
     private void UpdateBudgetMini(BudgetSnapshot snap)
@@ -396,16 +468,11 @@ public partial class OverlayWindow : Window
             ? _displayedText + " ▌"
             : _displayedText.ToString();
 
-        // Auto-expand card gently if response is long (> 320 chars) so user never has to squint
-        if (!_isTextExpanded && _displayedText.Length > 320)
+        // Keep card strictly compact unless user explicitly clicks Expand (⤢) — never bloat across screen!
+        if (!_isTextExpanded)
         {
-            ResponseScroller.MaxHeight = 300;
-            ResponseCard.Width = 530;
-        }
-        else if (!_isTextExpanded && _displayedText.Length <= 320)
-        {
-            ResponseScroller.MaxHeight = 240;
-            ResponseCard.Width = 470;
+            ResponseScroller.MaxHeight = _displayedText.Length > 240 ? 185 : 145;
+            ResponseCard.Width = 316;
         }
 
         // Only auto-scroll to bottom if user hasn't scrolled up to read earlier lines
@@ -427,10 +494,13 @@ public partial class OverlayWindow : Window
 
         if (!_settings.AutoShrinkWhenIdle || _isShrunk || _orchestrator.IsDesktopTaskActive || IsMouseOver)
             return;
-        if (TakeoverPanel.Visibility == Visibility.Visible || ConfirmPanel.Visibility == Visibility.Visible || TextInputBar.Visibility == Visibility.Visible)
+        if (TakeoverPanel.Visibility == Visibility.Visible || ConfirmPanel.Visibility == Visibility.Visible)
             return;
-        if ((DateTimeOffset.UtcNow - _lastInteraction).TotalSeconds >= Math.Max(30, _settings.AutoShrinkDelaySeconds))
+        if (TextInputBar.Visibility == Visibility.Visible && TxtUserCommand.IsKeyboardFocused)
+            return;
+        if ((DateTimeOffset.UtcNow - _lastInteraction).TotalSeconds >= Math.Max(20, _settings.AutoShrinkDelaySeconds))
         {
+            TextInputBar.Visibility = Visibility.Collapsed;
             _isShrunk = true;
             ExpandedBody.Visibility = Visibility.Collapsed;
         }
@@ -442,7 +512,43 @@ public partial class OverlayWindow : Window
         {
             _isShrunk = false;
             ExpandedBody.Visibility = Visibility.Visible;
+            ClampToCurrentWorkArea();
         }
+    }
+
+    private void BtnMinimizeToOrb_Click(object sender, RoutedEventArgs e)
+    {
+        _lastInteraction = DateTimeOffset.UtcNow;
+        TextInputBar.Visibility = Visibility.Collapsed;
+        _isShrunk = true;
+        ExpandedBody.Visibility = Visibility.Collapsed;
+    }
+
+    private void ClampToCurrentWorkArea()
+    {
+        if (!IsLoaded || ActualWidth <= 0 || ActualHeight <= 0) return;
+        try
+        {
+            var src = PresentationSource.FromVisual(this);
+            double dpiX = src?.CompositionTarget?.TransformToDevice.M11 ?? 1.0;
+            double dpiY = src?.CompositionTarget?.TransformToDevice.M22 ?? 1.0;
+            var centerPx = new System.Drawing.Point(
+                (int)Math.Round((Left + ActualWidth / 2.0) * dpiX),
+                (int)Math.Round((Top + ActualHeight / 2.0) * dpiY));
+            var scrWa = System.Windows.Forms.Screen.FromPoint(centerPx).WorkingArea;
+            double waLeft = scrWa.Left / dpiX;
+            double waTop = scrWa.Top / dpiY;
+            double waRight = scrWa.Right / dpiX;
+            double waBottom = scrWa.Bottom / dpiY;
+
+            if (Left + ActualWidth > waRight - 4)
+                Left = Math.Max(waLeft + 4, waRight - ActualWidth - 6);
+            if (Top + ActualHeight > waBottom - 4)
+                Top = Math.Max(waTop + 4, waBottom - ActualHeight - 6);
+            if (Left < waLeft + 4) Left = waLeft + 4;
+            if (Top < waTop + 4) Top = waTop + 4;
+        }
+        catch { }
     }
 
     private void Orb_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
@@ -583,8 +689,9 @@ public partial class OverlayWindow : Window
     {
         _lastInteraction = DateTimeOffset.UtcNow;
         _isTextExpanded = !_isTextExpanded;
-        ResponseScroller.MaxHeight = _isTextExpanded ? 460 : 240;
-        ResponseCard.Width = _isTextExpanded ? 590 : 470;
+        ResponseScroller.MaxHeight = _isTextExpanded ? 340 : 145;
+        ResponseCard.Width = _isTextExpanded ? 430 : 316;
+        ClampToCurrentWorkArea();
     }
 
     private void BtnCopyText_Click(object sender, RoutedEventArgs e)
@@ -648,6 +755,13 @@ public partial class OverlayWindow : Window
             e.Handled = true;
             SubmitTextCommand();
         }
+        else if (e.Key == Key.Escape)
+        {
+            e.Handled = true;
+            TextInputBar.Visibility = Visibility.Collapsed;
+            if (_screen.LastExternalWindowHandle != IntPtr.Zero)
+                CBDesktopAgent.Core.Automation.UiAutomationEngine.TryFocus(_screen.LastExternalWindowHandle);
+        }
     }
 
     private void SubmitTextCommand()
@@ -655,6 +769,8 @@ public partial class OverlayWindow : Window
         var cmd = TxtUserCommand.Text.Trim();
         if (string.IsNullOrEmpty(cmd)) return;
         TxtUserCommand.Clear();
+        // Auto-collapse input box right after sending so overlay stays ultra-compact and AutoShrink works!
+        TextInputBar.Visibility = Visibility.Collapsed;
         _lastInteraction = DateTimeOffset.UtcNow;
         LblHeardTranscript.Text = $"⌨ \"{cmd}\"";
         LblHeardTranscript.Visibility = Visibility.Visible;
@@ -676,8 +792,9 @@ public partial class OverlayWindow : Window
         }
         else
         {
-            Left = wa.Right - 490;
-            Top = wa.Top + 28;
+            // Default just below top-right window close/min/max buttons so it never blocks app titlebars!
+            Left = wa.Right - 340;
+            Top = wa.Top + 44;
         }
     }
 

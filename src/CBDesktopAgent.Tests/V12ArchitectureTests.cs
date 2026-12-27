@@ -455,4 +455,134 @@ public sealed class V12ArchitectureTests : IDisposable
         Assert.True(turn <= 10, $"Ping-pong loop breaker must stop quickly, ran {turn} turns.");
         Assert.All(modelsSeen, m => Assert.Equal("gpt-6-luna", m)); // Local file errors must NEVER escalate to Terra!
     }
+
+    // ─── v1.2.1: Q1–Q4 Verification, Natural Multi-Session Media Fast-Path & Live Step Chain ───
+
+    [Theory]
+    [InlineData("şu arka plandaki çalan müziği keser misin tamamen", "pause")]
+    [InlineData("arka plandaki müziği durdur", "pause")]
+    [InlineData("çalan şarkıyı susturur musun", "pause")]
+    [InlineData("arkadaki videoyu kapatır mısın", "pause")]
+    [InlineData("stop the background music completely", "pause")]
+    [InlineData("müziği devam ettirir misin", "play")]
+    [InlineData("resume the music", "play")]
+    public void Q2_LocalFastPath_MatchesNaturalBackgroundMediaCommands(string command, string expectedState)
+    {
+        var match = new LocalFastPathExecutor().TryMatch(command);
+        Assert.True(match.Matched, $"Expected media fast-path match for: {command}");
+        var act = Assert.Single(match.Actions);
+        Assert.Equal("media_state", act.Type);
+        Assert.Equal(expectedState, act.Text);
+    }
+
+    [Theory]
+    [InlineData("müzik çalıyor mu?")]
+    [InlineData("videonun sesi %40 olsun")]
+    [InlineData("arka plandaki müzik güzel mi?")]
+    public void Q2_LocalFastPath_DoesNotFalseMatchMediaQuestions(string command)
+    {
+        var match = new LocalFastPathExecutor().TryMatch(command);
+        Assert.False(match.Matched);
+    }
+
+    [Fact]
+    public void Q4_LiveStepLabel_AdaptsDynamicallyToUserLanguageAndModelDescription()
+    {
+        // Prefers concise model description in ANY language (Turkish, English, German, Arabic, etc.)
+        Assert.Equal("Gmail gelen kutusu okunuyor", AgentOrchestrator.FormatLiveStepLabel(
+            new[] { new DesktopAction { Type = "click", Description = "Gmail gelen kutusu okunuyor" } }, "tr", "maillere bak"));
+        Assert.Equal("Updating summary report", AgentOrchestrator.FormatLiveStepLabel(
+            new[] { new DesktopAction { Type = "write_text_file", Description = "Updating summary report" } }, "en", "update report"));
+        Assert.Equal("Bericht wird aktualisiert", AgentOrchestrator.FormatLiveStepLabel(
+            new[] { new DesktopAction { Type = "write_text_file", Description = "Bericht wird aktualisiert" } }, "de", "Bericht aktualisieren"));
+
+        // Instant localized fallback when model omits description
+        Assert.Contains("rapor.txt", AgentOrchestrator.FormatLiveStepLabel(
+            new[] { new DesktopAction { Type = "read_text_file", AppOrPath = @"Desktop\rapor.txt" } }, "tr", "rapora bak"));
+        Assert.Contains("Reading", AgentOrchestrator.FormatLiveStepLabel(
+            new[] { new DesktopAction { Type = "read_text_file", AppOrPath = @"Desktop\report.txt" } }, "en", "read report"));
+    }
+
+    [Fact]
+    public async Task Q1_Q4_Orchestrator_PreservesCompletionSummaryAfterPriorSuccessAndEmitsLiveStepChain()
+    {
+        var replay = new MockReplayHandler();
+        using var http = new HttpClient(replay) { Timeout = TimeSpan.FromSeconds(10) };
+        var settings = new AppSettings { MicrophoneEnabled = false, EnableLocalOcr = false, SaveDiagnosticLogs = false, DailyBudgetUsd = 2 };
+        var secrets = new DpapiSecretStore(_dir.FullName);
+        secrets.SaveApiKey("local-test-only");
+        using var memory = new MemoryStore(_dir.FullName);
+        using var budget = new CostBudgetTracker(settings, _dir.FullName);
+        var decisions = new DecisionsClient(http, settings, secrets, budget);
+        var fast = new LocalFastPathExecutor();
+        using var screen = new ScreenCaptureEngine(settings);
+        var input = new NativeInputEngine();
+        var uia = new UiAutomationEngine();
+        using var monitor = new UserTakeoverMonitor();
+        var safety = new ActionSafetyPolicy();
+        var responses = new ResponsesClient(http, settings, secrets, budget);
+        using var agent = new AgentOrchestrator(settings, secrets, screen, new(settings), input, uia, monitor,
+            new(settings, input, uia, screen, safety, new(), monitor), new(http, settings, secrets, budget),
+            new(settings, secrets, budget), decisions, responses, new(settings, fast, decisions, memory),
+            fast, memory, budget, safety, new());
+
+        var emittedSteps = new List<(string Label, bool MarkDone, bool ClearAll)>();
+        agent.StepProgressUpdated += (lbl, done, clr) => emittedSteps.Add((lbl, done, clr));
+
+        static string SseCall(string id, string fnName, object args)
+        {
+            var evt = new
+            {
+                type = "response.completed",
+                response = new
+                {
+                    id,
+                    output = new object[]
+                    {
+                        new { type = "function_call", call_id = $"c_{id}", name = fnName, arguments = JsonSerializer.Serialize(args) }
+                    }
+                }
+            };
+            return "data: " + JsonSerializer.Serialize(evt) + "\n\n";
+        }
+
+        var outFile = Path.Combine(_dir.FullName, "html_demo.html");
+        int turn = 0;
+        replay.Reply = (body, _) =>
+        {
+            if (body["questions"] != null)
+                return Task.FromResult("""{"answers":[{"name":"route_target","choice":"routine_desktop","confidence":0.99}]}""");
+            turn++;
+            if (turn == 1)
+            {
+                // Step 1 succeeds (writes HTML file cleanly)
+                return Task.FromResult(SseCall("t1", "execute_desktop_actions", new
+                {
+                    actions = new object[]
+                    {
+                        new { type = "write_text_file", app_or_path = outFile, text = "<h1>OK</h1>", mode = "overwrite", description = "HTML dosyası kaydediliyor" }
+                    }
+                }));
+            }
+            if (turn == 2)
+            {
+                // Step 2 hits a non-fatal scope guard (e.g., Win+R blocked — exactly like real task 69ed19d003d9!)
+                return Task.FromResult(SseCall("t2", "execute_desktop_actions", new
+                {
+                    actions = new object[]
+                    {
+                        new { type = "hotkey", keys = new[] { "Win", "R" }, description = "Doğrulama penceresi deneniyor" }
+                    }
+                }));
+            }
+            // Step 3: Model inspects fresh screen and calls mark_task_complete -> MUST NOT be overwritten with "Sonuç doğrulanamadı."!
+            return Task.FromResult(SseCall("t3", "mark_task_complete", new { summary = "HTML dosyası başarıyla kaydedildi." }));
+        };
+
+        var result = await agent.SubmitCommandAsync("Tek bir HTML dosyası oluştur ve kaydet");
+        Assert.True(result.Succeeded, result.StatusSummary);
+        Assert.Equal("HTML dosyası başarıyla kaydedildi.", result.StatusSummary);
+        Assert.Contains(emittedSteps, e => e.Label == "HTML dosyası kaydediliyor");
+        Assert.True(emittedSteps.Last().ClearAll, "Live step chain should cleanly collapse when the task ends.");
+    }
 }

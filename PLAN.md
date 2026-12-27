@@ -103,3 +103,16 @@ Durum: **Uygulandı ve Doğrulandı**
 6. **P6 — Delta-Prompt Token Ekonomisi & Gerçek Terra Kapısı (`AgentOrchestrator.cs`):**
    - Zincirli turlarda zaten gönderilmiş sabit bağlam (sohbet geçmişi, hafıza, yollar, önceki adımlar, değişmeyen UIA) tekrar gönderilmez ve saf yerel dosya adımlarından sonra değişmeyen ekran görüntüsü tekrar eklenmez (~%55–60 daha az yeni input token).
    - Yerel politika/yol/odak uyarıları gereksiz `gpt-6.1-terra` eskalasyonunu tetiklemez.
+
+---
+
+# CB Desktop Agent v1.2.1 — Doğrulama, Medya/WASAPI Dayanıklılığı, Canlı Adım Zinciri & Kompakt Overlay
+
+Tarih: 2026-12-27 | Geliştirici: Cenk Barut  
+Durum: **Uygulandı ve Doğrulandı**
+
+1. **Q1 — Doğrulama & Tamamlama Motoru (`AgentOrchestrator.cs`):** OS/UIA'dan kesin `Success=true` dönen deterministik işlemler (`ui_invoke`, `media_state`, `volume_*`, dosya araçları vb.) küçük piksel değişiminde `verificationPending` kilitlemez; öncesinde başarılı adımlar yapılmışken `mark_task_complete` özeti `"Sonuç doğrulanamadı."` ile ezilmez.
+2. **Q2 — Çoklu-Oturum Medya & Doğal Hızlı Yol (`ComputerUseEngine.cs`, `LocalFastPathExecutor.cs`):** `media_state(pause)` Windows SMTC üzerindeki aktif `Playing` tüm oturumları tek seferde duraklatır; `"şu arka plandaki çalan müziği keser misin tamamen"` gibi doğal komutlar \$0 yerel hızlı yolda çalışır.
+3. **Q3 — WASAPI Ses Dayanıklılığı (`WasapiAudioEngine.cs`):** `Role.Console`/`Multimedia` önceliğiyle Windows Communications ducking/Bluetooth HFP arka plan ses kesilmesi önlendi; cihaz kopması/değişimi sonrası otomatik kurtarma eklendi.
+4. **Q4 — Çok Dilli Canlı Adım-Adım Zincir (`AgentOrchestrator.cs`, `OverlayWindow.xaml/.cs`):** `StepProgressUpdated` olayı ile 3 satırlık kompakt zincir (`✓` / `▸`) kullanıcının dilinde \$0 ek çağrıyla gösterilir ve bitince kapanır.
+5. **Q5 — Ultra-Kompakt Engellemeyen Overlay (`OverlayWindow.xaml/.cs`, `DarkTechTheme.xaml`):** `52×52` küre, `316px` kart, kart içine tam sığan ikon-öncelikli mikro kontrol çubuğu, tek tık küreye küçült (`—`), `Enter`/`Esc` ile otomatik kapanan metin kutusu ve çoklu monitör/DPI kenetlenmesi.

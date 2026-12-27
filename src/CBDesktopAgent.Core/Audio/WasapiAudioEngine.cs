@@ -32,6 +32,11 @@ public sealed class WasapiAudioEngine : IDisposable
     private int _systemAudioRingBytes;
 
     private bool _micSpeaking;
+    private volatile bool _micDesiredRunning;
+    private volatile bool _sysDesiredRunning;
+    private volatile bool _disposed;
+    private int _micRecoveryAttempts;
+    private int _sysRecoveryAttempts;
     private DateTimeOffset _lastVoiceDetectedAt = DateTimeOffset.MinValue;
     private DateTimeOffset _speechStartedAt = DateTimeOffset.MinValue;
 
@@ -60,6 +65,18 @@ public sealed class WasapiAudioEngine : IDisposable
         _settings = settings;
     }
 
+    private static MMDevice GetPreferredCaptureDevice(MMDeviceEnumerator enumerator)
+    {
+        // Prefer Console / Multimedia roles over Communications to prevent Windows Communications ducking
+        // or Bluetooth HFP profile switching from cutting background music/video audio!
+        foreach (var role in new[] { Role.Console, Role.Multimedia, Role.Communications })
+        {
+            try { return enumerator.GetDefaultAudioEndpoint(DataFlow.Capture, role); }
+            catch { }
+        }
+        return enumerator.GetDefaultAudioEndpoint(DataFlow.Capture, Role.Multimedia);
+    }
+
     public static List<AudioDeviceInfo> ListMicrophoneDevices()
     {
         var result = new List<AudioDeviceInfo>();
@@ -69,7 +86,7 @@ public sealed class WasapiAudioEngine : IDisposable
             string? defaultId = null;
             try
             {
-                using var def = enumerator.GetDefaultAudioEndpoint(DataFlow.Capture, Role.Communications);
+                using var def = GetPreferredCaptureDevice(enumerator);
                 defaultId = def.ID;
             }
             catch { }
@@ -184,6 +201,8 @@ public sealed class WasapiAudioEngine : IDisposable
     {
         lock (_micLock)
         {
+            if (_disposed) return;
+            _micDesiredRunning = true;
             if (IsMicrophoneRunning) return;
             try
             {
@@ -191,7 +210,7 @@ public sealed class WasapiAudioEngine : IDisposable
                 _micPrevSample = 0;
                 _vad.Reset();
                 _preSpeechRing.Clear();
-            _preSpeechBytes = 0;
+                _preSpeechBytes = 0;
                 _utteranceBuffer.SetLength(0);
                 _micSpeaking = false;
 
@@ -201,7 +220,7 @@ public sealed class WasapiAudioEngine : IDisposable
                 {
                     try { device = enumerator.GetDevice(_settings.SelectedMicrophoneDeviceId); } catch { }
                 }
-                device ??= enumerator.GetDefaultAudioEndpoint(DataFlow.Capture, Role.Communications);
+                device ??= GetPreferredCaptureDevice(enumerator);
 
                 _micCapture = new WasapiCapture(device);
                 _micCapture.DataAvailable += OnMicDataAvailable;
@@ -219,7 +238,12 @@ public sealed class WasapiAudioEngine : IDisposable
 
     public void StopMicrophone()
     {
-        lock (_micLock) StopMicrophoneInternal();
+        lock (_micLock)
+        {
+            _micDesiredRunning = false;
+            _micRecoveryAttempts = 0;
+            StopMicrophoneInternal();
+        }
     }
 
     private void StopMicrophoneInternal()
@@ -248,6 +272,8 @@ public sealed class WasapiAudioEngine : IDisposable
     {
         lock (_sysLock)
         {
+            if (_disposed) return;
+            _sysDesiredRunning = true;
             if (IsSystemAudioRunning) return;
             try
             {
@@ -271,7 +297,12 @@ public sealed class WasapiAudioEngine : IDisposable
 
     public void StopSystemAudio()
     {
-        lock (_sysLock) StopSystemAudioInternal();
+        lock (_sysLock)
+        {
+            _sysDesiredRunning = false;
+            _sysRecoveryAttempts = 0;
+            StopSystemAudioInternal();
+        }
     }
 
     private void StopSystemAudioInternal()
@@ -298,6 +329,7 @@ public sealed class WasapiAudioEngine : IDisposable
     private void OnMicDataAvailable(object? sender, WaveInEventArgs e)
     {
         if (e.BytesRecorded <= 0 || _micCapture == null) return;
+        Volatile.Write(ref _micRecoveryAttempts, 0);
         try
         {
             var (pcm24k, rms) = ResampleToPcm24kMono(
@@ -410,6 +442,7 @@ public sealed class WasapiAudioEngine : IDisposable
     private void OnSystemDataAvailable(object? sender, WaveInEventArgs e)
     {
         if (e.BytesRecorded <= 0 || _loopbackCapture == null) return;
+        Volatile.Write(ref _sysRecoveryAttempts, 0);
         try
         {
             var (pcm24k, rms) = ResampleToPcm24kMono(
@@ -440,14 +473,69 @@ public sealed class WasapiAudioEngine : IDisposable
 
     private void OnMicRecordingStopped(object? sender, StoppedEventArgs e)
     {
+        bool shouldRecover;
+        lock (_micLock)
+        {
+            IsMicrophoneRunning = false;
+            _micSpeaking = false;
+            shouldRecover = _micDesiredRunning && !_disposed;
+        }
         if (e.Exception != null)
             AudioError?.Invoke($"Microphone disconnected/stopped: {e.Exception.Message}");
+
+        if (shouldRecover)
+        {
+            int attempt = Interlocked.Increment(ref _micRecoveryAttempts);
+            if (attempt <= 3)
+            {
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        await Task.Delay(600 * attempt).ConfigureAwait(false);
+                        if (_micDesiredRunning && !_disposed)
+                        {
+                            lock (_micLock) StopMicrophoneInternal();
+                            StartMicrophone();
+                        }
+                    }
+                    catch { }
+                });
+            }
+        }
     }
 
     private void OnSystemRecordingStopped(object? sender, StoppedEventArgs e)
     {
+        bool shouldRecover;
+        lock (_sysLock)
+        {
+            IsSystemAudioRunning = false;
+            shouldRecover = _sysDesiredRunning && !_disposed;
+        }
         if (e.Exception != null)
             AudioError?.Invoke($"System audio stopped: {e.Exception.Message}");
+
+        if (shouldRecover)
+        {
+            int attempt = Interlocked.Increment(ref _sysRecoveryAttempts);
+            if (attempt <= 3)
+            {
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        await Task.Delay(600 * attempt).ConfigureAwait(false);
+                        if (_sysDesiredRunning && !_disposed)
+                        {
+                            lock (_sysLock) StopSystemAudioInternal();
+                            StartSystemAudio();
+                        }
+                    }
+                    catch { }
+                });
+            }
+        }
     }
 
     private static (byte[] Pcm16Bytes, double Rms) ResampleToPcm24kMono(
@@ -527,6 +615,7 @@ public sealed class WasapiAudioEngine : IDisposable
 
     public void Dispose()
     {
+        _disposed = true;
         StopMicrophone();
         StopSystemAudio();
         _utteranceBuffer.Dispose();

@@ -696,21 +696,71 @@ public sealed class ComputerUseEngine
                 {
                     var manager = await Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager.RequestAsync().AsTask(ct);
                     var sessions = manager.GetSessions();
-                    if (sessions.Count != 1) return new() { Message = "No unique media session." };
-                    var session = sessions[0];
-                    var desired = action.Text == "play"
-                        ? Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing
-                        : Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPlaybackStatus.Paused;
-                    if (session.GetPlaybackInfo().PlaybackStatus != desired)
+                    bool wantPlay = string.Equals(action.Text, "play", StringComparison.OrdinalIgnoreCase);
+
+                    if (!wantPlay)
                     {
-                        ct.ThrowIfCancellationRequested();
-                        bool sent = await (action.Text == "play" ? session.TryPlayAsync() : session.TryPauseAsync()).AsTask(ct);
-                        if (!sent) return new() { Message = "Media session rejected action." };
-                        for (int i = 0; i < 8 && session.GetPlaybackInfo().PlaybackStatus != desired; i++)
-                            await Task.Delay(50, ct);
+                        // Pause ALL actively Playing Windows media sessions (Chrome, Media Player, Spotify, etc.)
+                        // without touching system master volume or failing when multiple apps exist!
+                        var playing = sessions
+                            .Where(s => s.GetPlaybackInfo().PlaybackStatus == Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing)
+                            .ToList();
+
+                        if (playing.Count == 0)
+                        {
+                            return sessions.Count > 0
+                                ? new() { Success = true, LayerUsed = ActionExecutionLayer.LocalSystemCommand, Message = "Arka plandaki medya zaten duraklatılmış." }
+                                : new() { Success = false, LayerUsed = ActionExecutionLayer.LocalSystemCommand, Message = "Aktif Windows medya oturumu bulunamadı." };
+                        }
+
+                        int pausedAttempted = 0;
+                        foreach (var session in playing)
+                        {
+                            ct.ThrowIfCancellationRequested();
+                            bool sent = await session.TryPauseAsync().AsTask(ct);
+                            if (!sent) sent = await session.TryStopAsync().AsTask(ct);
+                            if (sent) pausedAttempted++;
+                        }
+
+                        for (int i = 0; i < 10 && playing.Any(s => s.GetPlaybackInfo().PlaybackStatus == Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing); i++)
+                            await Task.Delay(45, ct).ConfigureAwait(false);
+
+                        int stillPlaying = playing.Count(s => s.GetPlaybackInfo().PlaybackStatus == Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing);
+                        bool allPaused = pausedAttempted > 0 && stillPlaying == 0;
+                        return new()
+                        {
+                            Success = allPaused,
+                            LayerUsed = ActionExecutionLayer.LocalSystemCommand,
+                            Message = allPaused
+                                ? (playing.Count == 1 ? "Arka plandaki medya duraklatıldı." : $"Arka plandaki {playing.Count} medya oturumu duraklatıldı.")
+                                : "Medya oturumu duraklatma isteğini onaylamadı."
+                        };
                     }
-                    return new() { Success = session.GetPlaybackInfo().PlaybackStatus == desired,
-                        LayerUsed = ActionExecutionLayer.LocalSystemCommand, Message = $"Media: {session.GetPlaybackInfo().PlaybackStatus}" };
+                    else
+                    {
+                        var targetSession = manager.GetCurrentSession()
+                            ?? sessions.FirstOrDefault(s => s.GetPlaybackInfo().PlaybackStatus == Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPlaybackStatus.Paused)
+                            ?? sessions.FirstOrDefault();
+                        if (targetSession == null)
+                            return new() { Success = false, LayerUsed = ActionExecutionLayer.LocalSystemCommand, Message = "Devam ettirilecek aktif medya oturumu bulunamadı." };
+
+                        var desired = Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
+                        if (targetSession.GetPlaybackInfo().PlaybackStatus != desired)
+                        {
+                            ct.ThrowIfCancellationRequested();
+                            bool sent = await targetSession.TryPlayAsync().AsTask(ct);
+                            if (!sent) return new() { Message = "Media session rejected play action." };
+                            for (int i = 0; i < 10 && targetSession.GetPlaybackInfo().PlaybackStatus != desired; i++)
+                                await Task.Delay(45, ct).ConfigureAwait(false);
+                        }
+                        bool nowPlaying = targetSession.GetPlaybackInfo().PlaybackStatus == desired;
+                        return new()
+                        {
+                            Success = nowPlaying,
+                            LayerUsed = ActionExecutionLayer.LocalSystemCommand,
+                            Message = nowPlaying ? "Medya oynatılıyor." : "Medya başlatılamadı."
+                        };
+                    }
                 }
                 case "open_app":
                 {

@@ -1,12 +1,12 @@
 import os
 
-dist_dir = os.path.join("dist", "CB Desktop Agent v1.2")
+dist_dir = os.path.join("dist", "CB Desktop Agent v1.2.1")
 os.makedirs(dist_dir, exist_ok=True)
 
 files = {
     "VERSION.txt": """CB Desktop Agent
-Version: 1.2.0
-Build Number: 1.2.0.20261227
+Version: 1.2.1
+Build Number: 1.2.1.20261227
 Build Date: 2026-12-27
 Target Platform: Windows 10 (19041+) & Windows 11 x64
 Runtime: .NET 10.0 (Self-Contained win-x64)
@@ -15,6 +15,14 @@ Developer: Cenk Barut
 
     "CHANGELOG.txt": """CB Desktop Agent — Changelog
 Developed by Cenk Barut
+
+[v1.2.1] — 2026-12-27
+UX, Ses Dayanıklılığı, Doğrulama ve Kompakt Overlay Güncellemesi:
+- Doğrulama & tamamlama motoru: Başarılı UIA/OS deterministik işlemler (Sessiz, Duraklat, dosya araçları vb.) sonrası veya öncesinde başarılı adımlar tamamlanmışken modelin mark_task_complete özetinin 'Sonuç doğrulanamadı.' ile ezilmesi tamamen giderildi.
+- Çoklu-oturum medya kontrolü & doğal hızlı yol: Windows SMTC üzerinde birden fazla medya oturumu (Chrome + Medya Oynatıcı + Spotify) varken aktif çalan tüm oturumlar $0 maliyetle duraklatılır; 'şu arka plandaki çalan müziği keser misin tamamen' gibi doğal komutlar ekran takibi kapalı olsa dahi anında çalışır.
+- WASAPI ses dayanıklılığı: Varsayılan mikrofon Role.Console/Multimedia öncelikli açılır (Windows Communications ducking / Bluetooth HFP arka plan ses kesilmesini önler); cihaz kopması/değişimi sonrası otomatik kurtarma eklendi.
+- Canlı, çok dilli adım-adım zincir akışı: Görev çalışırken kartın altında 3 satırlık kompakt zincir (✓ tamamlanan / ▸ aktif adım) kullanıcının dilinde $0 ek çağrıyla gösterilir ve bitince otomatik kapanır.
+- Ultra-kompakt engellemeyen yüzen overlay: 52x52 küre, 316px kompakt kart, kart genişliğine sığan ikon-öncelikli mikro kontrol çubuğu, tek tık küreye küçültme (—), yazılı komut kutusunun otomatik kapanması ve çoklu monitör/DPI ekran kenarı kenetlenmesi.
 
 [v1.2.0] — 2026-12-27
 Mimari İyileştirmeler, Maliyet/F-P Optimizasyonu ve Kararlılık Güncellemesi:

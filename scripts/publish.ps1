@@ -1,14 +1,12 @@
 param(
-    [string]$Version = "1.2.0"
+    [string]$Version = "1.2.1"
 )
 $ErrorActionPreference = "Stop"
 
 $dotnet = Join-Path $env:LOCALAPPDATA "Microsoft\dotnet\dotnet.exe"
 if (-not (Test-Path $dotnet)) { $dotnet = "dotnet" }
 
-$verParts = $Version.Split('.')
-$shortVer = if ($verParts.Length -ge 2) { "$($verParts[0]).$($verParts[1])" } else { $Version }
-$distRoot = Join-Path $PSScriptRoot "..\dist\CB Desktop Agent v$shortVer"
+$distRoot = Join-Path $PSScriptRoot "..\dist\CB Desktop Agent v$Version"
 $appOut = Join-Path $distRoot "App"
 
 if (Test-Path $appOut) { Remove-Item -Recurse -Force $appOut }
@@ -56,7 +54,7 @@ $isccCandidates = @(
 $iscc = $isccCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
 if ($iscc) {
     Write-Host "=== Building Windows Installer (CBDesktopAgent_Setup.exe v$Version) ===" -ForegroundColor Cyan
-    & $iscc "/DMyAppVersion=$Version" "/DMyShortVersion=$shortVer" (Join-Path $PSScriptRoot "installer.iss")
+    & $iscc "/DMyAppVersion=$Version" "/DMyShortVersion=$Version" (Join-Path $PSScriptRoot "installer.iss")
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 } else {
     Write-Warning "Inno Setup (ISCC.exe) not found; skipped CBDesktopAgent_Setup.exe compilation."

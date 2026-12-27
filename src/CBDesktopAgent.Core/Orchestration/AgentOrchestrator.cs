@@ -70,6 +70,7 @@ public sealed class AgentOrchestrator : IDisposable
     public event Action<AgentVisualState>? VisualStateChanged;
     public event Action<string, bool>? AssistantStreamUpdated; // (text, isReset)
     public event Action<string, bool>? ParallelChatUpdated;
+    public event Action<string, bool, bool>? StepProgressUpdated; // (stepLabel, markPreviousDone, clearAll)
     public event Action<string>? HeardTranscriptUpdated;
     public event Action<string>? DiagnosticLogged;
     public event Action<string>? RealtimeConnectionChanged;
@@ -466,6 +467,7 @@ public sealed class AgentOrchestrator : IDisposable
         if (!quiet)
         {
             ParallelChatUpdated?.Invoke(string.Empty, true);
+            StepProgressUpdated?.Invoke(string.Empty, false, true);
             AssistantStreamUpdated?.Invoke(reason, true);
         }
         LogDiag($"[STOP] {reason}");
@@ -1055,6 +1057,7 @@ public sealed class AgentOrchestrator : IDisposable
                 SetState(AgentVisualState.Acting);
                 history.ModelUsed = "local-fast-path";
                 history.FirstResponseMs = sw.ElapsedMilliseconds;
+                StepProgressUpdated?.Invoke(FormatLiveStepLabel(fast.Actions, _settings.UiLanguage, userCommand), false, false);
                 AssistantStreamUpdated?.Invoke(fast.Description, true);
                 var local = fast.Actions[0];
                 if (local.Type is "scroll" or "continuous_scroll")
@@ -1152,6 +1155,7 @@ public sealed class AgentOrchestrator : IDisposable
                 }
                 owner?.Dispose();
                 _desktopActionGate.Release();
+                StepProgressUpdated?.Invoke(string.Empty, true, true);
                 if (!_isDesktopTaskActive && epoch == Interlocked.Read(ref _epoch))
                     SetState(_settings.MicrophoneEnabled ? AgentVisualState.Listening : AgentVisualState.Idle);
                 FinalizeTask(history, sw);
@@ -1255,6 +1259,7 @@ public sealed class AgentOrchestrator : IDisposable
         bool isLikelyPureChat = false)
     {
         SetState(AgentVisualState.Thinking);
+        StepProgressUpdated?.Invoke(string.Empty, false, true);
         AssistantStreamUpdated?.Invoke(isLikelyPureChat ? string.Empty : "Ekran inceleniyor...", true);
 
         string activeModel = initialRoute.PrimaryModel == ModelTier.TerraMedium
@@ -1272,6 +1277,8 @@ public sealed class AgentOrchestrator : IDisposable
         var tried = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var approvedCategoriesForTask = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         bool verificationPending = false;
+        int successfulStepsInTask = 0;
+        bool lastBatchHadHardError = false;
         int consecutiveFailures = 0;
         int consecutiveNoEffect = 0;
         int terraConsecutiveSuccesses = 0;
@@ -1398,6 +1405,8 @@ public sealed class AgentOrchestrator : IDisposable
                     verificationPending = false;
                     if (obstacleNote == null || !obstacleNote.StartsWith("USER_HANDED_BACK_CONTROL:", StringComparison.Ordinal))
                         obstacleNote = null;
+                    string shortSteer = liveSteering.Length > 52 ? liveSteering[..52] + "…" : liveSteering;
+                    StepProgressUpdated?.Invoke($"↳ {shortSteer}", false, false);
                     LogDiag($"[Steering] Applied to turn {step}: {liveSteering}");
                 }
             }
@@ -1552,7 +1561,9 @@ public sealed class AgentOrchestrator : IDisposable
                     "Escalation unavailable. Use a different in-scope method or report the specific blocker.")).ToList();
                 if (++narrationNudgeCount > 1)
                 {
-                    history.StatusSummary = "İlerleme doğrulanamadı.";
+                    history.StatusSummary = taskNotes.Count > 0
+                        ? $"İşlem ek ilerleme sağlayamadı. Son durum: {taskNotes[^1]}"
+                        : "İşlemde yeni ilerleme doğrulanamadı.";
                     AssistantStreamUpdated?.Invoke(history.StatusSummary, true);
                     return;
                 }
@@ -1602,10 +1613,13 @@ public sealed class AgentOrchestrator : IDisposable
                     continue;
                 }
 
-                history.Succeeded = turn.TaskCompleted && !verificationPending;
+                bool unverifiedZeroProgress = verificationPending && successfulStepsInTask == 0 && lastBatchHadHardError;
+                history.Succeeded = turn.TaskCompleted && !unverifiedZeroProgress;
                 history.StatusSummary = history.Succeeded
                     ? (turn.CompletionSummary ?? (turn.AssistantText.Length > 0 ? turn.AssistantText : "Görev tamamlandı."))
-                    : (!turn.TaskCompleted && turn.AssistantText.Length > 0 ? turn.AssistantText : "Sonuç doğrulanamadı.");
+                    : (turn.TaskCompleted && !string.IsNullOrWhiteSpace(turn.CompletionSummary)
+                        ? $"İşlem tam doğrulanamadı: {turn.CompletionSummary}"
+                        : (turn.AssistantText.Length > 0 ? turn.AssistantText : "Sonuç doğrulanamadı."));
                 AssistantStreamUpdated?.Invoke(history.StatusSummary, true);
                 _memory.AddSessionTurn("assistant", history.StatusSummary);
                 if (history.Succeeded && history.StepsExecuted.Count > 0 && history.StepsExecuted.All(s => !s.Contains("ERR")))
@@ -1680,6 +1694,10 @@ public sealed class AgentOrchestrator : IDisposable
                 return;
             }
             SetState(AgentVisualState.Acting);
+            StepProgressUpdated?.Invoke(
+                FormatLiveStepLabel(turn.PlannedActions, _settings.UiLanguage, originalGoal),
+                step > 1,
+                false);
             if (history.FirstActionMs == 0)
             {
                 history.FirstActionMs = taskSw.ElapsedMilliseconds;
@@ -1785,6 +1803,14 @@ public sealed class AgentOrchestrator : IDisposable
                 AssistantStreamUpdated?.Invoke(history.StatusSummary, true);
                 return;
             }
+            bool allDeterministicSucceeded = batchResults.Count > 0 && batchResults.All(r => r.Success) &&
+                turn.PlannedActions.Where(a => !a.Type.StartsWith("wait")).All(a =>
+                    a.Type is "ui_invoke" or "ui_set_value" or "media_state" or "volume_up" or "volume_down" or
+                    "volume_mute" or "set_volume" or "maximize_window" or "focus_window" or
+                    "list_directory" or "read_text_file" or "write_text_file" or "read_clipboard" or "copy_latest_download");
+            if (batchResults.Any(r => r.Success))
+                successfulStepsInTask++;
+            lastBatchHadHardError = batchResults.Any(r => !r.Success && !r.AbortedByScreenChange);
             bool pureLocalDataTurn = turn.PlannedActions.All(a =>
                 a.Type is "list_directory" or "read_text_file" or "read_clipboard" ||
                 (a.Type == "write_text_file" && a.OpenAfter != true));
@@ -1792,7 +1818,7 @@ public sealed class AgentOrchestrator : IDisposable
                 "scroll" or "drag" or "type_text" or "ui_invoke" or "hotkey" or "paste" or "delete_selection");
             bool abortedByFocusShift = batchResults.Any(r => r.AbortedByScreenChange);
             lastTurnHadMouseClick = turn.PlannedActions.Any(a => a.Type is "click" or "double_click" or "right_click" or "drag" or "move" or "ui_invoke");
-            verificationPending = batchResults.Any(r => !r.Success && !r.AbortedByScreenChange);
+            verificationPending = lastBatchHadHardError;
 
             if (pureLocalDataTurn && batchResults.All(r => r.Success))
             {
@@ -1825,9 +1851,11 @@ public sealed class AgentOrchestrator : IDisposable
                     bool screenUnchanged = verifySnap.PerceptualHash == preHash && verifySnap.ActiveWindowHandle == preHwnd &&
                         before.ActiveWindowTitle == verifySnap.ActiveWindowTitle &&
                         !before.IsRegionalCrop && !ScreenCaptureEngine.HasChanged(before, verifySnap, turn.PlannedActions);
-                    verificationPending |= screenUnchanged;
-                    if (screenUnchanged)
+                    // OS/UIA-confirmed deterministic actions (e.g. UIA 'Sessiz', 'Duraklat', checkbox toggle) can succeed with
+                    // only a tiny icon/audio change—never falsely mark them as unverified or stall/override mark_task_complete!
+                    if (screenUnchanged && !allDeterministicSucceeded)
                     {
+                        verificationPending = true;
                         consecutiveNoEffect++;
                         obstacleNote = (continuousLoop && consecutiveNoEffect >= 2)
                             ? $"No visible effect (x{consecutiveNoEffect}). Check if the game/input box lost keyboard focus (click inside the active canvas/input once), check if Game Over/popup/overlay appeared, or try different directions/controls instead of repeating blocked moves!"
@@ -2153,10 +2181,70 @@ public sealed class AgentOrchestrator : IDisposable
         - For reading, creating, appending, or editing local text/report/code/HTML/CSV/MD files on Desktop/Documents/Downloads, ALWAYS prefer list_directory, read_text_file, and write_text_file (with open_after=true if the user wants to view the updated file in VS Code/editor)—1 instant 0ms step instead of 20 slow GUI scrolls or Ctrl+F searches!
         - When extracting long email/page content, you may select/copy + read_clipboard in 1 turn instead of scrolling many times.
         - On multi-item tasks (e.g., reading several emails/pages then writing a report), ALWAYS pass a concise progress_note in execute_desktop_actions capturing the key facts you already extracted so your working memory stays 100% intact across turns!
+        - LIVE STATUS RULE: Set a brief 3-6 word user-language description on the first action of each turn (e.g. 'Gmail açılıyor', 'Rapor dosyası güncelleniyor' in Turkish or matching the user's language) so the compact live step strip stays clear.
         - Use copy_latest_download when copying a freshly downloaded file to Desktop/Documents. Use regional zoom only for tiny illegible controls.
         Verify the requested state (exact file/folder name, field value, player state or game turn). Never toggle twice blindly. If one method fails, DO NOT give up or blame Windows—persistently try 2–3 distinct in-scope alternative methods before reporting a blocker. Wait locally for external changes. Escalate only after distinct physical failures. Stop at OS UAC/admin denial or user denial.
         Call mark_task_complete with a concise summary only after verifying the goal. Otherwise ask a question or report the specific blocker. No filler or promises. Save memory only on explicit request.
         """;
+
+    internal static string FormatLiveStepLabel(IReadOnlyList<DesktopAction> actions, string? uiLanguage, string? userGoal)
+    {
+        if (actions == null || actions.Count == 0) return string.Empty;
+        var primary = actions.FirstOrDefault(a => a.Type is not ("wait" or "wait_for_screen_change")) ?? actions[0];
+
+        // 1. Prefer the model's own concise user-language description when present (dynamic multilingual support at $0 extra call!)
+        var desc = (primary.Description ?? string.Empty).Trim();
+        if (desc.Length is >= 3 and <= 76 && !desc.StartsWith('{') && !desc.StartsWith('['))
+            return desc;
+
+        // 2. Instant $0 localized fallback based on user language
+        bool turkish = string.Equals(uiLanguage, "tr", StringComparison.OrdinalIgnoreCase) ||
+                       (!string.IsNullOrWhiteSpace(userGoal) && Regex.IsMatch(userGoal,
+                           @"[çğıöşüÇĞİÖŞÜ]|\b(aç|kapat|yaz|oku|rapor|kaydır|tıkla|ekran|müzik|ses|durdur|dosya)\b",
+                           RegexOptions.IgnoreCase));
+
+        static string Short(string? s, int max = 26)
+        {
+            var t = (s ?? string.Empty).Trim();
+            if (t.Contains('\\') || t.Contains('/'))
+                t = Path.GetFileName(t.TrimEnd('\\', '/'));
+            return t.Length <= max ? t : t[..max] + "…";
+        }
+
+        string tName = Short(primary.TargetName);
+        string pathName = Short(primary.AppOrPath ?? primary.Text);
+        string keysStr = primary.Keys is { Count: > 0 } ? string.Join("+", primary.Keys) : "";
+
+        return primary.Type switch
+        {
+            "open_app" => turkish ? $"{(pathName.Length > 0 ? pathName : "Uygulama")} açılıyor" : $"Opening {(pathName.Length > 0 ? pathName : "app")}",
+            "focus_window" => turkish ? $"{(tName.Length > 0 ? tName : "Pencere")} odaklanıyor" : $"Switching to {(tName.Length > 0 ? tName : "window")}",
+            "list_directory" => turkish ? $"{(pathName.Length > 0 ? pathName : "Klasör")} listeleniyor" : $"Listing {(pathName.Length > 0 ? pathName : "folder")}",
+            "read_text_file" => turkish ? $"{(pathName.Length > 0 ? pathName : "Dosya")} okunuyor" : $"Reading {(pathName.Length > 0 ? pathName : "file")}",
+            "write_text_file" => turkish ? $"{(pathName.Length > 0 ? pathName : "Dosya")} güncelleniyor" : $"Updating {(pathName.Length > 0 ? pathName : "file")}",
+            "read_clipboard" => turkish ? "Pano içeriği okunuyor" : "Reading clipboard",
+            "copy_latest_download" => turkish ? "Son indirilen dosya kopyalanıyor" : "Copying latest download",
+            "ui_invoke" or "click" or "double_click" or "right_click" =>
+                tName.Length > 0
+                    ? (turkish ? $"'{tName}' tıklanıyor" : $"Clicking '{tName}'")
+                    : (turkish ? "Hedef öğeye tıklanıyor" : "Clicking target"),
+            "type_text" or "ui_set_value" or "paste" => turkish ? "Metin yazılıyor" : "Typing text",
+            "scroll" or "continuous_scroll" => primary.Direction == "up"
+                ? (turkish ? "Yukarı kaydırılıyor" : "Scrolling up")
+                : (turkish ? "Aşağı kaydırılıyor" : "Scrolling down"),
+            "hotkey" => keysStr.Length > 0
+                ? (turkish ? $"{keysStr} kısayolu uygulanıyor" : $"Pressing {keysStr}")
+                : (turkish ? "Klavye kısayolu uygulanıyor" : "Pressing shortcut"),
+            "media_state" => string.Equals(primary.Text, "play", StringComparison.OrdinalIgnoreCase)
+                ? (turkish ? "Medya başlatılıyor" : "Playing media")
+                : (turkish ? "Arka plan medyası duraklatılıyor" : "Pausing background media"),
+            "volume_up" or "volume_down" or "volume_mute" or "set_volume" => turkish ? "Ses düzeyi ayarlanıyor" : "Adjusting volume",
+            "maximize_window" => turkish ? "Pencere büyütülüyor" : "Maximizing window",
+            "close_window" or "close_all_windows" => turkish ? "Pencere kapatılıyor" : "Closing window",
+            "wait" or "wait_for_screen_change" => turkish ? "Ekran güncellenmesi bekleniyor" : "Waiting for screen update",
+            _ => turkish ? "İşlem yürütülüyor" : "Executing action"
+        };
+    }
 
     internal static string ComputeNormalizedCoreSignature(IReadOnlyList<DesktopAction> actions)
     {

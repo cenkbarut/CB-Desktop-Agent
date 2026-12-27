@@ -87,12 +87,18 @@ public sealed class LocalFastPathExecutor
                 new() { new DesktopAction { Type = "continuous_scroll", Direction = dir, IntervalMs = secs * 1000, DeltaY = 650, Description = $"Timed scroll {dir} every {secs}s" } });
         }
 
-        // Instant media / video controls ($0 local, works globally via VK_MEDIA_PLAY_PAUSE even when video player lacks keyboard focus!)
-        if (Regex.IsMatch(lower, @"^(?:(?:şu\s+|bu\s+)?(?:videoyu|video|müziği|müzik|şarkıyı|oynatmayı)\s+)(?:durdur(?:ur\s*musun|abilir\s*misin|sana)?|duraklat(?:ır\s*mısın|abilir\s*misin|sana)?|başlat(?:ır\s*mısın|sana)?|oynat(?:ır\s*mısın|sana)?|devam\s+ettir(?:ir\s*misin)?)(?:\s+(?:bir\s+dakika|bi\s+dakika|lütfen|kanka))?$")
+        // Instant media / video controls ($0 local, multi-session SMTC: pauses ALL playing background media cleanly without needing screen tracking!)
+        if (Regex.IsMatch(lower,
+                @"^(?:(?:şu|bu|o)\s+)?(?:(?:arka\s*plan(?:da|daki)?|arkada(?:ki)?|şu\s*an(?:ki)?|çalan|oynayan|açık)\s+){0,3}(?:videoyu|video|müziği|müzik|şarkıyı|şarkı|medyayı|medya|oynatmayı)\s+(?:(?:tamamen|hemen|lütfen)\s+)*(?:durdur(?:ur\s*musun|abilir\s*misin|sana)?|duraklat(?:ır\s*mısın|abilir\s*misin|sana)?|kes(?:er\s*misin|ebilir\s*misin|sene)?|sustur(?:ur\s*musun|abilir\s*misin|sana)?|kapat(?:ır\s*mısın|abilir\s*misin|sana)?)(?:\s+(?:tamamen|hemen|bir\s+dakika|bi\s+dakika|lütfen|kanka))?$")
+            || Regex.IsMatch(lower,
+                @"^(?:(?:şu|bu|o)\s+)?(?:(?:arka\s*plan(?:da|daki)?|arkada(?:ki)?)\s+)?(?:videoyu|video|müziği|müzik|şarkıyı|şarkı|medyayı|oynatmayı)\s+(?:başlat(?:ır\s*mısın|abilir\s*misin|sana)?|oynat(?:ır\s*mısın|abilir\s*misin|sana)?|devam\s+ettir(?:ir\s*misin|ebilir\s*misin|sene)?)(?:\s+(?:lütfen|kanka))?$")
+            || Regex.IsMatch(lower, @"^(?:pause|stop)\s+(?:the\s+)?(?:background\s+)?(?:music|video|audio|media|playback|song)(?:\s+completely)?$")
+            || Regex.IsMatch(lower, @"^(?:play|resume)\s+(?:the\s+)?(?:music|video|media|song)$")
             || lower is "duraklat" or "duraklatır mısın" or "pause video" or "play video" or "pause" or "resume video")
             return new(true, "Medya durumu kontrol ediliyor.", new() { new DesktopAction
             {
-                Type = "media_state", Text = Regex.IsMatch(lower, @"\b(?:oynat|başlat|devam|play|resume)") ? "play" : "pause"
+                Type = "media_state", Text = Regex.IsMatch(lower, @"\b(?:oynat|başlat|devam|play|resume)") ? "play" : "pause",
+                Description = Regex.IsMatch(lower, @"\b(?:oynat|başlat|devam|play|resume)") ? "Medya başlatılıyor" : "Arka plan medyası duraklatılıyor"
             }});
         if (lower is "ileri sar" or "videoyu ileri sar" or "10 saniye ileri" or "ileri sarar mısın")
             return new LocalFastMatch(true, "Video ileri sarılıyor.", new() { new DesktopAction { Type = "hotkey", Keys = new() { "L" } } });

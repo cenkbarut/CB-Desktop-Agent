@@ -110,7 +110,7 @@
                             BorderThickness="{TemplateBinding BorderThickness}"
                             CornerRadius="11" Padding="{TemplateBinding Padding}">
                         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                            <Ellipse x:Name="Led" Width="6" Height="6" Fill="#475569" Margin="0,0,6,0"/>
+                            <Ellipse x:Name="Led" Width="5" Height="5" Fill="#475569" Margin="0,0,4,0"/>
                             <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
                         </StackPanel>
                     </Border>
