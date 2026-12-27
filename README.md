@@ -1,9 +1,15 @@
-# CB Desktop Agent v1.2.1
+# CB Desktop Agent v1.2.2
 
 **Developed by Cenk Barut**  
 Target Platform: Windows 10 (Build 19041+) & Windows 11 x64 (.NET 10 / WPF)
 
 Modern, multilingual, economical, adaptive Windows AI Computer Use Agent powered by your own OpenAI API key (BYOK), with **text-only animated streaming responses** (AI voice output / TTS permanently disabled).
+
+## What's New in v1.2.2
+
+- **Progress-Driven Workflow Continuity:** Long multi-page workflows actively making progress are never arbitrarily halted at step 35; pausing triggers only on genuine stagnation (10 consecutive zero-progress turns) or at a 90-step upper ceiling.
+- **Turkish Verb Inflections & Affirmative Continuation Routing:** Commands like `"tıklayıp tüm testleri yap dur diyene kadar"` route directly to desktop execution with zero unnecessary chat detours, and follow-up affirmations (`"evet başla"`, `"izin veriyorum"`) inherit desktop tools and continuous-loop intent seamlessly.
+- **Ellipsis-Tolerant Window Focusing & Accurate Upload Signatures:** `focus_window` handles truncated `OPEN WINDOWS` titles (`…` / `[proc]`) on the first attempt, and ping-pong signatures include typed text/line ranges so sequential multi-file uploads (`PNG` → `TXT`) never false-trigger cycle warnings.
 
 ## What's New in v1.2.1
 

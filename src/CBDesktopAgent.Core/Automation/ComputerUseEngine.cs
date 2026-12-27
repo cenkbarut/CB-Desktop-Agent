@@ -1207,7 +1207,7 @@ public sealed class ComputerUseEngine
             var entries = di.EnumerateFileSystemInfos()
                 .Where(e => !e.Name.Equals("desktop.ini", StringComparison.OrdinalIgnoreCase))
                 .OrderByDescending(e => e.LastWriteTimeUtc)
-                .Take(40)
+                .Take(25)
                 .Select(e => e is FileInfo fi
                     ? $"[FILE] {fi.Name} ({fi.Length} B, {fi.LastWriteTime:yyyy-MM-dd HH:mm})"
                     : $"[DIR]  {e.Name}")

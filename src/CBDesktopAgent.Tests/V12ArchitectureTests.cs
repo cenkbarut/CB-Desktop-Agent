@@ -585,4 +585,145 @@ public sealed class V12ArchitectureTests : IDisposable
         Assert.Contains(emittedSteps, e => e.Label == "HTML dosyası kaydediliyor");
         Assert.True(emittedSteps.Last().ClearAll, "Live step chain should cleanly collapse when the task ends.");
     }
+
+    // ─── v1.2.2: Realistic Multi-Page QA Workflow, Router Inflections, Ellipsis Focus & Progress Checkpoint ───
+
+    [Fact]
+    public async Task V122_Router_HandlesTurkishInflections_AffirmativeContinuation_And_ContinuousInheritance()
+    {
+        var replay = new MockReplayHandler();
+        using var http = new HttpClient(replay) { Timeout = TimeSpan.FromSeconds(10) };
+        var settings = new AppSettings { MicrophoneEnabled = false, EnableLocalOcr = false, SaveDiagnosticLogs = false };
+        var secrets = new DpapiSecretStore(_dir.FullName);
+        secrets.SaveApiKey("local-test-only");
+        using var memory = new MemoryStore(_dir.FullName);
+        using var budget = new CostBudgetTracker(settings, _dir.FullName);
+        var decisions = new DecisionsClient(http, settings, secrets, budget);
+        var router = new AdaptiveModelRouter(settings, new LocalFastPathExecutor(), decisions, memory);
+
+        int decisionCalls = 0;
+        replay.Reply = (_, _) => { decisionCalls++; return Task.FromResult("""{"answers":[]}"""); };
+
+        // 1. Real user phrasing with Turkish inflection "tıklayıp" + "tüm testleri yap dur diyene kadar" -> MUST route directly to Luna Desktop (0 Decisions calls!)
+        var r1 = await router.RouteAsync(
+            "kanka buradan start with ile butona tıklayıp adım adım tüm testleri yap dur diyene kadar bana durma",
+            InputOrigin.Text, null, 0, "t-qa-1");
+        Assert.True(r1.AllowDesktopActions, "Inflected Turkish command 'tıklayıp ... yap' must route directly to desktop execution.");
+        Assert.Equal(ModelTier.LunaMedium, r1.PrimaryModel);
+        Assert.Equal(0, decisionCalls);
+        Assert.True(AgentOrchestrator.IsContinuousLoopRequested("kanka buradan start with ile butona tıklayıp adım adım tüm testleri yap dur diyene kadar bana durma"));
+
+        // 2. Affirmative reply ("evet başla" / "evet kanka izin veriyorum") after a clarifying question -> MUST route with desktop tools (never read-only chat_only!)
+        memory.AddSessionTurn("user", "Start with Basic Elements butonuna tıklayıp tüm testleri yap dur diyene kadar");
+        memory.AddSessionTurn("assistant", "Örnek test verileriyle tüm challenge'lara başlayayım mı?");
+        var r2 = await router.RouteAsync("evet başla", InputOrigin.Text, null, 0, "t-qa-2");
+        Assert.True(r2.AllowDesktopActions, "'evet başla' after a desktop task question must keep desktop tools enabled!");
+        Assert.Equal(0, decisionCalls);
+
+        var r3 = await router.RouteAsync("evet kanka izin veriyorum", InputOrigin.Text, null, 0, "t-qa-3");
+        Assert.True(r3.AllowDesktopActions);
+    }
+
+    [Fact]
+    public void V122_FileUploadPingPongFix_And_FocusWindowEllipsisNormalization()
+    {
+        // Sequential upload of PNG then TXT into the SAME file input MUST have distinct core signatures (never false ping-pong!)
+        var clickInput = AgentOrchestrator.ComputeNormalizedCoreSignature(new[]
+        {
+            new DesktopAction { Type = "click", X = 756, Y = 840 }
+        });
+        var typePng = AgentOrchestrator.ComputeNormalizedCoreSignature(new[]
+        {
+            new DesktopAction { Type = "click", X = 936, Y = 1054 },
+            new DesktopAction { Type = "type_text", Text = "qa-upload-test.png" },
+            new DesktopAction { Type = "hotkey", Keys = new() { "Enter" } }
+        });
+        var typeTxt = AgentOrchestrator.ComputeNormalizedCoreSignature(new[]
+        {
+            new DesktopAction { Type = "click", X = 926, Y = 1054 },
+            new DesktopAction { Type = "type_text", Text = "qa-upload-test.txt" },
+            new DesktopAction { Type = "hotkey", Keys = new() { "Enter" } }
+        });
+        Assert.NotEqual(typePng, typeTxt);
+        Assert.False(AgentOrchestrator.DetectPingPongCycle(new[] { clickInput, typePng, clickInput, typeTxt }));
+
+        // Truncated OPEN WINDOWS title with trailing '…' and optional '[proc]' suffix normalizes cleanly for focus_window!
+        var (q1, p1) = UiAutomationEngine.NormalizeWindowQuery("Date Picker, Slider and File Upload Practice | Q…");
+        Assert.Equal("Date Picker, Slider and File Upload Practice | Q", q1);
+        Assert.Null(p1);
+
+        var (q2, p2) = UiAutomationEngine.NormalizeWindowQuery("\"Date Picker, Slider and File Upload Practice | Q…\" [brave]");
+        Assert.Equal("Date Picker, Slider and File Upload Practice | Q", q2);
+        Assert.Equal("brave", p2);
+    }
+
+    [Fact]
+    public async Task V122_ProgressDrivenOrchestrator_ExceedsOld35StepCutoffWhenProgressingAndCompletesCleanly()
+    {
+        var replay = new MockReplayHandler();
+        using var http = new HttpClient(replay) { Timeout = TimeSpan.FromSeconds(10) };
+        var settings = new AppSettings { MicrophoneEnabled = false, EnableLocalOcr = false, SaveDiagnosticLogs = false, DailyBudgetUsd = 5 };
+        var secrets = new DpapiSecretStore(_dir.FullName);
+        secrets.SaveApiKey("local-test-only");
+        using var memory = new MemoryStore(_dir.FullName);
+        using var budget = new CostBudgetTracker(settings, _dir.FullName);
+        var decisions = new DecisionsClient(http, settings, secrets, budget);
+        var fast = new LocalFastPathExecutor();
+        using var screen = new ScreenCaptureEngine(settings);
+        var input = new NativeInputEngine();
+        var uia = new UiAutomationEngine();
+        using var monitor = new UserTakeoverMonitor();
+        var safety = new ActionSafetyPolicy();
+        var responses = new ResponsesClient(http, settings, secrets, budget);
+        using var agent = new AgentOrchestrator(settings, secrets, screen, new(settings), input, uia, monitor,
+            new(settings, input, uia, screen, safety, new(), monitor), new(http, settings, secrets, budget),
+            new(settings, secrets, budget), decisions, responses, new(settings, fast, decisions, memory),
+            fast, memory, budget, safety, new());
+
+        static string SseCall(string id, string fnName, object args)
+        {
+            var evt = new
+            {
+                type = "response.completed",
+                response = new
+                {
+                    id,
+                    output = new object[]
+                    {
+                        new { type = "function_call", call_id = $"c_{id}", name = fnName, arguments = JsonSerializer.Serialize(args) }
+                    },
+                    usage = new { input_tokens = 3200, cached_input_tokens = 2400, output_tokens = 60 }
+                }
+            };
+            return "data: " + JsonSerializer.Serialize(evt) + "\n\n";
+        }
+
+        // Simulate a realistic 40-step non-continuous multi-stage workflow making real progress on every step!
+        var logFile = Path.Combine(_dir.FullName, "qa_progress.txt");
+        int turn = 0;
+        replay.Reply = (body, _) =>
+        {
+            if (body["questions"] != null)
+                return Task.FromResult("""{"answers":[{"name":"route_target","choice":"routine_desktop","confidence":0.99}]}""");
+            turn++;
+            if (turn <= 40)
+            {
+                return Task.FromResult(SseCall($"p{turn}", "execute_desktop_actions", new
+                {
+                    progress_note = $"Completed QA challenge #{turn}/40",
+                    actions = new object[]
+                    {
+                        new { type = "write_text_file", app_or_path = logFile, text = $"step-{turn}", mode = "append", description = $"Challenge #{turn} işleniyor" }
+                    }
+                }));
+            }
+            return Task.FromResult(SseCall("p41", "mark_task_complete", new { summary = "40 adımlı QA paketi kesintisiz tamamlandı." }));
+        };
+
+        var result = await agent.SubmitCommandAsync("Form ve dosya yükleme görevlerini sırayla tamamla");
+        Assert.True(result.Succeeded, result.StatusSummary);
+        Assert.Equal("40 adımlı QA paketi kesintisiz tamamlandı.", result.StatusSummary);
+        Assert.Equal(41, turn);
+        Assert.Contains("step-40", await File.ReadAllTextAsync(logFile));
+    }
 }

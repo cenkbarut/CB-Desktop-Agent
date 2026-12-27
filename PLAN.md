@@ -116,3 +116,15 @@ Durum: **Uygulandı ve Doğrulandı**
 3. **Q3 — WASAPI Ses Dayanıklılığı (`WasapiAudioEngine.cs`):** `Role.Console`/`Multimedia` önceliğiyle Windows Communications ducking/Bluetooth HFP arka plan ses kesilmesi önlendi; cihaz kopması/değişimi sonrası otomatik kurtarma eklendi.
 4. **Q4 — Çok Dilli Canlı Adım-Adım Zincir (`AgentOrchestrator.cs`, `OverlayWindow.xaml/.cs`):** `StepProgressUpdated` olayı ile 3 satırlık kompakt zincir (`✓` / `▸`) kullanıcının dilinde \$0 ek çağrıyla gösterilir ve bitince kapanır.
 5. **Q5 — Ultra-Kompakt Engellemeyen Overlay (`OverlayWindow.xaml/.cs`, `DarkTechTheme.xaml`):** `52×52` küre, `316px` kart, kart içine tam sığan ikon-öncelikli mikro kontrol çubuğu, tek tık küreye küçült (`—`), `Enter`/`Esc` ile otomatik kapanan metin kutusu ve çoklu monitör/DPI kenetlenmesi.
+
+---
+
+# CB Desktop Agent v1.2.2 — İlerleme-Duyarlı Akış, Türkçe Yönlendirme & Kırpılmış Başlık/Yükleme Düzeltmeleri
+
+Tarih: 2026-12-27 | Geliştirici: Cenk Barut  
+Durum: **Uygulandı ve Doğrulandı**
+
+1. **İlerleme-Duyarlı Kontrol Noktası (`AgentOrchestrator.cs`):** Sabit 35 adım kesintisi kaldırıldı; aktif ilerleyen çok sayfalı görevler kesintisiz yürür, duraklama yalnızca ardışık 10 ilerlemesiz adımda (stagnation) veya 90 adım güvenlik tavanında tetiklenir.
+2. **Türkçe Fiil Ekleri & Onay Devamlılığı (`AdaptiveModelRouter.cs`, `AgentOrchestrator.cs`):** `tıkla\w*`, `doldur\w*`, `tüm testler\w*`, `dur diyene kadar` doğrudan masaüstü yoluna yönlenir; `"evet başla"` / `"izin veriyorum"` onayları önceki masaüstü isteğini ve `continuousLoop` niyetini devralır.
+3. **Kırpılmış Pencere Başlığı Eşleşmesi (`UiAutomationEngine.cs`):** `focus_window` sorgusundaki `…` / `...` kırpmaları ve `[proc]` etiketleri temizlenerek ilk denemede pencere odaklanır.
+4. **Hassas Ping-Pong İmzası & Token Tasarrufu (`AgentOrchestrator.cs`, `ComputerUseEngine.cs`):** `type_text` metni ve satır aralığı imzaya eklendi (ardışık PNG/TXT dosya yüklemeleri sahte döngü sayılmaz); `list_directory` 25 en güncel girişle sınırlandırıldı.

@@ -548,11 +548,31 @@ public sealed class UiAutomationEngine
 
     public static bool IsWindowStillVisible(IntPtr hwnd) => hwnd != IntPtr.Zero && IsWindowVisible(hwnd);
 
+    internal static (string Query, string? ProcHint) NormalizeWindowQuery(string titleContains)
+    {
+        var raw = (titleContains ?? string.Empty).Trim();
+        string? explicitProcHint = null;
+        var bracketMatch = System.Text.RegularExpressions.Regex.Match(raw, @"^(.*?)\s*\[([^\[\]]+)\]$");
+        if (bracketMatch.Success)
+        {
+            raw = bracketMatch.Groups[1].Value.Trim();
+            explicitProcHint = bracketMatch.Groups[2].Value.Trim();
+        }
+        var query = raw.Trim('"', '\'').TrimEnd('…', '.').Trim();
+        if (string.IsNullOrWhiteSpace(query) && !string.IsNullOrWhiteSpace(explicitProcHint))
+            query = explicitProcHint;
+        return (query, explicitProcHint);
+    }
+
     private IntPtr FindWindowHandleByTitle(string titleContains)
     {
         if (string.IsNullOrWhiteSpace(titleContains)) return IntPtr.Zero;
-        var query = titleContains.Trim();
+        var (query, explicitProcHint) = NormalizeWindowQuery(titleContains);
+        if (string.IsNullOrWhiteSpace(query)) return IntPtr.Zero;
+
         var tokens = ExpandAppMatchTokens(query);
+        if (!string.IsNullOrWhiteSpace(explicitProcHint))
+            tokens = tokens.Concat(ExpandAppMatchTokens(explicitProcHint)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
 
         // EnumWindows iterates in top-to-bottom Z-order, so the first matching non-shell window is the most recently used!
         IntPtr bestTitleMatch = IntPtr.Zero;
@@ -571,7 +591,8 @@ public sealed class UiAutomationEngine
             catch { }
             if (Vision.ScreenCaptureEngine.IsSystemShellWindow(hwnd, title, proc)) continue;
 
-            if (title.Equals(query, StringComparison.OrdinalIgnoreCase))
+            if (title.Equals(query, StringComparison.OrdinalIgnoreCase) ||
+                (query.Length >= 8 && title.StartsWith(query, StringComparison.OrdinalIgnoreCase)))
                 return hwnd;
 
             if (bestTitleMatch == IntPtr.Zero &&

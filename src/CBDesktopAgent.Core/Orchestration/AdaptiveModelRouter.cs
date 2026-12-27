@@ -37,8 +37,20 @@ public sealed class AdaptiveModelRouter
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex RoutineDesktopIndicators = new(
-        @"\b(tıkla|tıklıyor\s*musun|click|yaz|yazar\s*mısın|yazıyor\s*musun|yazsana|type|çiz|çizer\s*misin|çizgi|çizim|ekle|ekler\s*misin|işaretle|işaretler\s*misin|belirt|belirtir\s*misin|draw|mark|sil|siler\s*misin|delete|seç|select|kaydet|save|klasör|folder|dosya|file|not defteri|notepad|tarayıcı|browser|sekme|tab|ara|arat|aratır\s*mısın|search|scroll|kaydır|kaydırır\s*mısın|aşağı\s+in|iner\s*misin|indir|indirir\s*misin|yukarı\s+çık|çıkar\s*mısın|yorumlar|yorumlara|pencere|window|büyüt|büyütür\s*müsün|küçült|kopyala|copy|yapıştır|paste|aç|açar\s*mısın|açıyor\s*musun|open|kapat|kapatır\s*mısın|kapatıyor\s*musun|close|gönder|send|mail|e-posta|mesaj|message|beğen|profil|chrome|youtube|chess|tradingview|gocharting|gir|girer\s*misin|geç|geçer\s*misin|gel|gelir\s*misin|sürükle|taşı|taşır\s*mısın|doldur|bas|basar\s*mısın|oluştur|kur|devam\s+et|devam\s+eder\s*misin|tamamla|bitir|tekrar\s+dene|oyna|oynar\s*mısın|oynuyor\s*musun|oyunu\s+kazan|kazan|hamle|daha\s+hızlı|hızlan|play|win|continue|create|move|finish)\b",
+        @"\b(tıkla\w*|click\w*|yaz\w*|type|çiz\w*|çizgi|çizim|ekle\w*|işaretle\w*|belirt\w*|draw|mark|sil\w*|delete|seç\w*|select|kaydet\w*|save|klasör\w*|folder|dosya\w*|file|not defteri|notepad|tarayıcı\w*|browser|sekme\w*|tab|ara|arat\w*|search|scroll|kaydır\w*|aşağı\s+in\w*|indir\w*|yukarı\s+çık\w*|yorumlar\w*|pencere\w*|window|büyüt\w*|küçült\w*|kopyala\w*|copy|yapıştır\w*|paste|aç|açar\s*mısın|açıyor\s*musun|açıp|open|kapat\w*|close|gönder\w*|send|mail|e-posta|mesaj\w*|message|beğen\w*|profil\w*|chrome|brave|youtube|chess|tradingview|gocharting|gir\w*|geç\w*|gelir\s*misin|sürükle\w*|taşı\w*|doldur\w*|bas\w*|oluştur\w*|kur\w*|yükle\w*|devam\s+et\w*|devam\s+eder\s*misin|tamamla\w*|bitir\w*|tekrar\s+dene\w*|oyna\w*|kazan\w*|hamle|daha\s+hızlı|hızlan\w*|dur\s+diyene\s+kadar|tüm\s+testler\w*|bütün\s+testler\w*|hepsini\s+yap\w*|testleri\s+yap\w*|play|win|continue|create|move|finish|upload)\b",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex AffirmativeContinuationRegex = new(
+        @"^(?:(?:evet|tamam|olur|peki|hadi|kanka|abi|aynen|yes|yeah|ok|okay|sure|go\s+ahead)\b[\s,]*){1,3}(?:(?:izin\s+veriyorum|başla\w*|devam(?:\s+et\w*)?|yap\w*|onu\s+sen\s+yap\w*|sen\s+yap\w*|yapabilirsin|ilerle\w*|start|begin|proceed|continue|do\s+it|go\s+ahead)[\s,.!?]*){0,3}$",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    internal static bool IsAffirmativeTaskContinuation(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return false;
+        var clean = text.Trim().TrimEnd('.', '!', '?');
+        if (clean.Length == 0 || clean.Length > 72) return false;
+        return AffirmativeContinuationRegex.IsMatch(clean);
+    }
 
     private static readonly Regex LiveWebLookupIndicators = new(
         @"\b(dolar\s+kaç|euro\s+kaç|altın\s+kaç|bitcoin\s+kaç|kur\s+kaç|hava\s+durumu|kaç\s+derece|maç\s+skoru|son\s+dakika|güncel\s+fiyat|bugün\s+.*\s+kaç)\b",
@@ -217,6 +229,29 @@ public sealed class AdaptiveModelRouter
                     ? "Text chat/screen Q&A -> Luna Medium directly (no Computer Use loop)."
                     : "Conversational/screen Q&A -> Luna Medium directly (Decisions skipped)."
             };
+        }
+
+        // Path C (Context-aware affirmative continuation): if the user replies "evet başla" / "izin veriyorum" / "sen yap"
+        // right after a desktop task proposal or clarifying question in recent conversation, execute directly with desktop tools!
+        if (IsAffirmativeTaskContinuation(userCommand))
+        {
+            var recent = _memory.FormatRecentConversation(4, 650);
+            if (!string.IsNullOrWhiteSpace(recent) &&
+                (RoutineDesktopIndicators.IsMatch(recent) || recent.Contains("?")))
+            {
+                return new RoutingDecision
+                {
+                    AllowDesktopActions = true,
+                    Path = isText ? RoutingPath.PathF_TextDirect : RoutingPath.PathC_RoutineLuna,
+                    PrimaryModel = ModelTier.LunaMedium,
+                    UsedDecisionsApi = false,
+                    EstimatedComplexity = 0.45,
+                    EstimatedSuccessProbability = 0.92,
+                    EstimatedCostUsd = 0.0015m,
+                    EstimatedLatencyMs = 1400,
+                    Rationale = "Affirmative continuation of recent desktop task/question -> Luna Medium directly."
+                };
+            }
         }
 
         // Path C: Clearly phrased routine desktop command (require at least 2 words for voice so single stray words hit Decisions noise gate!)

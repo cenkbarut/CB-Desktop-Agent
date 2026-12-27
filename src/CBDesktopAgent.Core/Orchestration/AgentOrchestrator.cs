@@ -581,6 +581,9 @@ public sealed class AgentOrchestrator : IDisposable
     {
         var lower = (cmd ?? string.Empty).Trim().ToLowerInvariant();
         return lower.Contains("dur diyene kadar") || lower.Contains("durdur diyene kadar") ||
+               lower.Contains("bana durma") || lower.Contains("hiç durma") ||
+               lower.Contains("tüm testleri") || lower.Contains("bütün testleri") ||
+               lower.Contains("hepsini yap") || lower.Contains("hepsini tamamla") ||
                lower.Contains("döngü halinde") || lower.Contains("döngüde") ||
                lower.Contains("sürekli yap") || lower.Contains("sürekli devam") ||
                lower.Contains("her hamlede") || lower.Contains("bitene kadar") ||
@@ -594,6 +597,7 @@ public sealed class AgentOrchestrator : IDisposable
                lower.Contains("bütün yorumları") || lower.Contains("tüm yorumları") ||
                lower.Contains("teker teker") || lower.Contains("hepsini beğen") ||
                lower.Contains("until i say stop") || lower.Contains("keep going until") ||
+               lower.Contains("complete all") || lower.Contains("all challenges") ||
                lower.Contains("keep playing") || lower.Contains("continuous loop");
     }
 
@@ -1031,7 +1035,11 @@ public sealed class AgentOrchestrator : IDisposable
                 _activeTaskCts = owner;
                 _activeTaskGoal = userCommand;
                 _localActive = fast.Matched;
-                _isContinuousLoopActive = IsContinuousLoopRequested(userCommand);
+                // Inherit continuous-loop intent if user just affirmed ("evet başla / sen yapıcaksın") a recent "dur diyene kadar / tüm testleri yap" request!
+                bool inheritedContinuous = !IsContinuousLoopRequested(userCommand) &&
+                                           AdaptiveModelRouter.IsAffirmativeTaskContinuation(userCommand) &&
+                                           IsContinuousLoopRequested(_memory.FormatRecentConversation(6, 700));
+                _isContinuousLoopActive = IsContinuousLoopRequested(userCommand) || inheritedContinuous;
                 _isDesktopTaskActive = true;
             }
             ReleaseDispatch();
@@ -1296,7 +1304,11 @@ public sealed class AgentOrchestrator : IDisposable
         int repeatedSignatureCount = 0;
         bool continuousLoop = _isContinuousLoopActive;
         bool turboMode = IsTurboSpeedRequested(userCommand);
-        const int NonContinuousSoftStepLimit = 35;
+        // Progress-driven safety guard: NEVER cut off an actively progressing multi-page workflow at 35 steps!
+        // Pause early ONLY if 10 consecutive turns produce zero real progress (stagnation), or at a generous 90-step ceiling.
+        const int NonContinuousMaxStepCeiling = 90;
+        const int StagnationCheckpointSteps = 10;
+        int stepsWithoutRealProgress = 0;
         string? obstacleNote = null;
 
         string? prevResponseId = null;
@@ -1337,13 +1349,15 @@ public sealed class AgentOrchestrator : IDisposable
                 history.StatusSummary = "Kontrol veya ekran takibi kapalı.";
                 return;
             }
-            if (!continuousLoop && step > NonContinuousSoftStepLimit)
+            if (!continuousLoop && (stepsWithoutRealProgress >= StagnationCheckpointSteps || step > NonContinuousMaxStepCeiling))
             {
                 var notesSummary = taskNotes.Count > 0 ? $" Son durum: {taskNotes[^1]}" : string.Empty;
                 history.Succeeded = false;
-                history.StatusSummary = $"Görev {NonContinuousSoftStepLimit} adımda tamamlanamadı ve kontrol amaçlı duraklatıldı.{notesSummary} Devam etmemi istersen söylemen yeterli.";
+                history.StatusSummary = stepsWithoutRealProgress >= StagnationCheckpointSteps
+                    ? $"Son {StagnationCheckpointSteps} adımda belirgin ilerleme görülmediği için görev duraklatıldı.{notesSummary} Devam etmemi istersen söylemen yeterli."
+                    : $"Görev {NonContinuousMaxStepCeiling} adım güvenlik sınırına ulaştığı için kontrol amaçlı duraklatıldı.{notesSummary} Devam etmemi istersen söylemen yeterli.";
                 AssistantStreamUpdated?.Invoke(history.StatusSummary, true);
-                LogDiag($"[Guard] Soft step checkpoint reached at step {NonContinuousSoftStepLimit}.");
+                LogDiag($"[Guard] Checkpoint reached at step {step} (stagnation={stepsWithoutRealProgress}).");
                 return;
             }
             if (!hasFreshSnapFromVerify || currentSnap == null)
@@ -1400,7 +1414,7 @@ public sealed class AgentOrchestrator : IDisposable
                     _activeTaskGoal = userCommand;
                     tried.Clear();
                     recentCoreSignatures.Clear();
-                    consecutiveFailures = consecutiveNoEffect = repeatedSignatureCount = pingPongWarnings = sameCoreSigStreak = 0;
+                    consecutiveFailures = consecutiveNoEffect = repeatedSignatureCount = pingPongWarnings = sameCoreSigStreak = stepsWithoutRealProgress = 0;
                     lastActionSignature = lastCoreSignature = null;
                     verificationPending = false;
                     if (obstacleNote == null || !obstacleNote.StartsWith("USER_HANDED_BACK_CONTROL:", StringComparison.Ordinal))
@@ -1826,6 +1840,7 @@ public sealed class AgentOrchestrator : IDisposable
                 hasFreshSnapFromVerify = true;
                 skipRedundantImageNextTurn = true;
                 consecutiveNoEffect = 0;
+                stepsWithoutRealProgress = 0;
             }
             else if (abortedByFocusShift && !ct.IsCancellationRequested)
             {
@@ -1857,6 +1872,7 @@ public sealed class AgentOrchestrator : IDisposable
                     {
                         verificationPending = true;
                         consecutiveNoEffect++;
+                        stepsWithoutRealProgress++;
                         obstacleNote = (continuousLoop && consecutiveNoEffect >= 2)
                             ? $"No visible effect (x{consecutiveNoEffect}). Check if the game/input box lost keyboard focus (click inside the active canvas/input once), check if Game Over/popup/overlay appeared, or try different directions/controls instead of repeating blocked moves!"
                             : "No visible effect. Check focus and target state. Do not repeat a toggle. Use a different method.";
@@ -1865,9 +1881,18 @@ public sealed class AgentOrchestrator : IDisposable
                     else
                     {
                         consecutiveNoEffect = 0;
+                        stepsWithoutRealProgress = 0;
                         if (continuousLoop) repeatedSignatureCount = 0;
                     }
                 }
+            }
+            else if (batchResults.All(r => r.Success))
+            {
+                stepsWithoutRealProgress = 0;
+            }
+            else if (lastBatchHadHardError)
+            {
+                stepsWithoutRealProgress++;
             }
 
             if (verificationPending)
@@ -2248,9 +2273,15 @@ public sealed class AgentOrchestrator : IDisposable
 
     internal static string ComputeNormalizedCoreSignature(IReadOnlyList<DesktopAction> actions)
     {
+        static string ShortText(string? s)
+        {
+            if (string.IsNullOrEmpty(s)) return string.Empty;
+            var t = s.Trim();
+            return t.Length <= 28 ? t : t[..28];
+        }
         var parts = actions
             .Where(a => a.Type is not ("wait" or "wait_for_screen_change"))
-            .Select(a => $"{a.Type}:{a.TargetName}:{a.X / 10}:{a.Y / 10}:{string.Join("+", a.Keys ?? [])}:{a.Direction}:{a.AppOrPath}:{a.Mode}");
+            .Select(a => $"{a.Type}:{a.TargetName}:{a.X / 10}:{a.Y / 10}:{ShortText(a.Text)}:{ShortText(a.FindText)}:{a.StartLine}:{string.Join("+", a.Keys ?? [])}:{a.Direction}:{a.AppOrPath}:{a.Mode}");
         return string.Join("|", parts);
     }
 

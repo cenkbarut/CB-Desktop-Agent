@@ -1,12 +1,12 @@
 import os
 
-dist_dir = os.path.join("dist", "CB Desktop Agent v1.2.1")
+dist_dir = os.path.join("dist", "CB Desktop Agent v1.2.2")
 os.makedirs(dist_dir, exist_ok=True)
 
 files = {
     "VERSION.txt": """CB Desktop Agent
-Version: 1.2.1
-Build Number: 1.2.1.20261227
+Version: 1.2.2
+Build Number: 1.2.2.20261227
 Build Date: 2026-12-27
 Target Platform: Windows 10 (19041+) & Windows 11 x64
 Runtime: .NET 10.0 (Self-Contained win-x64)
@@ -15,6 +15,13 @@ Developer: Cenk Barut
 
     "CHANGELOG.txt": """CB Desktop Agent — Changelog
 Developed by Cenk Barut
+
+[v1.2.2] — 2026-12-27
+Çok Sayfalı Akış Sürekliliği, Türkçe Yönlendirme ve Hassas Döngü Düzeltmeleri:
+- İlerleme-duyarlı kontrol noktası: Aktif ilerleyen uzun/çok sayfalı görevler artık 35. adımda kesilmez; duraklama yalnızca ardışık 10 ilerlemesiz adımda (stagnation) veya 90 adım güvenlik tavanında tetiklenir.
+- Router Türkçe fiil ekleri & onay devamlılığı: 'tıklayıp', 'doldurup', 'tüm testleri yap dur diyene kadar' gibi komutlar doğrudan masaüstü görevi başlar; asistan sorusu sonrası 'evet başla' / 'izin veriyorum' yanıtları masaüstü araçlarını ve 'dur diyene kadar' niyetini kaybetmeden devralır.
+- Kırpılmış pencere başlığı eşleşmesi: OPEN WINDOWS içindeki '...'/'…' kırpılmış başlıklar ve '[proc]' etiketleri focus_window ile ilk denemede eşleşir.
+- Hassas ping-pong imzası: type_text metni ve satır aralığı imzaya dahil edilerek aynı alana sırayla farklı dosya/metin girme (ör. PNG ardından TXT yükleme) asla sahte döngü sayılmaz; list_directory 25 dosya ile token dostu hale getirildi.
 
 [v1.2.1] — 2026-12-27
 UX, Ses Dayanıklılığı, Doğrulama ve Kompakt Overlay Güncellemesi:
