@@ -178,6 +178,58 @@ public sealed class UiAutomationEngine
         }
     }
 
+    /// <summary>
+    /// Single-pass UIA lookup: invokes the control if it supports an action pattern, OR returns its exact
+    /// physical center pixel for zero-error visual fallback without scanning the UIA tree twice.
+    /// </summary>
+    public (bool Invoked, bool FoundBounds, int CenterX, int CenterY, string Message) TryInvokeOrLocate(
+        string? targetName,
+        string? automationId,
+        string? controlType = null,
+        bool allowInvoke = true)
+    {
+        var el = FindControlInForeground(targetName, automationId, controlType);
+        if (el == null)
+            return (false, false, 0, 0, $"UIA control not found: name='{targetName}', id='{automationId}'");
+
+        if (allowInvoke)
+        {
+            try
+            {
+                if (el.TryGetCurrentPattern(InvokePattern.Pattern, out object invObj) && invObj is InvokePattern invoke)
+                {
+                    invoke.Invoke();
+                    return (true, false, 0, 0, $"UIA Invoke succeeded on '{targetName ?? el.Current.Name}'.");
+                }
+                if (el.TryGetCurrentPattern(TogglePattern.Pattern, out object togObj) && togObj is TogglePattern toggle)
+                {
+                    toggle.Toggle();
+                    return (true, false, 0, 0, $"UIA Toggle succeeded on '{el.Current.Name}'.");
+                }
+                if (el.TryGetCurrentPattern(SelectionItemPattern.Pattern, out object selObj) && selObj is SelectionItemPattern sel)
+                {
+                    sel.Select();
+                    return (true, false, 0, 0, $"UIA Select succeeded on '{el.Current.Name}'.");
+                }
+                if (el.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out object expObj) && expObj is ExpandCollapsePattern exp)
+                {
+                    exp.Expand();
+                    return (true, false, 0, 0, $"UIA Expand succeeded on '{el.Current.Name}'.");
+                }
+            }
+            catch { }
+        }
+
+        try
+        {
+            var r = el.Current.BoundingRectangle;
+            if (!r.IsEmpty && r.Width > 0 && r.Height > 0)
+                return (false, true, (int)(r.Left + r.Width / 2), (int)(r.Top + r.Height / 2), "Located UIA bounds.");
+        }
+        catch { }
+        return (false, false, 0, 0, "Control located without valid bounds.");
+    }
+
     public (bool Found, int CenterX, int CenterY) TryGetElementCenter(string? targetName, string? automationId)
     {
         var el = FindControlInForeground(targetName, automationId, null);
@@ -458,14 +510,87 @@ public sealed class UiAutomationEngine
         return null;
     }
 
+    public string FormatOpenWindowsForPrompt(int maxWindows = 10)
+    {
+        var items = new List<string>();
+        foreach (var (hwnd, title) in ListOpenWindows())
+        {
+            if (IsOwnProcessWindow(hwnd) || title is "Program Manager" or "Settings" && title.Length == 0) continue;
+            if (title.Equals("Program Manager", StringComparison.OrdinalIgnoreCase)) continue;
+            string proc = string.Empty;
+            try
+            {
+                GetWindowThreadProcessId(hwnd, out uint pid);
+                using var p = System.Diagnostics.Process.GetProcessById((int)pid);
+                proc = p.ProcessName;
+            }
+            catch { }
+            if (Vision.ScreenCaptureEngine.IsSystemShellWindow(hwnd, title, proc)) continue;
+            string shortTitle = title.Length > 48 ? title[..48] + "…" : title;
+            items.Add(string.IsNullOrEmpty(proc) ? $"\"{shortTitle}\"" : $"\"{shortTitle}\" [{proc}]");
+            if (items.Count >= maxWindows) break;
+        }
+        return items.Count == 0 ? "(none)" : string.Join(" | ", items);
+    }
+
+    public bool TryFocusRunningAppWindow(string appNameOrAlias, out string focusedTitle)
+    {
+        focusedTitle = string.Empty;
+        var hwnd = FindWindowHandleByTitle(appNameOrAlias);
+        if (hwnd == IntPtr.Zero) return false;
+        if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+        if (!TryFocus(hwnd)) return false;
+        var sb = new StringBuilder(256);
+        _ = GetWindowText(hwnd, sb, sb.Capacity);
+        focusedTitle = sb.ToString();
+        return true;
+    }
+
+    public static bool IsWindowStillVisible(IntPtr hwnd) => hwnd != IntPtr.Zero && IsWindowVisible(hwnd);
+
     private IntPtr FindWindowHandleByTitle(string titleContains)
     {
         if (string.IsNullOrWhiteSpace(titleContains)) return IntPtr.Zero;
-        var matches = ListOpenWindows().Where(w => !IsOwnProcessWindow(w.Handle) &&
-            w.Title.Contains(titleContains, StringComparison.OrdinalIgnoreCase)).ToList();
-        if (matches.Count == 1) return matches[0].Handle;
-        var exact = MatchingWindows(titleContains);
-        return exact.Count == 1 ? exact[0] : IntPtr.Zero;
+        var query = titleContains.Trim();
+        var tokens = ExpandAppMatchTokens(query);
+
+        // EnumWindows iterates in top-to-bottom Z-order, so the first matching non-shell window is the most recently used!
+        IntPtr bestTitleMatch = IntPtr.Zero;
+        IntPtr bestProcessMatch = IntPtr.Zero;
+
+        foreach (var (hwnd, title) in ListOpenWindows())
+        {
+            if (IsOwnProcessWindow(hwnd) || title.Equals("Program Manager", StringComparison.OrdinalIgnoreCase)) continue;
+            string proc = string.Empty;
+            try
+            {
+                GetWindowThreadProcessId(hwnd, out uint pid);
+                using var p = System.Diagnostics.Process.GetProcessById((int)pid);
+                proc = p.ProcessName;
+            }
+            catch { }
+            if (Vision.ScreenCaptureEngine.IsSystemShellWindow(hwnd, title, proc)) continue;
+
+            if (title.Equals(query, StringComparison.OrdinalIgnoreCase))
+                return hwnd;
+
+            if (bestTitleMatch == IntPtr.Zero &&
+                (title.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+                 tokens.Any(t => t.Length >= 3 && title.Contains(t, StringComparison.OrdinalIgnoreCase))))
+            {
+                bestTitleMatch = hwnd;
+            }
+
+            if (bestProcessMatch == IntPtr.Zero && !string.IsNullOrEmpty(proc) &&
+                tokens.Any(t => proc.Equals(t, StringComparison.OrdinalIgnoreCase) ||
+                                (proc.Equals("ApplicationFrameHost", StringComparison.OrdinalIgnoreCase) &&
+                                 title.Contains(t, StringComparison.OrdinalIgnoreCase))))
+            {
+                bestProcessMatch = hwnd;
+            }
+        }
+
+        return bestTitleMatch != IntPtr.Zero ? bestTitleMatch : bestProcessMatch;
     }
 
     private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);

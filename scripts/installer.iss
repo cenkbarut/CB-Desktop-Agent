@@ -1,8 +1,13 @@
-; CB Desktop Agent v1.0 — Inno Setup 6 Installer Script
+; CB Desktop Agent v1.2 — Inno Setup 6 Installer Script
 ; Developed by Cenk Barut
 
 #define MyAppName "CB Desktop Agent"
-#define MyAppVersion "1.0.0"
+#ifndef MyAppVersion
+  #define MyAppVersion "1.2.0"
+#endif
+#ifndef MyShortVersion
+  #define MyShortVersion "1.2"
+#endif
 #define MyAppPublisher "Cenk Barut"
 #define MyAppExeName "CBDesktopAgent.exe"
 
@@ -13,7 +18,7 @@ AppVersion={#MyAppVersion}
 AppVerName={#MyAppName} v{#MyAppVersion}
 AppPublisher={#MyAppPublisher}
 AppCopyright=Copyright (c) 2026 Cenk Barut
-VersionInfoVersion=1.0.0.0
+VersionInfoVersion={#MyAppVersion}.0
 VersionInfoCompany=Cenk Barut
 VersionInfoProductName=CB Desktop Agent
 VersionInfoDescription=CB Desktop Agent Installer (Windows 10/11 x64)
@@ -25,7 +30,7 @@ PrivilegesRequiredOverridesAllowed=dialog
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0.19041
-OutputDir=..\dist\CB Desktop Agent v1.0
+OutputDir=..\dist\CB Desktop Agent v{#MyShortVersion}
 OutputBaseFilename=CBDesktopAgent_Setup
 SetupIconFile=..\src\CBDesktopAgent.App\Resources\AppIcon.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
@@ -33,7 +38,7 @@ Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
 DisableWelcomePage=no
-InfoBeforeFile=..\dist\CB Desktop Agent v1.0\KURULUM_VE_KULLANIM.txt
+InfoBeforeFile=..\dist\CB Desktop Agent v{#MyShortVersion}\KURULUM_VE_KULLANIM.txt
 
 [Languages]
 Name: "turkish"; MessagesFile: "compiler:Languages\Turkish.isl"
@@ -51,8 +56,8 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Name: "startupicon"; Description: "Start CB Desktop Agent automatically with Windows / Windows ile otomatik baslat"; GroupDescription: "Startup / Baslangic"; Flags: unchecked
 
 [Files]
-Source: "..\dist\CB Desktop Agent v1.0\App\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
-Source: "..\dist\CB Desktop Agent v1.0\*.txt"; DestDir: "{app}\docs"; Flags: ignoreversion
+Source: "..\dist\CB Desktop Agent v{#MyShortVersion}\App\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\dist\CB Desktop Agent v{#MyShortVersion}\*.txt"; DestDir: "{app}\docs"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"

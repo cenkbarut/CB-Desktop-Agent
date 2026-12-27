@@ -1,18 +1,27 @@
 param(
-    [string]$Version = "1.0.0"
+    [string]$Version = "1.2.0"
 )
 $ErrorActionPreference = "Stop"
 
 $dotnet = Join-Path $env:LOCALAPPDATA "Microsoft\dotnet\dotnet.exe"
 if (-not (Test-Path $dotnet)) { $dotnet = "dotnet" }
 
-$distRoot = Join-Path $PSScriptRoot "..\dist\CB Desktop Agent v1.0"
+$verParts = $Version.Split('.')
+$shortVer = if ($verParts.Length -ge 2) { "$($verParts[0]).$($verParts[1])" } else { $Version }
+$distRoot = Join-Path $PSScriptRoot "..\dist\CB Desktop Agent v$shortVer"
 $appOut = Join-Path $distRoot "App"
 
 if (Test-Path $appOut) { Remove-Item -Recurse -Force $appOut }
 New-Item -ItemType Directory -Force -Path $appOut | Out-Null
 
-Write-Host "=== Publishing Self-Contained win-x64 Release (CBDesktopAgent.exe) ===" -ForegroundColor Cyan
+# Generate matching localized dist documentation before packaging
+$distDocsScript = Join-Path $PSScriptRoot "generate_dist_docs.py"
+if (Test-Path $distDocsScript) {
+    $py = Get-Command python -ErrorAction SilentlyContinue
+    if ($py) { & python $distDocsScript }
+}
+
+Write-Host "=== Publishing Self-Contained win-x64 Release (CBDesktopAgent.exe v$Version) ===" -ForegroundColor Cyan
 & $dotnet publish src\CBDesktopAgent.App\CBDesktopAgent.App.csproj `
     -c Release `
     -r win-x64 `
@@ -46,8 +55,8 @@ $isccCandidates = @(
 )
 $iscc = $isccCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
 if ($iscc) {
-    Write-Host "=== Building Windows Installer (CBDesktopAgent_Setup.exe) ===" -ForegroundColor Cyan
-    & $iscc (Join-Path $PSScriptRoot "installer.iss")
+    Write-Host "=== Building Windows Installer (CBDesktopAgent_Setup.exe v$Version) ===" -ForegroundColor Cyan
+    & $iscc "/DMyAppVersion=$Version" "/DMyShortVersion=$shortVer" (Join-Path $PSScriptRoot "installer.iss")
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 } else {
     Write-Warning "Inno Setup (ISCC.exe) not found; skipped CBDesktopAgent_Setup.exe compilation."

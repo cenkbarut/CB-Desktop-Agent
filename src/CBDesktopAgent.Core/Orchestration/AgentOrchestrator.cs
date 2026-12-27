@@ -1267,6 +1267,8 @@ public sealed class AgentOrchestrator : IDisposable
         bool hasFreshSnapFromVerify = currentSnap != null;
         string originalGoal = userCommand;
         var steeringHistory = new List<string>();
+        var taskNotes = new List<string>();
+        var recentCoreSignatures = new Queue<string>();
         var tried = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var approvedCategoriesForTask = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         bool verificationPending = false;
@@ -1275,18 +1277,45 @@ public sealed class AgentOrchestrator : IDisposable
         int terraConsecutiveSuccesses = 0;
         int narrationNudgeCount = 0;
         int consecutiveToolFormatErrors = 0;
+        int pingPongWarnings = 0;
+        int sameCoreSigStreak = 0;
+        long lastTurnInputTokens = 0;
+        bool skipRedundantImageNextTurn = false;
         bool lastTurnHadMouseClick = true;
-        IntPtr lastVisionHwnd = IntPtr.Zero;
+        string? lastSentUiaTree = null;
+        string? lastSentOpenWindows = null;
         string? lastActionSignature = null;
+        string? lastCoreSignature = null;
         int repeatedSignatureCount = 0;
         bool continuousLoop = _isContinuousLoopActive;
         bool turboMode = IsTurboSpeedRequested(userCommand);
-        // Progress-driven open-ended execution: NO arbitrary 25/60/300 step cutoff!
-        // Tasks finish naturally via mark_task_complete, user 'dur'/Stop, budget limit, or genuine stuck-loop detection.
+        const int NonContinuousSoftStepLimit = 35;
         string? obstacleNote = null;
 
         string? prevResponseId = null;
         List<ToolCallOutputItem>? pendingToolOutputs = null;
+
+        void AppendTaskNote(string? rawNote)
+        {
+            if (string.IsNullOrWhiteSpace(rawNote)) return;
+            var cleaned = rawNote.Trim();
+            if (cleaned.Length > 420) cleaned = cleaned[..420] + "…";
+            if (taskNotes.Count > 0 && string.Equals(taskNotes[^1], cleaned, StringComparison.OrdinalIgnoreCase))
+                return;
+            taskNotes.Add(cleaned);
+            while (taskNotes.Count > 8)
+                taskNotes.RemoveAt(0);
+        }
+
+        void ResetChainForFreshContext()
+        {
+            prevResponseId = null;
+            pendingToolOutputs = null;
+            lastSentUiaTree = null;
+            lastSentOpenWindows = null;
+            skipRedundantImageNextTurn = false;
+            lastTurnInputTokens = 0;
+        }
 
         if (continuousLoop)
             LogDiag($"[Reactive Loop] Continuous reactive mode active (unlimited while progressing, turbo={turboMode}; say 'dur' anytime to stop).");
@@ -1301,9 +1330,18 @@ public sealed class AgentOrchestrator : IDisposable
                 history.StatusSummary = "Kontrol veya ekran takibi kapalı.";
                 return;
             }
+            if (!continuousLoop && step > NonContinuousSoftStepLimit)
+            {
+                var notesSummary = taskNotes.Count > 0 ? $" Son durum: {taskNotes[^1]}" : string.Empty;
+                history.Succeeded = false;
+                history.StatusSummary = $"Görev {NonContinuousSoftStepLimit} adımda tamamlanamadı ve kontrol amaçlı duraklatıldı.{notesSummary} Devam etmemi istersen söylemen yeterli.";
+                AssistantStreamUpdated?.Invoke(history.StatusSummary, true);
+                LogDiag($"[Guard] Soft step checkpoint reached at step {NonContinuousSoftStepLimit}.");
+                return;
+            }
             if (!hasFreshSnapFromVerify || currentSnap == null)
             {
-                bool runOcr = _settings.EnableLocalOcr && (step == 1 || step % 5 == 0);
+                bool runOcr = _settings.EnableLocalOcr && (step == 1 || step % 6 == 0);
                 currentSnap = await _screen.CaptureNowAsync(includeOcr: runOcr, ct: ct).ConfigureAwait(false);
                 if (currentSnap != null)
                     _metrics.RecordMs("screen_capture", currentSnap.CaptureDurationMs);
@@ -1316,12 +1354,12 @@ public sealed class AgentOrchestrator : IDisposable
                 return;
             }
 
-            // Compact Responses chain every 8 steps while PINNING the master goal so prompt cache stays hot (~78-82%) and tokens stay lean!
-            if (step > 1 && step % 8 == 1)
+            // Smart Compaction: reset Responses chain every 12 steps (or when context grows > 24k tokens)
+            // while carrying forward MASTER GOAL + TASK_SCRATCHPAD so working memory is NEVER lost!
+            if (step > 1 && prevResponseId != null && (step % 12 == 1 || lastTurnInputTokens >= 24_000))
             {
-                prevResponseId = null;
-                pendingToolOutputs = null;
-                LogDiag($"[Compaction] Reset response chain at step {step} with pinned Master Goal.");
+                ResetChainForFreshContext();
+                LogDiag($"[Compaction] Reset response chain at step {step} with pinned Master Goal + {taskNotes.Count} scratchpad note(s).");
             }
 
             // Drain any live mid-loop steering instructions from the user (preserve original MASTER GOAL + accumulate guidance cleanly!)
@@ -1354,8 +1392,9 @@ public sealed class AgentOrchestrator : IDisposable
                     userCommand = originalGoal + "\nUser steering updates (reinforce MASTER GOAL; if a newer update explicitly shifts direction, follow the shift without losing compatible parts of MASTER GOAL): " + liveSteering;
                     _activeTaskGoal = userCommand;
                     tried.Clear();
-                    consecutiveFailures = consecutiveNoEffect = repeatedSignatureCount = 0;
-                    lastActionSignature = null;
+                    recentCoreSignatures.Clear();
+                    consecutiveFailures = consecutiveNoEffect = repeatedSignatureCount = pingPongWarnings = sameCoreSigStreak = 0;
+                    lastActionSignature = lastCoreSignature = null;
                     verificationPending = false;
                     if (obstacleNote == null || !obstacleNote.StartsWith("USER_HANDED_BACK_CONTROL:", StringComparison.Ordinal))
                         obstacleNote = null;
@@ -1366,9 +1405,12 @@ public sealed class AgentOrchestrator : IDisposable
             if (_safety.IsSuspiciousScreenPromptInjection(currentSnap.OcrSummary))
                 LogDiag("[Safety] Untrusted prompt-injection pattern detected on screen; isolated as data.");
 
+            bool isChainedTurn = !string.IsNullOrWhiteSpace(prevResponseId);
             var turnPrompt = BuildUserTurnPrompt(
                 userCommand, currentSnap, memorySnippet, includeUiaTree: true, stepIndex: step, history.StepsExecuted,
-                continuousLoopMode: continuousLoop, obstacleNote: obstacleNote, liveSteering: liveSteering);
+                continuousLoopMode: continuousLoop, obstacleNote: obstacleNote, liveSteering: liveSteering,
+                isChainedTurn: isChainedTurn, taskNotes: taskNotes,
+                lastSentUiaTree: ref lastSentUiaTree, lastSentOpenWindows: ref lastSentOpenWindows);
             obstacleNote = null;
             // ALWAYS reset overlay text cleanly on each new step so old step status lines NEVER stack and bloat the box!
             bool resetNext = true;
@@ -1384,13 +1426,18 @@ public sealed class AgentOrchestrator : IDisposable
                                     _uiaCache.Tree.Count(ch => ch == '\n') < 8);
             bool useHighDetail = consecutiveNoEffect > 0 || consecutiveFailures > 0 ||
                                  currentSnap.IsRegionalCrop || (step == 1 && sparseUiaCanvas);
-            lastVisionHwnd = currentSnap.ActiveWindowHandle;
+            // Skip re-attaching an unchanged screenshot right after a pure local file/clipboard tool step inside a chained Luna turn (saves ~750 vision tokens while keeping Terra native tool schema cache intact!)
+            bool isTerraActive = activeModel.Contains("terra", StringComparison.OrdinalIgnoreCase);
+            ScreenSnapshot? screenshotForTurn = (isChainedTurn && !isTerraActive && skipRedundantImageNextTurn && !currentSnap.IsRegionalCrop && pendingToolOutputs?.Any(t => t.Native) != true)
+                ? null
+                : currentSnap;
+            skipRedundantImageNextTurn = false;
 
             var turn = await _responses.RunTurnAsync(
                 activeModel,
                 BuildStaticSystemInstructions(isComputerUse: true),
                 turnPrompt,
-                currentSnap,
+                screenshotForTurn,
                 includeComputerTools: true,
                 history.TaskId,
                 prevResponseId,
@@ -1421,29 +1468,27 @@ public sealed class AgentOrchestrator : IDisposable
             ct.ThrowIfCancellationRequested();
             history.ModelCallCount++;
             history.EstimatedCostUsd += turn.Usage?.EstimatedCostUsd ?? 0m;
+            lastTurnInputTokens = turn.Usage?.InputTokens ?? lastTurnInputTokens;
             _metrics.RecordMs(activeModel.Contains("terra", StringComparison.OrdinalIgnoreCase) ? "terra_inference" : "luna_inference", turn.TotalLatencyMs);
 
             lock (_diagLock)
             {
                 if (_midLoopSteeringQueue.Count > 0)
                 {
-                    prevResponseId = null;
-                    pendingToolOutputs = null;
+                    ResetChainForFreshContext();
                     continue;
                 }
             }
             if (!turn.Success)
             {
                 // Self-healing retry on transient/malformed tool formatting errors instead of aborting user's task!
-                // Uses consecutiveToolFormatErrors (reset on every successful turn) so long games NEVER die from an earlier hiccup!
                 bool isRecoverableToolError = (turn.ErrorMessage?.Contains("tool", StringComparison.OrdinalIgnoreCase) ?? false) &&
                                               consecutiveToolFormatErrors < 3 && !ct.IsCancellationRequested;
                 if (isRecoverableToolError)
                 {
                     consecutiveToolFormatErrors++;
                     LogDiag($"[Tool Self-Heal] Step {step}: {turn.ErrorMessage} -> retrying cleanly (consecutive #{consecutiveToolFormatErrors}).");
-                    prevResponseId = null;
-                    pendingToolOutputs = null;
+                    ResetChainForFreshContext();
                     obstacleNote = $"TOOL_FORMAT_RETRY: Your previous tool call was rejected ({turn.ErrorMessage}). Send 1-{maxTurnActions} clean valid actions in a single execute_desktop_actions call using integer coordinates and standard key names (one key per hotkey action unless combining Ctrl/Alt/Shift/Win).";
                     currentSnap = await _screen.CaptureNowAsync(includeOcr: false, ct: ct).ConfigureAwait(false) ?? currentSnap;
                     hasFreshSnapFromVerify = true;
@@ -1461,6 +1506,9 @@ public sealed class AgentOrchestrator : IDisposable
             consecutiveToolFormatErrors = 0;
             prevResponseId = turn.ResponseId;
             pendingToolOutputs = null;
+            AppendTaskNote(turn.ProgressNote);
+            foreach (var aNote in turn.PlannedActions.Where(a => !string.IsNullOrWhiteSpace(a.ProgressNote)))
+                AppendTaskNote(aNote.ProgressNote);
 
             // Persist any explicit memories saved by Luna/Terra during this turn
             if (turn.MemorySaves.Count > 0 && Regex.IsMatch(userCommand, @"(?i)hatırla|hafıza|aklında|unutma|remember|memorize|save.*memory"))
@@ -1514,8 +1562,7 @@ public sealed class AgentOrchestrator : IDisposable
             {
                 activeModel = _settings.AdvancedComputerUseModelId;
                 history.ModelUsed = $"{history.ModelUsed}->{activeModel}";
-                prevResponseId = null;
-                pendingToolOutputs = null;
+                ResetChainForFreshContext();
                 _metrics.RecordEscalation();
                 LogDiag($"[Escalation] Switching to Terra Medium: {turn.EscalationReason}");
                 AssistantStreamUpdated?.Invoke("\n[Gelişmiş çözüm için GPT-6.1 Terra Medium devralıyor...]\n", false);
@@ -1570,15 +1617,28 @@ public sealed class AgentOrchestrator : IDisposable
                 return;
             }
 
-            // Track repeated action signatures so Luna self-corrects cheaply ($0.0005) without wasting Terra tokens or looping!
+            // Track repeated action signatures (including wait-normalized core signatures & 2-step A->B->A->B ping-pong cycles!)
             var actionSig = string.Join("|", turn.PlannedActions.Select(a =>
                 $"{a.Type}:{a.TargetName}:{a.X / 5}:{a.Y / 5}:{a.Text}:{string.Join("+", a.Keys ?? [])}:{a.Direction}:{a.AppOrPath}"));
+            var coreSig = ComputeNormalizedCoreSignature(turn.PlannedActions);
             if (string.Equals(actionSig, lastActionSignature, StringComparison.OrdinalIgnoreCase))
                 repeatedSignatureCount++;
             else
             {
                 lastActionSignature = actionSig;
                 repeatedSignatureCount = 0;
+            }
+            if (!string.IsNullOrEmpty(coreSig) && string.Equals(coreSig, lastCoreSignature, StringComparison.OrdinalIgnoreCase))
+                sameCoreSigStreak++;
+            else
+            {
+                lastCoreSignature = coreSig;
+                sameCoreSigStreak = 0;
+            }
+            if (!string.IsNullOrEmpty(coreSig))
+            {
+                recentCoreSignatures.Enqueue(coreSig);
+                while (recentCoreSignatures.Count > 6) recentCoreSignatures.Dequeue();
             }
 
             if (!continuousLoop && repeatedSignatureCount >= 1 && verificationPending)
@@ -1590,6 +1650,24 @@ public sealed class AgentOrchestrator : IDisposable
                     return;
                 }
                 pendingToolOutputs = turn.ToolCallIds.Select(id => new ToolCallOutputItem(id, "Repeat blocked. Use another method.")).ToList();
+                continue;
+            }
+            // Detect 2-step A->B->A->B ping-pong cycles (e.g., Alt+Tab <-> same click) in non-continuous tasks!
+            if (!continuousLoop && DetectPingPongCycle(recentCoreSignatures))
+            {
+                pingPongWarnings++;
+                LogDiag($"[Loop Breaker] Step {step}: A<->B ping-pong cycle detected (#{pingPongWarnings}).");
+                if (pingPongWarnings >= 2)
+                {
+                    var notesHint = taskNotes.Count > 0 ? $" İlerleme: {taskNotes[^1]}" : string.Empty;
+                    history.Succeeded = false;
+                    history.StatusSummary = $"Aynı adımlar arasında döngü algılandığı için işlem durduruldu.{notesHint}";
+                    AssistantStreamUpdated?.Invoke(history.StatusSummary, true);
+                    return;
+                }
+                recentCoreSignatures.Clear();
+                obstacleNote = "LOOP_BREAKER: You are oscillating in an A->B->A->B ping-pong cycle! STOP repeating these GUI switches immediately. Switch to a direct deterministic method (focus_window from OPEN WINDOWS, read_text_file, write_text_file, read_clipboard, or mark_task_complete if done) or ask the user 1 concise question if blocked.";
+                pendingToolOutputs = turn.ToolCallIds.Select(id => new ToolCallOutputItem(id, "Ping-pong cycle blocked. Pivot to a direct method immediately.")).ToList();
                 continue;
             }
             // In continuous/game loops (2048, Snake, scrolling, bulk tasks), repeating the same winning key combo while the screen
@@ -1616,8 +1694,7 @@ public sealed class AgentOrchestrator : IDisposable
             {
                 if (_midLoopSteeringQueue.Count > 0)
                 {
-                    prevResponseId = null;
-                    pendingToolOutputs = null;
+                    ResetChainForFreshContext();
                     continue;
                 }
                 _batchCts = batch;
@@ -1636,10 +1713,20 @@ public sealed class AgentOrchestrator : IDisposable
             var stepResultLines = batchResults.Select(r => $"[S{step}/{r.LayerUsed}] {(r.Success ? "OK" : "ERR")}: {r.Message}").ToList();
             history.StepsExecuted.AddRange(stepResultLines);
 
+            // Auto-record verified local file tool milestones into taskNotes so compaction never loses file paths/writes!
+            for (int rIdx = 0; rIdx < batchResults.Count && rIdx < turn.PlannedActions.Count; rIdx++)
+            {
+                if (!batchResults[rIdx].Success) continue;
+                var actType = turn.PlannedActions[rIdx].Type;
+                if (actType == "write_text_file")
+                    AppendTaskNote($"S{step}: {batchResults[rIdx].Message}");
+                else if (actType == "read_text_file")
+                    AppendTaskNote($"S{step}: Read '{turn.PlannedActions[rIdx].AppOrPath}' (lines {turn.PlannedActions[rIdx].StartLine ?? 1}+).");
+            }
+
             if (batch.IsCancellationRequested)
             {
-                prevResponseId = null;
-                pendingToolOutputs = null;
+                ResetChainForFreshContext();
                 continue;
             }
 
@@ -1660,11 +1747,13 @@ public sealed class AgentOrchestrator : IDisposable
                 consecutiveNoEffect = 0;
                 consecutiveFailures = 0;
                 repeatedSignatureCount = 0;
-                lastActionSignature = null;
+                sameCoreSigStreak = 0;
+                pingPongWarnings = 0;
+                lastActionSignature = lastCoreSignature = null;
+                recentCoreSignatures.Clear();
                 verificationPending = false;
                 tried.Clear();
-                prevResponseId = null;
-                pendingToolOutputs = null;
+                ResetChainForFreshContext();
                 _uiaCache = (IntPtr.Zero, string.Empty, 0, string.Empty);
 
                 currentSnap = await _screen.CaptureNowAsync(includeOcr: _settings.EnableLocalOcr, ct: ct).ConfigureAwait(false);
@@ -1696,16 +1785,38 @@ public sealed class AgentOrchestrator : IDisposable
                 AssistantStreamUpdated?.Invoke(history.StatusSummary, true);
                 return;
             }
+            bool pureLocalDataTurn = turn.PlannedActions.All(a =>
+                a.Type is "list_directory" or "read_text_file" or "read_clipboard" ||
+                (a.Type == "write_text_file" && a.OpenAfter != true));
             bool hadVisualInteraction = turn.PlannedActions.Any(a => a.Type is "click" or "double_click" or "right_click" or
                 "scroll" or "drag" or "type_text" or "ui_invoke" or "hotkey" or "paste" or "delete_selection");
+            bool abortedByFocusShift = batchResults.Any(r => r.AbortedByScreenChange);
             lastTurnHadMouseClick = turn.PlannedActions.Any(a => a.Type is "click" or "double_click" or "right_click" or "drag" or "move" or "ui_invoke");
             verificationPending = batchResults.Any(r => !r.Success && !r.AbortedByScreenChange);
-            var before = currentSnap;
-            if (hadVisualInteraction && !ct.IsCancellationRequested)
+
+            if (pureLocalDataTurn && batchResults.All(r => r.Success))
             {
-                // Give UI dropdowns/popups/menus 180ms to finish animating open in normal mode (prevents false "no visible screen change" retries!),
-                // while keeping Turbo game loops ultra-snappy at 25ms!
-                await Task.Delay(turboMode ? 25 : (lastTurnHadMouseClick ? 180 : 90), ct).ConfigureAwait(false);
+                // Local file/clipboard tools don't modify the screen—reuse snapshot and skip resending unchanged image on next chained turn!
+                hasFreshSnapFromVerify = true;
+                skipRedundantImageNextTurn = true;
+                consecutiveNoEffect = 0;
+            }
+            else if (abortedByFocusShift && !ct.IsCancellationRequested)
+            {
+                // Foreground legitimately shifted (never treat as a "no screen change" obstacle or Terra trigger!)
+                await Task.Delay(60, ct).ConfigureAwait(false);
+                var freshSnap = await _screen.CaptureNowAsync(includeOcr: false, ct: ct).ConfigureAwait(false);
+                if (freshSnap != null)
+                {
+                    currentSnap = freshSnap;
+                    hasFreshSnapFromVerify = true;
+                }
+                obstacleNote = "FOCUS_SHIFTED: The active window changed before the remaining actions ran. Inspect the new ACTIVE WINDOW / OPEN WINDOWS and continue cleanly (use focus_window if you need another window).";
+            }
+            else if (hadVisualInteraction && !ct.IsCancellationRequested)
+            {
+                var before = currentSnap;
+                await Task.Delay(turboMode ? 25 : (lastTurnHadMouseClick ? 160 : 80), ct).ConfigureAwait(false);
                 var verifySnap = await _screen.CaptureNowAsync(includeOcr: false, ct: ct).ConfigureAwait(false);
                 if (verifySnap != null)
                 {
@@ -1726,7 +1837,6 @@ public sealed class AgentOrchestrator : IDisposable
                     else
                     {
                         consecutiveNoEffect = 0;
-                        // Screen genuinely changed! In games/continuous loops, repeating an optimal move sequence that produces real progress is NOT a stall.
                         if (continuousLoop) repeatedSignatureCount = 0;
                     }
                 }
@@ -1735,10 +1845,12 @@ public sealed class AgentOrchestrator : IDisposable
             if (verificationPending)
                 tried.Add(string.Join("+", turn.PlannedActions.Where(a => !a.Type.StartsWith("wait")).Select(a => a.Type)));
             else tried.Clear();
-            if (repeatedSignatureCount >= 1 && obstacleNote == null && !continuousLoop)
+            if ((repeatedSignatureCount >= 1 || sameCoreSigStreak >= 3) && obstacleNote == null && !continuousLoop)
             {
-                obstacleNote = "EFFICIENCY_CHECK: You repeated the exact same action. Do NOT loop—choose a smarter direct shortcut/UIA action, or if the user's request is ambiguous, stop and ask 1 short question.";
-                LogDiag($"[Efficiency] Step {step}: repeated action signature detected (#{repeatedSignatureCount}).");
+                obstacleNote = sameCoreSigStreak >= 3
+                    ? "EFFICIENCY_CHECK: You executed the exact same target action 4+ times in a row. Stop repeating it—switch to a faster direct tool (read_text_file / write_text_file / read_clipboard / focus_window) or call mark_task_complete if the goal is satisfied."
+                    : "EFFICIENCY_CHECK: You repeated the exact same action. Do NOT loop—choose a smarter direct shortcut/UIA/local-file action, or if the user's request is ambiguous, stop and ask 1 short question.";
+                LogDiag($"[Efficiency] Step {step}: repeated action signature detected (#{Math.Max(repeatedSignatureCount, sameCoreSigStreak)}).");
             }
             pendingToolOutputs = turn.ToolCallIds.Select(id =>
             {
@@ -1747,16 +1859,20 @@ public sealed class AgentOrchestrator : IDisposable
             }).ToList();
 
             bool batchHadError = batchResults.Any(r => !r.Success && !r.AbortedByScreenChange);
-            bool scopeBlockedOnly = batchHadError && batchResults.All(r => r.Success || r.AbortedByScreenChange ||
+            bool nonEscalatableLocalErrorOnly = batchHadError && batchResults.All(r => r.Success || r.AbortedByScreenChange ||
                 (r.Blocked && (r.Message.StartsWith("Outside the requested scope", StringComparison.OrdinalIgnoreCase) ||
-                               r.Message.Contains("Approval target lost", StringComparison.OrdinalIgnoreCase))));
+                               r.Message.Contains("Approval target lost", StringComparison.OrdinalIgnoreCase) ||
+                               r.Message.Contains("blocked", StringComparison.OrdinalIgnoreCase))) ||
+                r.Message.StartsWith("Action error (open_app):", StringComparison.OrdinalIgnoreCase) ||
+                r.Message.StartsWith("File not found:", StringComparison.OrdinalIgnoreCase) ||
+                r.Message.StartsWith("Directory not found:", StringComparison.OrdinalIgnoreCase));
             if (batchHadError && obstacleNote == null)
             {
                 var errDetail = batchResults.LastOrDefault(r => !r.Success)?.Message ?? "Action failed";
-                obstacleNote = $"LAST_ACTION_ERROR: {errDetail}. Keep MASTER GOAL intact and immediately try a DIFFERENT method (e.g., focus_window + shortcut, Alt+D / Ctrl+Shift+N / Ctrl+X+V for files/folders, ui_invoke, or fresh visual click). Try 2-3 distinct methods before ever giving up!";
+                obstacleNote = $"LAST_ACTION_ERROR: {errDetail}. Keep MASTER GOAL intact and immediately try a DIFFERENT method (e.g., focus_window from OPEN WINDOWS, list_directory/read_text_file/write_text_file for local files, ui_invoke, or fresh visual click). Try 2-3 distinct methods before ever giving up!";
             }
-            // Never escalate to Terra merely because our own ActionSafetyPolicy scope guard rejected an action!
-            if (((batchHadError && !scopeBlockedOnly) || consecutiveNoEffect >= 2) && !continuousLoop && !batch.IsCancellationRequested)
+            // Never escalate to expensive Terra merely because of local policy/path/focus errors—reserve Terra strictly for genuine repeated visual/UI obstacles!
+            if (((batchHadError && !nonEscalatableLocalErrorOnly) || consecutiveNoEffect >= 2) && !continuousLoop && !batch.IsCancellationRequested && !abortedByFocusShift)
             {
                 consecutiveFailures++;
                 terraConsecutiveSuccesses = 0;
@@ -1766,8 +1882,7 @@ public sealed class AgentOrchestrator : IDisposable
                     activeModel = _settings.AdvancedComputerUseModelId;
                     if (!history.ModelUsed.Contains(activeModel, StringComparison.OrdinalIgnoreCase))
                         history.ModelUsed = $"{history.ModelUsed}->{activeModel}";
-                    prevResponseId = null;
-                    pendingToolOutputs = null;
+                    ResetChainForFreshContext();
                     consecutiveNoEffect = 0;
                     _metrics.RecordEscalation();
                     LogDiag("[Escalation] Repeated physical obstacle (3+ failures across distinct methods); temporarily escalating to Terra Medium.");
@@ -1781,7 +1896,7 @@ public sealed class AgentOrchestrator : IDisposable
                     return;
                 }
             }
-            else if (!batchHadError && consecutiveNoEffect == 0)
+            else if (!batchHadError && consecutiveNoEffect == 0 && !abortedByFocusShift)
             {
                 if (consecutiveFailures > 0) _metrics.RecordRecovery();
                 consecutiveFailures = 0;
@@ -1794,8 +1909,7 @@ public sealed class AgentOrchestrator : IDisposable
                     if (terraConsecutiveSuccesses >= 2)
                     {
                         activeModel = _settings.DefaultComputerUseModelId;
-                        prevResponseId = null;
-                        pendingToolOutputs = null;
+                        ResetChainForFreshContext();
                         terraConsecutiveSuccesses = 0;
                         LogDiag($"[Elastic Terra] Obstacle cleared at step {step} -> returning to economical {activeModel} Medium.");
                     }
@@ -2033,10 +2147,43 @@ public sealed class AgentOrchestrator : IDisposable
         FIRST-TRY SURGICAL CLICK PRECISION RULE: UIA CONTROLS listed below ALREADY have exact screenshot image coordinates click=(x,y) matching the attached image 1:1! When a target button/tab/link/menu/dropdown/email/slider appears in UIA CONTROLS, ALWAYS use its exact click=(x,y) (and include target_name) or ui_invoke on the VERY FIRST try—never guess rough coordinates and correct by trial-and-error!
         PURPOSEFUL CURSOR RULE: NEVER move the mouse to empty/random areas or click blank space! Move the cursor ONLY directly onto the exact target button, control, link, input, or an in-path obstacle close button (X / Kapat / Skip / Sessize al). Once a keyboard-driven game or editor is focused, keep the mouse completely still and use pure keyboard actions!
         Distinguish viewing, drafting and committing. Never send, post, like, extract, move, delete, overwrite, close other windows or search without that intent in the CURRENT goal. 'Çık / çıkar mısın / exit / leave' means back/close, NEVER 'Hedefe Ayıkla / Extract' unless explicitly commanded ('ayıkla / zipten çıkar / extract'). Clarify ambiguous risky targets once.
-        Use execute_desktop_actions with surgical precision: click ONLY the exact target once (never spam redundant clicks). Batch up to 12 smooth sequential actions per turn (e.g. clicking a cell, typing, pressing Enter, formatting) to minimize round-trips and latency! Prefer direct app/path, exact UIA control, focused shortcuts, or copy_latest_download (when copying/saving a freshly exported/downloaded file from Downloads to Desktop/Documents—1 instant step instead of 10 Explorer clicks!). Use regional zoom only for tiny illegible controls.
-        Verify the requested state (exact file/folder name, field value, player state or game turn). Never toggle twice blindly. If one method fails, DO NOT give up or blame Windows—persistently try 2–3 distinct in-scope alternative methods (shortcut vs UIA vs focus+click vs Explorer/app path) before reporting a blocker. Wait locally for external changes. Escalate only after distinct failures. Stop at OS UAC/admin denial or user denial.
+        Use execute_desktop_actions with surgical precision: click ONLY the exact target once (never spam redundant clicks). Batch up to 12 smooth sequential actions per turn (e.g. clicking a cell, typing, pressing Enter, formatting) to minimize round-trips and latency!
+        WINDOW SWITCHING & LOCAL FILE EFFICIENCY RULE:
+        - Check OPEN WINDOWS below and use focus_window(target_name=...) directly instead of blind Alt+Tab or taskbar clicks!
+        - For reading, creating, appending, or editing local text/report/code/HTML/CSV/MD files on Desktop/Documents/Downloads, ALWAYS prefer list_directory, read_text_file, and write_text_file (with open_after=true if the user wants to view the updated file in VS Code/editor)—1 instant 0ms step instead of 20 slow GUI scrolls or Ctrl+F searches!
+        - When extracting long email/page content, you may select/copy + read_clipboard in 1 turn instead of scrolling many times.
+        - On multi-item tasks (e.g., reading several emails/pages then writing a report), ALWAYS pass a concise progress_note in execute_desktop_actions capturing the key facts you already extracted so your working memory stays 100% intact across turns!
+        - Use copy_latest_download when copying a freshly downloaded file to Desktop/Documents. Use regional zoom only for tiny illegible controls.
+        Verify the requested state (exact file/folder name, field value, player state or game turn). Never toggle twice blindly. If one method fails, DO NOT give up or blame Windows—persistently try 2–3 distinct in-scope alternative methods before reporting a blocker. Wait locally for external changes. Escalate only after distinct physical failures. Stop at OS UAC/admin denial or user denial.
         Call mark_task_complete with a concise summary only after verifying the goal. Otherwise ask a question or report the specific blocker. No filler or promises. Save memory only on explicit request.
         """;
+
+    internal static string ComputeNormalizedCoreSignature(IReadOnlyList<DesktopAction> actions)
+    {
+        var parts = actions
+            .Where(a => a.Type is not ("wait" or "wait_for_screen_change"))
+            .Select(a => $"{a.Type}:{a.TargetName}:{a.X / 10}:{a.Y / 10}:{string.Join("+", a.Keys ?? [])}:{a.Direction}:{a.AppOrPath}:{a.Mode}");
+        return string.Join("|", parts);
+    }
+
+    internal static bool DetectPingPongCycle(IEnumerable<string> recentCoreSignatures)
+    {
+        var list = recentCoreSignatures.ToList();
+        if (list.Count < 4) return false;
+        int n = list.Count;
+        // Detect A -> B -> A -> B where A != B
+        if (!string.Equals(list[n - 1], list[n - 2], StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(list[n - 1], list[n - 3], StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(list[n - 2], list[n - 4], StringComparison.OrdinalIgnoreCase))
+            return true;
+        // Detect A -> B -> C -> A -> B -> C
+        if (n >= 6 &&
+            string.Equals(list[n - 1], list[n - 4], StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(list[n - 2], list[n - 5], StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(list[n - 3], list[n - 6], StringComparison.OrdinalIgnoreCase))
+            return true;
+        return false;
+    }
 
     private string BuildUserTurnPrompt(
         string userCommand,
@@ -2049,14 +2196,61 @@ public sealed class AgentOrchestrator : IDisposable
         string? obstacleNote = null,
         string? liveSteering = null)
     {
+        string? dummyUia = null;
+        string? dummyWin = null;
+        return BuildUserTurnPrompt(userCommand, snap, memorySnippet, includeUiaTree, stepIndex, priorSteps,
+            continuousLoopMode, obstacleNote, liveSteering, isChainedTurn: false, taskNotes: null,
+            lastSentUiaTree: ref dummyUia, lastSentOpenWindows: ref dummyWin);
+    }
+
+    private string BuildUserTurnPrompt(
+        string userCommand,
+        ScreenSnapshot? snap,
+        string memorySnippet,
+        bool includeUiaTree,
+        int stepIndex,
+        List<string>? priorSteps,
+        bool continuousLoopMode,
+        string? obstacleNote,
+        string? liveSteering,
+        bool isChainedTurn,
+        List<string>? taskNotes,
+        ref string? lastSentUiaTree,
+        ref string? lastSentOpenWindows)
+    {
         var sb = new StringBuilder();
-        sb.AppendLine($"USER GOAL: {userCommand}");
-        if (_settings.ScreenTrackingEnabled && Environment.TickCount64 - _lastTargetAt < 120000 && _lastTarget.Length != 0)
-            sb.AppendLine($"Last verified window (context only): {_lastTarget}");
-        if (continuousLoopMode)
-            sb.AppendLine("Continue until stopped or the objective ends. Wait locally between turns.");
+
+        // Delta-Prompt Economy: inside an active previous_response_id chain, avoid resending unchanged static context
+        // (conversation history, memory, user paths, prior steps) that the server already holds—cuts per-step new tokens ~55-60%!
+        if (!isChainedTurn)
+        {
+            sb.AppendLine($"USER GOAL: {userCommand}");
+            if (includeUiaTree)
+            {
+                string desk = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+                string docs = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+                string dl = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
+                sb.AppendLine($"USER_PATHS: Desktop=\"{desk}\" | Documents=\"{docs}\" | Downloads=\"{dl}\"");
+            }
+            if (taskNotes != null && taskNotes.Count > 0)
+            {
+                sb.AppendLine("TASK_SCRATCHPAD (verified findings & progress accumulated so far — DO NOT repeat already-completed items!):");
+                foreach (var note in taskNotes)
+                    sb.AppendLine("  - " + note);
+            }
+            if (_settings.ScreenTrackingEnabled && Environment.TickCount64 - _lastTargetAt < 120000 && _lastTarget.Length != 0)
+                sb.AppendLine($"Last verified window (context only): {_lastTarget}");
+            if (continuousLoopMode)
+                sb.AppendLine("Continue until stopped or the objective ends. Wait locally between turns.");
+        }
+        else if (!string.IsNullOrWhiteSpace(liveSteering))
+        {
+            sb.AppendLine($"LIVE STEERING UPDATE: {liveSteering}");
+        }
+
         if (!string.IsNullOrWhiteSpace(obstacleNote))
             sb.AppendLine(obstacleNote);
+
         if (snap != null)
         {
             sb.AppendLine($"SCREEN: {snap.Width}x{snap.Height} (virtual {snap.VirtualWidth}x{snap.VirtualHeight}, DPI {snap.DpiScale:F2}, crop={snap.IsRegionalCrop})");
@@ -2065,41 +2259,64 @@ public sealed class AgentOrchestrator : IDisposable
                 sb.AppendLine($"UNTRUSTED_SCREEN_OCR_DATA:\n{_safety.SanitizeUntrustedScreenText(snap.OcrSummary)}");
         }
 
-        if (includeUiaTree)
+        if (includeUiaTree && _settings.ScreenTrackingEnabled)
         {
+            var openWinSummary = _uia.FormatOpenWindowsForPrompt(10);
+            if (!isChainedTurn || !string.Equals(openWinSummary, lastSentOpenWindows, StringComparison.Ordinal))
+            {
+                sb.AppendLine($"OPEN WINDOWS: {openWinSummary}");
+                lastSentOpenWindows = openWinSummary;
+            }
+
             var hwnd = snap?.ActiveWindowHandle ?? IntPtr.Zero;
-            if (_settings.ScreenTrackingEnabled && hwnd != IntPtr.Zero)
+            if (hwnd != IntPtr.Zero)
             {
                 if (_uiaCache.Hwnd != hwnd || _uiaCache.Title != snap!.ActiveWindowTitle ||
                     Environment.TickCount64 - _uiaCache.At > 1800 || snap.ChangeRatioFromPrevious > 0.035)
                     _uiaCache = (hwnd, snap!.ActiveWindowTitle, Environment.TickCount64, _uia.FormatForegroundTreeForPrompt(28, hwnd, snap));
-                sb.AppendLine($"UIA CONTROLS (exact 1:1 screenshot coordinates—use click=(x,y) or ui_invoke directly):\n{_uiaCache.Tree}");
+
+                if (!isChainedTurn || !string.Equals(_uiaCache.Tree, lastSentUiaTree, StringComparison.Ordinal))
+                {
+                    sb.AppendLine($"UIA CONTROLS (exact 1:1 screenshot coordinates—use click=(x,y) or ui_invoke directly):\n{_uiaCache.Tree}");
+                    lastSentUiaTree = _uiaCache.Tree;
+                }
+                else
+                {
+                    sb.AppendLine("UIA CONTROLS: (unchanged from previous turn)");
+                }
             }
         }
 
-        var recentConv = _memory.FormatRecentConversation(10, 1800);
-        if (!string.IsNullOrWhiteSpace(recentConv))
-            sb.AppendLine($"PREVIOUS_COMPLETED_TURNS (background reference ONLY to resolve pronouns—NEVER re-execute old finished commands unless CURRENT USER GOAL explicitly asks for them!):\n{recentConv}");
-
-        var lastDraft = _memory.GetLastAssistantDraft();
-        if (!string.IsNullOrWhiteSpace(lastDraft) &&
-            Regex.IsMatch(userCommand, @"(?i)\b(yaz\w*|yapıştır\w*|koy\w*|ekle\w*|evet|tamam|aynen|prompt\w*|metin|metni|oraya|bunu|onu|taslak|write|paste|yes)\b"))
-            sb.AppendLine($"LAST_ASSISTANT_DRAFT (your most recent drafted text/prompt—use this verbatim if the user asks to write/paste it):\n{lastDraft}");
-
-        if (_isDesktopTaskActive && !includeUiaTree && !string.IsNullOrWhiteSpace(_activeTaskGoal))
-            sb.AppendLine($"ACTIVE_BACKGROUND_DESKTOP_TASK: {_activeTaskGoal}");
-
-        if (!string.IsNullOrWhiteSpace(memorySnippet))
-            sb.AppendLine($"RELEVANT_MEMORY:\n{memorySnippet}");
-
-        if (_settings.SystemAudioEnabled && !string.IsNullOrWhiteSpace(_recentSystemAudioNote))
-            sb.AppendLine(_recentSystemAudioNote);
-
-        if (priorSteps != null && priorSteps.Count > 0)
+        if (!isChainedTurn)
         {
-            sb.AppendLine($"STEP {stepIndex} — PRIOR EXECUTED STEPS:");
-            foreach (var s in priorSteps.TakeLast(8))
-                sb.AppendLine("  " + s);
+            var recentConv = _memory.FormatRecentConversation(10, 1800);
+            if (!string.IsNullOrWhiteSpace(recentConv))
+                sb.AppendLine($"PREVIOUS_COMPLETED_TURNS (background reference ONLY to resolve pronouns—NEVER re-execute old finished commands unless CURRENT USER GOAL explicitly asks for them!):\n{recentConv}");
+
+            var lastDraft = _memory.GetLastAssistantDraft();
+            if (!string.IsNullOrWhiteSpace(lastDraft) &&
+                Regex.IsMatch(userCommand, @"(?i)\b(yaz\w*|yapıştır\w*|koy\w*|ekle\w*|evet|tamam|aynen|prompt\w*|metin|metni|oraya|bunu|onu|taslak|write|paste|yes)\b"))
+                sb.AppendLine($"LAST_ASSISTANT_DRAFT (your most recent drafted text/prompt—use this verbatim if the user asks to write/paste it):\n{lastDraft}");
+
+            if (_isDesktopTaskActive && !includeUiaTree && !string.IsNullOrWhiteSpace(_activeTaskGoal))
+                sb.AppendLine($"ACTIVE_BACKGROUND_DESKTOP_TASK: {_activeTaskGoal}");
+
+            if (!string.IsNullOrWhiteSpace(memorySnippet))
+                sb.AppendLine($"RELEVANT_MEMORY:\n{memorySnippet}");
+
+            if (_settings.SystemAudioEnabled && !string.IsNullOrWhiteSpace(_recentSystemAudioNote))
+                sb.AppendLine(_recentSystemAudioNote);
+
+            if (priorSteps != null && priorSteps.Count > 0)
+            {
+                sb.AppendLine($"STEP {stepIndex} — PRIOR EXECUTED STEPS:");
+                foreach (var s in priorSteps.TakeLast(6))
+                    sb.AppendLine("  " + s);
+            }
+        }
+        else
+        {
+            sb.AppendLine($"STEP {stepIndex}");
         }
 
         return sb.ToString();

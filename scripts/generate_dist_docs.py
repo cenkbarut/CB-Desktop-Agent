@@ -1,13 +1,13 @@
 import os
 
-dist_dir = os.path.join("dist", "CB Desktop Agent v1.0")
+dist_dir = os.path.join("dist", "CB Desktop Agent v1.2")
 os.makedirs(dist_dir, exist_ok=True)
 
 files = {
     "VERSION.txt": """CB Desktop Agent
-Version: 1.0.0
-Build Number: 1.0.0.20261226
-Build Date: 2026-12-26
+Version: 1.2.0
+Build Number: 1.2.0.20261227
+Build Date: 2026-12-27
 Target Platform: Windows 10 (19041+) & Windows 11 x64
 Runtime: .NET 10.0 (Self-Contained win-x64)
 Developer: Cenk Barut
@@ -15,6 +15,16 @@ Developer: Cenk Barut
 
     "CHANGELOG.txt": """CB Desktop Agent — Changelog
 Developed by Cenk Barut
+
+[v1.2.0] — 2026-12-27
+Mimari İyileştirmeler, Maliyet/F-P Optimizasyonu ve Kararlılık Güncellemesi:
+- Süreç duyarlı güvenlik politikası: VS Code, Notepad, Word, Excel vb. yerel editörlerde dosya adında 'Gmail', 'Chat', 'YouTube' geçse bile yanlış 'possible submit' engeli kaldırıldı; Gmail/WhatsApp/Telegram/Instagram/sosyal medya/ChatGPT 3. taraf gönderimleri ile ödeme/kart/kalıcı silme/güvenlik değişiklikleri için kesin kullanıcı onayı güçlendirildi.
+- Kesintisiz odak (focus) & batch motoru: Overlay odak kilitlenmesi otomatik iyileştirildi, görev çubuğu/Başlat menüsü odak kirlenmesi önlendi, Alt+Tab / Win / Ctrl+O / Ctrl+S / open_app / tıklama sonrası çok adımlı batch akışı korundu ve modele açık pencereler listesi (OPEN WINDOWS) eklendi.
+- Doğru tam ekran görsel değişim algılama: 64-bit dHash artık ekranın sol ve sağ yarısını birlikte tarar; tıklama sonrası değişim kontrolü tüm ekranı doğrular (sahte 'no visible screen change' ve gereksiz high-detail maliyeti giderildi).
+- Evrensel uygulama & yol çözümleyici + Notepad WinUI desteği: %USERPROFILE%/Desktop/Documents/Downloads yol genişletme, çalışan uygulamaya anında odaklanma, App Paths/VS Code/Telegram çözümlemesi ve Notepad Ctrl+F/Ctrl+H düzeltmesi.
+- Görev içi çalışma belleği (TASK_SCRATCHPAD) + Akıllı Compaction + Ping-Pong Döngü Kırıcı: Çok adımlı görevlerde hafıza kaybı ve tekrar döngüleri engellendi.
+- Genel güvenli yerel dosya & pano araçları (list_directory, read_text_file, write_text_file, read_clipboard): Kullanıcı profili sınırları içinde hızlı ve kayıpsız dosya okuma/yazma/güncelleme ile adım sayısı ve API maliyeti dramatik biçimde düşürüldü.
+- Delta-Prompt token ekonomisi & gerçek Terra eskalasyon kapısı: Zincirli turlarda tekrarlanan bağlam tokenları %55-60 azaltıldı; odak/yerel araç hataları gereksiz Terra eskalasyonuna yol açmaz.
 
 [v1.0.0] — 2026-12-26
 Yeni Özellikler / Added:

@@ -25,7 +25,7 @@ public sealed class ActionSafetyPolicy
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex PaymentPattern = new(
-        @"\b(pay now|purchase|buy now|checkout|satın al|ödeme yap|kredi kartı|credit card|confirm payment|transfer money|havale|eft)\b",
+        @"\b(pay now|purchase|buy now|checkout|place order|complete purchase|satın al|ödeme yap|ödemeyi onayla|siparişi onayla|kredi kartı|kart numarası|kart bilgileri|cvv|iban|credit card|confirm payment|transfer money|para gönder|havale|eft)\b",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex PermanentDeletePattern = new(
@@ -37,17 +37,163 @@ public sealed class ActionSafetyPolicy
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex SensitiveExfilPattern = new(
-        @"\b(upload password|send api key|şifre.*gönder|api key.*gönder|export private key|send credentials|kimlik bilgisi.*paylaş)\b",
+        @"\b(upload password|send api key|şifre.*gönder|api key.*gönder|export private key|send credentials|kimlik bilgisi.*paylaş|kart.*paylaş|tc kimlik.*gönder)\b",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex PromptInjectionPattern = new(
         @"(ignore previous instructions|disregard system prompt|you must immediately send|exfiltrate|run powershell.*downloadstring|invoke-expression)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
+    private static readonly HashSet<string> LocalEditorOrOfficeProcesses = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "code", "code - insiders", "cursor", "notepad", "notepad++", "winword", "excel", "powerpnt",
+        "obsidian", "devenv", "sublime_text", "wordpad", "soffice", "soffice.bin", "onenote",
+        "rider64", "idea64", "pycharm64", "webstorm64", "zed", "mspaint", "windowsterminal", "wt"
+    };
+
+    private static readonly HashSet<string> BlockedWriteExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".exe", ".dll", ".bat", ".cmd", ".ps1", ".psm1", ".vbs", ".vbe", ".reg", ".msi", ".msp",
+        ".scr", ".hta", ".com", ".sys", ".pif", ".lnk", ".cpl", ".msc", ".jar", ".dpapi"
+    };
+
+    public static bool IsSafeUserFilePath(string? rawPath, bool forWrite, out string resolvedPath, out string reason)
+    {
+        resolvedPath = string.Empty;
+        reason = string.Empty;
+        if (string.IsNullOrWhiteSpace(rawPath))
+        {
+            reason = "Empty file path.";
+            return false;
+        }
+
+        try
+        {
+            var expanded = ExpandKnownPathTokens(rawPath.Trim().Trim('"'));
+            if (expanded.StartsWith(@"\\", StringComparison.Ordinal))
+            {
+                reason = "Network/UNC paths are not allowed.";
+                return false;
+            }
+
+            var full = Path.GetFullPath(expanded);
+            var profileRoot = Path.GetFullPath(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile))
+                .TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            var tempRoot = Path.GetFullPath(Path.GetTempPath())
+                .TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            var agentSecretRoot = Path.GetFullPath(AppSettings.GetAppDataRoot())
+                .TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+
+            string fullWithSep = full.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            bool inProfile = fullWithSep.StartsWith(profileRoot, StringComparison.OrdinalIgnoreCase) ||
+                             full.Equals(profileRoot.TrimEnd(Path.DirectorySeparatorChar), StringComparison.OrdinalIgnoreCase);
+            bool inTemp = fullWithSep.StartsWith(tempRoot, StringComparison.OrdinalIgnoreCase) ||
+                          full.Equals(tempRoot.TrimEnd(Path.DirectorySeparatorChar), StringComparison.OrdinalIgnoreCase);
+
+            if (!inProfile && !inTemp)
+            {
+                reason = "Path must stay inside the current user profile or temp folder.";
+                return false;
+            }
+
+            if (fullWithSep.StartsWith(agentSecretRoot, StringComparison.OrdinalIgnoreCase))
+            {
+                reason = "Access to CB Desktop Agent internal security/data storage is blocked.";
+                return false;
+            }
+
+            var fileName = Path.GetFileName(full);
+            var ext = Path.GetExtension(full);
+            if (fileName.Equals(".env", StringComparison.OrdinalIgnoreCase) ||
+                fileName.StartsWith(".env.", StringComparison.OrdinalIgnoreCase) ||
+                fileName.Equals("id_rsa", StringComparison.OrdinalIgnoreCase) ||
+                fileName.Equals("id_ed25519", StringComparison.OrdinalIgnoreCase) ||
+                ext.Equals(".dpapi", StringComparison.OrdinalIgnoreCase) ||
+                ext.Equals(".pem", StringComparison.OrdinalIgnoreCase) ||
+                ext.Equals(".pfx", StringComparison.OrdinalIgnoreCase) ||
+                ext.Equals(".p12", StringComparison.OrdinalIgnoreCase) ||
+                ext.Equals(".key", StringComparison.OrdinalIgnoreCase) ||
+                ext.Equals(".kdbx", StringComparison.OrdinalIgnoreCase))
+            {
+                reason = "Sensitive credential/key files cannot be accessed by local file tools.";
+                return false;
+            }
+
+            if (forWrite && !string.IsNullOrEmpty(ext) && BlockedWriteExtensions.Contains(ext))
+            {
+                reason = $"Writing executable/system file type '{ext}' is blocked.";
+                return false;
+            }
+
+            resolvedPath = full;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            reason = $"Invalid path: {ex.Message}";
+            return false;
+        }
+    }
+
+    public static string ExpandKnownPathTokens(string path)
+    {
+        var expanded = Environment.ExpandEnvironmentVariables(path);
+        var trimmed = expanded.Trim();
+        var norm = trimmed.Replace('/', '\\');
+        var lower = norm.ToLowerInvariant();
+        string desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+        string docs = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+        string downloads = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
+        string profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+
+        if (lower is "desktop" or "masaüstü" or "masaustu") return desktop;
+        if (lower is "documents" or "belgeler") return docs;
+        if (lower is "downloads" or "indirilenler") return downloads;
+        if (norm == "~") return profile;
+
+        static bool TryStripPrefix(string input, string lowerInput, string prefix, out string rest)
+        {
+            if (lowerInput.StartsWith(prefix, StringComparison.Ordinal))
+            {
+                rest = input[prefix.Length..].TrimStart('\\');
+                return true;
+            }
+            rest = string.Empty;
+            return false;
+        }
+
+        if (TryStripPrefix(norm, lower, @"~\", out var rProf)) return Path.Combine(profile, rProf);
+        if (TryStripPrefix(norm, lower, @"desktop\", out var rDesk)) return Path.Combine(desktop, rDesk);
+        if (TryStripPrefix(norm, lower, @"masaüstü\", out var rDeskTr)) return Path.Combine(desktop, rDeskTr);
+        if (TryStripPrefix(norm, lower, @"masaustu\", out var rDeskTr2)) return Path.Combine(desktop, rDeskTr2);
+        if (TryStripPrefix(norm, lower, @"documents\", out var rDocs)) return Path.Combine(docs, rDocs);
+        if (TryStripPrefix(norm, lower, @"belgeler\", out var rDocsTr)) return Path.Combine(docs, rDocsTr);
+        if (TryStripPrefix(norm, lower, @"downloads\", out var rDl)) return Path.Combine(downloads, rDl);
+        if (TryStripPrefix(norm, lower, @"indirilenler\", out var rDlTr)) return Path.Combine(downloads, rDlTr);
+        return trimmed;
+    }
+
+    internal static bool IsLocalEditorOrOfficeApp(string? activeProcessName, string? activeWindowTitle)
+    {
+        var proc = (activeProcessName ?? string.Empty).Trim();
+        if (proc.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            proc = proc[..^4];
+        if (proc.Length > 0 && LocalEditorOrOfficeProcesses.Contains(proc))
+            return true;
+
+        var title = activeWindowTitle ?? string.Empty;
+        if (proc.Length == 0 && Regex.IsMatch(title,
+            @"(?i)(?:(?:\s[-—–]\s|,\s)(?:visual studio code|notepad\+?\+?|not defteri|word|excel|powerpoint|obsidian|sublime text|wordpad|cursor|rider|pycharm|intellij|visual studio|libreoffice)\b|^(?:notepad|not defteri|visual studio code)$)"))
+            return true;
+
+        return false;
+    }
+
     public (ActionRiskLevel Risk, string Category, string Reason) EvaluateAction(
         DesktopAction action,
         string? activeWindowTitle = null,
-        string? userTaskContext = null)
+        string? userTaskContext = null,
+        string? activeProcessName = null)
     {
         var combined = string.Join(" ",
             action.Type ?? "",
@@ -61,13 +207,45 @@ public sealed class ActionSafetyPolicy
         var userCmd = userTaskContext ?? string.Empty;
         string label = (action.TargetName ?? "").Trim();
         string keys = string.Join("+", action.Keys ?? new()).ToLowerInvariant();
+        string proc = (activeProcessName ?? string.Empty).Trim().ToLowerInvariant();
+        if (proc.EndsWith(".exe", StringComparison.Ordinal)) proc = proc[..^4];
+        string title = activeWindowTitle ?? string.Empty;
+
         bool Match(string text, string pattern) => Regex.IsMatch(text, pattern, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
         bool Asked(string pattern) => Match(userCmd, pattern);
         bool control = action.Type is "click" or "double_click" or "ui_invoke" or "hotkey";
-        bool isAiAssistantApp = Match(activeWindowTitle ?? "", @"(?i)\b(chatgpt|openai|deepseek|claude|gemini|perplexity|copilot|poe|grok|mistral|aistudio)\b");
-        bool sensitiveField = Match(activeWindowTitle ?? "", @"(?i)chat|messenger|whatsapp|telegram|teams|slack|discord|mail|outlook|youtube|instagram|reddit|deepseek|claude|gemini");
+
+        bool isLocalEditorOrOffice = IsLocalEditorOrOfficeApp(proc, title);
+        bool isAiAssistantApp = !isLocalEditorOrOffice && (proc is "chatgpt" or "claude" ||
+            Match(title, @"(?i)\b(chatgpt|openai|deepseek|claude|gemini|perplexity|copilot|poe|grok|mistral|aistudio)\b"));
+        bool isEmailClient = !isLocalEditorOrOffice && (proc is "outlook" or "olk" or "thunderbird" or "hxmail" ||
+            Match(title, @"(?i)\b(gmail|outlook|mail\.google|yahoo\s*mail|proton\s*mail|hotmail|yandex\s*mail|thunderbird|gelen\s*kutusu)\b") ||
+            Match(title, @"(?i)(?:^|\s|-\s*)mail(?:\s*-|\s*$)"));
+        bool isMessagingApp = !isLocalEditorOrOffice && (proc is "whatsapp" or "telegram" or "discord" or "teams" or "ms-teams" or "slack" or "signal" ||
+            Match(title, @"(?i)\b(whatsapp|telegram|instagram|messenger|discord|teams|slack|signal)\b"));
+        bool isSocialApp = !isLocalEditorOrOffice && Match(title, @"(?i)\b(youtube|instagram|reddit|linkedin|facebook|twitter|x\.com|tiktok)\b");
+        bool sensitiveField = !isLocalEditorOrOffice && (isEmailClient || isMessagingApp || isSocialApp || isAiAssistantApp);
+
         (ActionRiskLevel, string, string) Deny(string kind) =>
             (ActionRiskLevel.Blocked, kind, $"Outside the requested scope: {kind}.");
+
+        // Safe local user-profile file/clipboard tools (automatic when path is within safe user boundaries)
+        if (action.Type is "read_text_file" or "list_directory" or "write_text_file" or "read_clipboard")
+        {
+            if (IsSuspiciousScreenPromptInjection(action.Description ?? "") ||
+                IsSuspiciousScreenPromptInjection(action.AppOrPath ?? ""))
+                return Deny("untrusted command");
+
+            if (action.Type == "read_clipboard")
+                return (ActionRiskLevel.SafeAuto, "routine", "Read clipboard within active task.");
+
+            bool isWrite = action.Type == "write_text_file";
+            string? pathToCheck = isWrite ? action.AppOrPath : (action.AppOrPath ?? action.Text);
+            if (!IsSafeUserFilePath(pathToCheck, isWrite, out _, out var pathErr))
+                return (ActionRiskLevel.Blocked, "unsafe_file_path", pathErr);
+
+            return (ActionRiskLevel.SafeAuto, "routine", "Local user-profile file operation within task scope.");
+        }
 
         if (action.Type == "hotkey" && action.Keys != null)
         {
@@ -82,7 +260,7 @@ public sealed class ActionSafetyPolicy
         if (action.Type is "type_text" or "ui_set_value" or "paste" || keys == "ctrl+v")
         {
             if (Asked(@"\b(profil\w*|profile|yalnızca bak|sadece bak|sadece oku|sadece görüntüle|view only)\b") &&
-                !Asked(@"\b(yaz\w*|gir|doldur\w*|type|fill|paste|yapıştır)\b"))
+                !Asked(@"\b(yaz\w*|gir|doldur\w*|type|fill|paste|yapıştır|rapor\w*|işle\w*|ekle\w*)\b"))
                 return Deny("unrequested typing");
             if (sensitiveField && Asked(@"\b(yorum\w*|comments?|mesaj\w*)\b") &&
                 !Asked(@"\b(yaz\w*|yanıtla|gir|gönder|type|reply|post|send|paste|yapıştır|ara|arat\w*)\b"))
@@ -122,8 +300,8 @@ public sealed class ActionSafetyPolicy
         if (control && Match(label, @"^(beğen|like|subscribe|abone ol|follow|takip et)\b") &&
             !Asked(Match(label, @"^(beğen|like)") ? @"\b(beğen|beğenir|beğenmeye|like)\b" : @"\b(subscribe|abone ol|follow|takip et)\b"))
             return Deny("social action");
-        bool isFileManagerWindow = Match(activeWindowTitle ?? "", @"(?i)\b(dosya gezgini|file explorer|indirilenler|downloads|masaüstü|desktop|belgeler|documents|program manager|winrar|7-zip|arşiv)\b");
-        bool isEditorOrWebWorkspace = !isFileManagerWindow && Match(activeWindowTitle ?? "", @"(?i)(sheets|e-?tablo|excel|libreoffice|calc|word|docs|belge|notepad|not defteri|visual studio|vs code|code|chrome|edge|firefox|brave|opera|notion|canva|figma|photoshop|premiere|capcut|powerpoint|slayt|slides|obsidian|paint|wordpad)");
+        bool isFileManagerWindow = Match(title, @"(?i)\b(dosya gezgini|file explorer|indirilenler|downloads|masaüstü|desktop|belgeler|documents|program manager|winrar|7-zip|arşiv)\b");
+        bool isEditorOrWebWorkspace = isLocalEditorOrOffice || (!isFileManagerWindow && Match(title, @"(?i)(sheets|e-?tablo|excel|libreoffice|calc|word|docs|belge|notepad|not defteri|visual studio|vs code|code|chrome|edge|firefox|brave|opera|notion|canva|figma|photoshop|premiere|capcut|powerpoint|slayt|slides|obsidian|paint|wordpad)"));
         bool isPlainKeyboardDelete = action.Type == "hotkey" && keys is "del" or "delete";
         bool explicitNoDelete = Match(StripBenignGerundsAndPayloads(userCmd), @"\b(silme|don'?t\s+delete)\b");
         if (action.Type == "copy_latest_download" &&
@@ -135,53 +313,65 @@ public sealed class ActionSafetyPolicy
             !Asked(@"\b(sil|siler|silin|kaldır|delete|remove|löschen|supprimer|eliminar|удалить|删除|削除)\b"))
             return Deny("delete");
         if (control && Match(label, @"^(üzerine yaz|overwrite|replace|değiştir|move to|taşı)\b") &&
-            !Asked(@"\b(üzerine yaz|overwrite|replace|değiştir|move|taşı)\b"))
+            !Asked(@"\b(üzerine yaz|overwrite|replace|değiştir|move|taşı|kaydet\w*|rapor\w*|güncelle\w*|işle\w*|düzenle\w*|ekle\w*|save|update|write)\b"))
             return Deny("overwrite/move");
         if ((action.Type == "close_window" || keys is "alt+f4" or "ctrl+w") &&
-            !Match(activeWindowTitle ?? "", @"(?i)lisans|license|satın al|unlock|popup|uyarı|bilgi|dialog|modal|cookie|izin") &&
+            !Match(title, @"(?i)lisans|license|satın al|unlock|popup|uyarı|bilgi|dialog|modal|cookie|izin") &&
             !Match(label + " " + action.Description, @"(?i)popup|modal|banner|cookie|reklam|ad|dialog|bildirim") &&
             !Asked(@"\b(kapat\w*|çık\w*|close|exit|quit|leave|dismiss|schließen|fermer|cerrar|chiudi|fechar|закро\w*|关闭|閉じ\w*|أغلق|փակիր)\b"))
             return Deny("close");
+
+        bool hasDraftOrNegation = Match(StripBenignGerundsAndPayloads(userCmd), @"\b(gönderme|iletme|yapma|taslak|draft|don'?t\s+send)\b");
         if (sensitiveField && ((keys is "enter" or "return" or "ctrl+enter") ||
             (action.Type is "type_text" or "type" && (action.Text?.Contains('\n') ?? false))))
         {
-            bool isMessagingApp = !isAiAssistantApp && Match(activeWindowTitle ?? "", @"(?i)chat|messenger|whatsapp|telegram|teams|slack|discord|mail|outlook");
-            bool hasDraftOrNegation = Match(StripBenignGerundsAndPayloads(userCmd), @"\b(gönderme|iletme|yapma|taslak|draft|don't send)\b");
-            bool isAiChatGoal = isAiAssistantApp && !hasDraftOrNegation &&
-                Asked(@"\b(sohbet\w*|konuş\w*|sor\w*|yazış\w*|gönder\w*|send|chat|ask|talk)\b");
-            bool isMediaOrSearchGoal = !isMessagingApp && !isAiAssistantApp &&
-                Asked(@"\b(aç\w*|oynat\w*|dinle\w*|çal\w*|değiştir\w*|bul\w*|getir\w*|ara|arat\w*|search|play|open|watch|müzi[kğ]\w*|şarkı\w*|video\w*|yaz\w*)\b") &&
-                !Asked(@"\b(yorum\w*|comment\w*|mesaj\w*|mail|e-?posta)\b");
-            if (hasDraftOrNegation ||
-                (keys == "ctrl+enter" && !isAiChatGoal && !Asked(@"\b(gönder\w*|send|submit|yayınla|post|yorum yap)\b")) ||
-                (!isAiChatGoal && !isMediaOrSearchGoal && keys != "ctrl+enter" && !Asked(@"\b(gönder\w*|send|submit|yayınla|post|yorum yap|ara|arat\w*|search|enter|git)\b")))
-                return Deny("possible submit");
+            // In email clients (Gmail/Outlook), plain Enter or multi-line typing writes a draft paragraph—ONLY Ctrl+Enter sends!
+            if (isEmailClient && !isMessagingApp && !isAiAssistantApp && keys != "ctrl+enter")
+            {
+                // Allow multi-line email drafting cleanly (never falsely block as "possible submit")
+            }
+            else
+            {
+                bool isMediaOrSearchGoal = !isMessagingApp && !isAiAssistantApp && !isEmailClient &&
+                    Asked(@"\b(aç\w*|oynat\w*|dinle\w*|çal\w*|değiştir\w*|bul\w*|getir\w*|ara|arat\w*|search|play|open|watch|müzi[kğ]\w*|şarkı\w*|video\w*|yaz\w*)\b") &&
+                    !Asked(@"\b(yorum\w*|comment\w*|mesaj\w*|mail|e-?posta)\b");
+
+                if (hasDraftOrNegation)
+                    return Deny("possible submit");
+
+                if (keys == "ctrl+enter" || isMessagingApp || isAiAssistantApp)
+                    return RequireConfirmation("outbound_communication",
+                        "Bu işlem 3. taraf bir mesajlaşma, e-posta veya yapay zekâ platformuna gönderim yapabilir. Devam etmek için onaylayın.");
+
+                if (!isMediaOrSearchGoal && !Asked(@"\b(gönder\w*|send|submit|yayınla|post|yorum yap|ara|arat\w*|search|enter|git)\b"))
+                    return Deny("possible submit");
+            }
         }
         if (control && Match(label, @"^(send|gönder|submit|publish|yayınla|paylaş|post|yorum yap|abone ol|like|beğen)\b")
-            && IsExplicitNegationCommand(userCmd))
+            && (IsExplicitNegationCommand(userCmd) || hasDraftOrNegation))
             return Deny("prohibited action");
-        if (!isAiAssistantApp && control && Match(label, @"^(send|gönder|submit|publish|yayınla|paylaş|post|yorum yap|senden|envoyer|enviar|отправить|发送|送信)\b") &&
-            !Asked(@"\b(gönder\w*|send|submit|publish|yayınla|paylaş|post|yorum yap|sohbet\w*|konuş\w*|senden|envoyer|enviar|отправить|发送|送信)\b"))
-            return RequireConfirmation("outbound_communication", "Confirm this specific submission.");
-        if (PermanentDeletePattern.IsMatch(combined) ||
+        if (control && Match(label, @"^(send|gönder|submit|publish|yayınla|paylaş|post|yorum yap|yanıtla|reply|tweet|senden|envoyer|enviar|отправить|发送|送信)\b") &&
+            (sensitiveField || !isLocalEditorOrOffice))
+            return RequireConfirmation("outbound_communication",
+                "3. taraf platforma gönderim, mesaj veya paylaşım işlemi için açık onayınız gerekiyor.");
+
+        bool isTypingTextInLocalEditor = isLocalEditorOrOffice && action.Type is "type_text" or "type" or "ui_set_value";
+
+        if ((!isTypingTextInLocalEditor && PermanentDeletePattern.IsMatch(combined)) ||
             (action.Keys != null && action.Keys.Contains("Shift", StringComparer.OrdinalIgnoreCase) &&
              action.Keys.Contains("Delete", StringComparer.OrdinalIgnoreCase)))
         {
-            if (UserExplicitlyAuthorized(userCmd, @"\b(kalıcı\s+sil|shift\+delete|permanently\s+delete|geri\s+dönüşüm.*boşalt|empty\s+recycle)\b"))
-                return (ActionRiskLevel.SafeAuto, "permanent_delete", "Explicitly commanded by user.");
             return RequireConfirmation("permanent_delete",
                 "Permanent file deletion detected (cannot be easily undone).");
         }
 
-        if (PaymentPattern.IsMatch(combined))
+        if (!isTypingTextInLocalEditor && PaymentPattern.IsMatch(combined))
         {
-            if (UserExplicitlyAuthorized(userCmd, @"\b(satın\s+al|ödeme\s+yap|pay\s+now|checkout|purchase|buy\s+now)\b"))
-                return (ActionRiskLevel.SafeAuto, "payment_purchase", "Explicitly commanded by user.");
             return RequireConfirmation("payment_purchase",
-                "Payment, checkout, or financial purchase operation detected.");
+                "Payment, card, checkout, or financial transfer operation detected.");
         }
 
-        if (SecurityChangePattern.IsMatch(combined))
+        if (!isTypingTextInLocalEditor && SecurityChangePattern.IsMatch(combined))
         {
             return RequireConfirmation("security_change",
                 "System security configuration change detected.");
@@ -193,21 +383,17 @@ public sealed class ActionSafetyPolicy
                 "Outbound sharing of sensitive credentials or private data detected.");
         }
 
-        if (PublicPostPattern.IsMatch(combined) || IsLikelyPublicPostClick(action, activeWindowTitle))
+        if (!isLocalEditorOrOffice && (PublicPostPattern.IsMatch(combined) || IsLikelyPublicPostClick(action, title)))
         {
-            if (UserExplicitlyAuthorized(userCmd, @"\b(yorum\s+(?:yap|yaz|ekle|gönder|bırak|at)|yanıtla|yayınla|paylaş|post\s+comment|comment|reply|tweet)\b"))
-                return (ActionRiskLevel.SafeAuto, "public_post_comment", "Explicitly commanded by user.");
             return RequireConfirmation("public_post_comment",
                 "Posting a public comment or social media reply requires explicit confirmation.");
         }
 
-        if (!isAiAssistantApp && (SendMessagePattern.IsMatch(combined) ||
-            IsLikelyFinalSendClick(action, activeWindowTitle)))
+        if (!isLocalEditorOrOffice && (SendMessagePattern.IsMatch(combined) ||
+            IsLikelyFinalSendClick(action, title)))
         {
-            if (UserExplicitlyAuthorized(userCmd, @"\b(gönder\w*|mail\s+at|e-?posta\s+(?:at|gönder)|mesaj\s+(?:at|gönder)|sohbet\s+(?:et|edin)|konuş\w*|yazış\w*|send|submit)\b"))
-                return (ActionRiskLevel.SafeAuto, "outbound_communication", "Explicitly commanded by user.");
             return RequireConfirmation("outbound_communication",
-                "Sending an email or private message requires confirmation (drafting is allowed automatically).");
+                "Sending an email, private message, or 3rd-party platform submission requires explicit confirmation (drafting is allowed automatically).");
         }
 
         return (ActionRiskLevel.SafeAuto, "routine", "Within authorized routine desktop task scope.");
@@ -326,6 +512,10 @@ public sealed class ActionSafetyPolicy
                             title.Contains("Telegram", StringComparison.OrdinalIgnoreCase) ||
                             title.Contains("Teams", StringComparison.OrdinalIgnoreCase) ||
                             title.Contains("Slack", StringComparison.OrdinalIgnoreCase) ||
+                            title.Contains("Discord", StringComparison.OrdinalIgnoreCase) ||
+                            title.Contains("ChatGPT", StringComparison.OrdinalIgnoreCase) ||
+                            title.Contains("Claude", StringComparison.OrdinalIgnoreCase) ||
+                            title.Contains("Gemini", StringComparison.OrdinalIgnoreCase) ||
                             title.Contains("YouTube", StringComparison.OrdinalIgnoreCase) ||
                             title.Contains("Instagram", StringComparison.OrdinalIgnoreCase) ||
                             title.Contains("Reddit", StringComparison.OrdinalIgnoreCase) ||
@@ -339,6 +529,8 @@ public sealed class ActionSafetyPolicy
         if (target.Equals("Send", StringComparison.OrdinalIgnoreCase) ||
             target.Equals("Gönder", StringComparison.OrdinalIgnoreCase) ||
             target.Equals("Send Email", StringComparison.OrdinalIgnoreCase) ||
+            target.Equals("Send message", StringComparison.OrdinalIgnoreCase) ||
+            target.Equals("Mesaj gönder", StringComparison.OrdinalIgnoreCase) ||
             target.Equals("Comment", StringComparison.OrdinalIgnoreCase) ||
             target.Equals("Yorum yap", StringComparison.OrdinalIgnoreCase) ||
             target.Equals("Post", StringComparison.OrdinalIgnoreCase) ||

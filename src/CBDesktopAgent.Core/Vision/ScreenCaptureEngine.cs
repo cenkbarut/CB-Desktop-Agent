@@ -204,14 +204,14 @@ public sealed class ScreenCaptureEngine : IDisposable
         }
 
         var (hwnd, title, procName) = GetActiveWindowInfo();
-        // Never treat our own CBDesktopAgent overlay window as the user's target application!
-        if (hwnd != IntPtr.Zero && !string.Equals(procName, "CBDesktopAgent", StringComparison.OrdinalIgnoreCase))
+        // Never treat our own CBDesktopAgent overlay or Windows taskbar/Start shell chrome as the user's target application!
+        if (hwnd != IntPtr.Zero && !IsSystemShellWindow(hwnd, title, procName))
         {
             LastExternalWindowHandle = hwnd;
             LastExternalWindowTitle = title;
             LastExternalProcessName = procName;
         }
-        else if (LastExternalWindowHandle != IntPtr.Zero)
+        else if (string.Equals(procName, "CBDesktopAgent", StringComparison.OrdinalIgnoreCase) && LastExternalWindowHandle != IntPtr.Zero)
         {
             hwnd = LastExternalWindowHandle;
             title = LastExternalWindowTitle;
@@ -277,14 +277,14 @@ public sealed class ScreenCaptureEngine : IDisposable
 
         var jpegBytes = EncodeJpeg(bmp, Math.Min(92, _settings.ImageJpegQuality + 8));
         var (hwnd, title, procName) = GetActiveWindowInfo();
-        // Never treat our own CBDesktopAgent overlay window as the user's target application!
-        if (hwnd != IntPtr.Zero && !string.Equals(procName, "CBDesktopAgent", StringComparison.OrdinalIgnoreCase))
+        // Never treat our own CBDesktopAgent overlay or Windows shell chrome as the user's target application!
+        if (hwnd != IntPtr.Zero && !IsSystemShellWindow(hwnd, title, procName))
         {
             LastExternalWindowHandle = hwnd;
             LastExternalWindowTitle = title;
             LastExternalProcessName = procName;
         }
-        else if (LastExternalWindowHandle != IntPtr.Zero)
+        else if (string.Equals(procName, "CBDesktopAgent", StringComparison.OrdinalIgnoreCase) && LastExternalWindowHandle != IntPtr.Zero)
         {
             hwnd = LastExternalWindowHandle;
             title = LastExternalWindowTitle;
@@ -340,38 +340,85 @@ public sealed class ScreenCaptureEngine : IDisposable
         return System.Windows.Forms.Screen.PrimaryScreen?.Bounds ?? System.Windows.Forms.SystemInformation.VirtualScreen;
     }
 
+    internal static bool IsSystemShellWindow(IntPtr hwnd, string title, string procName)
+    {
+        if (string.Equals(procName, "CBDesktopAgent", StringComparison.OrdinalIgnoreCase))
+            return true;
+        if (procName.Equals("SearchHost", StringComparison.OrdinalIgnoreCase) ||
+            procName.Equals("StartMenuExperienceHost", StringComparison.OrdinalIgnoreCase) ||
+            procName.Equals("ShellExperienceHost", StringComparison.OrdinalIgnoreCase) ||
+            procName.Equals("TextInputHost", StringComparison.OrdinalIgnoreCase) ||
+            procName.Equals("LockApp", StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        if (hwnd != IntPtr.Zero)
+        {
+            var cls = new StringBuilder(64);
+            _ = GetClassName(hwnd, cls, cls.Capacity);
+            var clsName = cls.ToString();
+            if (clsName is "Shell_TrayWnd" or "Shell_SecondaryTrayWnd" or "NotifyIconOverflowWindow" or "Progman" or "WorkerW" or "TaskListThumbnailWnd")
+                return true;
+        }
+
+        if (procName.Equals("explorer", StringComparison.OrdinalIgnoreCase) &&
+            (string.IsNullOrWhiteSpace(title) || title.Equals("Program Manager", StringComparison.OrdinalIgnoreCase)))
+            return true;
+
+        return false;
+    }
+
     internal static bool HasChanged(ScreenSnapshot before, ScreenSnapshot after, IReadOnlyList<DesktopAction> actions)
     {
         if (before.Width != after.Width || before.Height != after.Height) return true;
         if (before.JpegBytes.AsSpan().SequenceEqual(after.JpegBytes)) return false;
-        var points = actions.Where(a => a.X.HasValue && a.Y.HasValue && a.Type.Contains("click")).ToArray();
-        if (points.Length == 0)
+
+        // 1. Always check full-frame perceptual hash & full 16x9 thumbnail first (covers BOTH left and right halves of screen!)
+        if (before.PerceptualHash != after.PerceptualHash) return true;
+        if (before.Thumbnail.Length > 0 && before.Thumbnail.Length == after.Thumbnail.Length)
         {
-            if (before.PerceptualHash != after.PerceptualHash) return true;
-            if (before.Thumbnail.Length == 0 || before.Thumbnail.Length != after.Thumbnail.Length) return false;
             for (int i = 0; i < before.Thumbnail.Length; i++)
-                if (Math.Abs(before.Thumbnail[i] - after.Thumbnail[i]) > 14) return true;
-            return false;
+                if (Math.Abs(before.Thumbnail[i] - after.Thumbnail[i]) > 12) return true;
         }
+
+        // 2. Fine-grained pixel verification for subtle localized changes (checkboxes, single-line text typing, small UI updates)
+        if (before.JpegBytes.Length == 0 || after.JpegBytes.Length == 0) return false;
         using var left = new MemoryStream(before.JpegBytes);
         using var right = new MemoryStream(after.JpegBytes);
         using var a = new Bitmap(left);
         using var b = new Bitmap(right);
+
+        var points = actions.Where(act => act.X.HasValue && act.Y.HasValue && act.Type.Contains("click")).ToArray();
         foreach (var p in points)
         {
             int changed = 0;
-            for (int x = Math.Max(0, p.X!.Value - 24); x < Math.Min(a.Width, p.X.Value + 24); x += 2)
-                for (int y = Math.Max(0, p.Y!.Value - 24); y < Math.Min(a.Height, p.Y.Value + 24); y += 2)
+            for (int x = Math.Max(0, p.X!.Value - 28); x < Math.Min(a.Width, p.X.Value + 28); x += 2)
+                for (int y = Math.Max(0, p.Y!.Value - 28); y < Math.Min(a.Height, p.Y.Value + 28); y += 2)
                 {
-                    var c = a.GetPixel(x,y);
-                    var d = b.GetPixel(x,y);
-                    if (Math.Abs(c.R-d.R) + Math.Abs(c.G-d.G) + Math.Abs(c.B-d.B) > 70 && ++changed >= 6) return true;
+                    var c = a.GetPixel(x, y);
+                    var d = b.GetPixel(x, y);
+                    if (Math.Abs(c.R - d.R) + Math.Abs(c.G - d.G) + Math.Abs(c.B - d.B) > 65 && ++changed >= 5) return true;
                 }
         }
+
+        // 3. Fast whole-screen sparse grid probe (32x18 = 576 points, <2ms) so subtle text edits or side-panel updates are NEVER missed!
+        int stepX = Math.Max(1, a.Width / 32);
+        int stepY = Math.Max(1, a.Height / 18);
+        int gridChanged = 0;
+        for (int y = stepY / 2; y < a.Height; y += stepY)
+        {
+            for (int x = stepX / 2; x < a.Width; x += stepX)
+            {
+                var c = a.GetPixel(x, y);
+                var d = b.GetPixel(x, y);
+                if (Math.Abs(c.R - d.R) + Math.Abs(c.G - d.G) + Math.Abs(c.B - d.B) > 55 && ++gridChanged >= 3)
+                    return true;
+            }
+        }
+
         return false;
     }
 
-    private (ulong Hash, double DiffRatio, byte[] Thumb) ComputeHashAndDiff(Bitmap bmp)
+    internal static (ulong Hash, double DiffRatio, byte[] Thumb) ComputeHashAndDiffFromBitmap(Bitmap bmp, byte[]? previousThumb)
     {
         const int gw = 16;
         const int gh = 9;
@@ -394,34 +441,42 @@ public sealed class ScreenCaptureEngine : IDisposable
             }
         }
 
-        // Compute 64-bit dHash on first 8x8 region
+        // Compute 64-bit dHash across the ENTIRE 16x9 frame (both left AND right halves of the monitor!)
         ulong hash = 0;
         int bit = 0;
         for (int y = 0; y < 8; y++)
         {
             for (int x = 0; x < 8; x++)
             {
-                if (thumb[y * gw + x] > thumb[y * gw + x + 1])
+                int colA = (x * 15) / 8;
+                int colB = ((x + 1) * 15) / 8;
+                if (thumb[y * gw + colA] > thumb[y * gw + colB])
                     hash |= 1UL << bit;
                 bit++;
             }
         }
 
         double diffRatio = 1.0;
-        if (_lastThumb != null && _lastThumb.Length == thumb.Length)
+        if (previousThumb != null && previousThumb.Length == thumb.Length)
         {
             int changed = 0;
             for (int i = 0; i < thumb.Length; i++)
             {
-                if (Math.Abs(thumb[i] - _lastThumb[i]) > 14)
+                if (Math.Abs(thumb[i] - previousThumb[i]) > 14)
                     changed++;
             }
             diffRatio = (double)changed / thumb.Length;
         }
 
-        _lastHash = hash;
-        _lastThumb = thumb;
         return (hash, diffRatio, thumb);
+    }
+
+    private (ulong Hash, double DiffRatio, byte[] Thumb) ComputeHashAndDiff(Bitmap bmp)
+    {
+        var result = ComputeHashAndDiffFromBitmap(bmp, _lastThumb);
+        _lastHash = result.Hash;
+        _lastThumb = result.Thumb;
+        return result;
     }
 
     private async Task<string> RunLightweightOcrAsync(Bitmap bmp)
@@ -536,6 +591,9 @@ public sealed class ScreenCaptureEngine : IDisposable
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
 
     [DllImport("user32.dll")]
     private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);

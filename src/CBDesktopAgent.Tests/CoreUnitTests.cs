@@ -92,16 +92,15 @@ public sealed class CoreUnitTests
         var (rPay, _, _) = policy.EvaluateAction(new DesktopAction { Type = "click", Description = "Click Pay Now checkout button" });
         Assert.Equal(ActionRiskLevel.RequiresConfirmation, rPay);
 
-        // Public YouTube comment posting requires confirmation if NOT explicitly commanded by user
-        var (rYtComment, _, _) = policy.EvaluateAction(new DesktopAction { Type = "click", TargetName = "Yorum yap" }, "Video - YouTube - Google Chrome", "Videoyu aç");
+        // Public YouTube comment posting & outbound email sending ALWAYS require explicit confirmation (v1.2 strict 3rd-party policy)
+        var (rYtComment, _, _) = policy.EvaluateAction(new DesktopAction { Type = "click", TargetName = "Yorum yap" }, "Video - YouTube - Google Chrome", "Videoyu aç", "chrome");
         Assert.Equal(ActionRiskLevel.RequiresConfirmation, rYtComment);
 
-        // When user EXPLICITLY commands commenting or sending, execute directly with zero nagging popup!
-        var (rYtDirect, _, _) = policy.EvaluateAction(new DesktopAction { Type = "click", TargetName = "Yorum yap" }, "Video - YouTube - Google Chrome", "Bu videoya güzel olmuş diye yorum yap");
-        Assert.Equal(ActionRiskLevel.SafeAuto, rYtDirect);
+        var (rYtDirect, _, _) = policy.EvaluateAction(new DesktopAction { Type = "click", TargetName = "Yorum yap" }, "Video - YouTube - Google Chrome", "Bu videoya güzel olmuş diye yorum yap", "chrome");
+        Assert.Equal(ActionRiskLevel.RequiresConfirmation, rYtDirect);
 
-        var (rMailDirect, _, _) = policy.EvaluateAction(new DesktopAction { Type = "click", TargetName = "Send" }, "Compose - Outlook", "Bu e-postayı gönder");
-        Assert.Equal(ActionRiskLevel.SafeAuto, rMailDirect);
+        var (rMailDirect, _, _) = policy.EvaluateAction(new DesktopAction { Type = "click", TargetName = "Send" }, "Compose - Outlook", "Bu e-postayı gönder", "chrome");
+        Assert.Equal(ActionRiskLevel.RequiresConfirmation, rMailDirect);
 
         // Negation protection ("yorum yapma" / "araması yap demedim ama" must NOT trigger unrequested actions!)
         Assert.True(ActionSafetyPolicy.IsExplicitNegationCommand("Açık YouTube videosuna yorum yapma"));
@@ -920,18 +919,18 @@ public sealed class CoreUnitTests
     {
         var policy = new ActionSafetyPolicy();
 
-        // 1. AI assistant chatboxes (DeepSeek / ChatGPT) allow chatting when user asks to chat without nagging confirmation
+        // 1. 3rd-party AI platforms (DeepSeek / ChatGPT) require explicit confirmation before sending (v1.2 strict policy)
         var deepSeekSend = policy.EvaluateAction(
             new DesktopAction { Type = "click", TargetName = "DeepSeek'e mesaj gönder" },
             activeWindowTitle: "DeepSeek - Bilinmeyene Doğru - Google Chrome",
             userTaskContext: "DeepSeek'te kendi aranızda sohbet edin.");
-        Assert.Equal(ActionRiskLevel.SafeAuto, deepSeekSend.Risk);
+        Assert.Equal(ActionRiskLevel.RequiresConfirmation, deepSeekSend.Risk);
 
         var deepSeekEnter = policy.EvaluateAction(
             new DesktopAction { Type = "hotkey", Keys = new() { "Enter" } },
             activeWindowTitle: "DeepSeek - Google Chrome",
             userTaskContext: "DeepSeek'te kendi aranızda sohbet edin.");
-        Assert.Equal(ActionRiskLevel.SafeAuto, deepSeekEnter.Risk);
+        Assert.Equal(ActionRiskLevel.RequiresConfirmation, deepSeekEnter.Risk);
 
         // ...while explicit "gönderme / iletme" on ChatGPT/DeepSeek STILL strictly blocks Enter!
         var chatGptNoSend = policy.EvaluateAction(

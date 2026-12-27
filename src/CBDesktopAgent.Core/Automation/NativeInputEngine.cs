@@ -192,19 +192,24 @@ public sealed class NativeInputEngine
         var target = Vision.ScreenCaptureEngine.GetActiveWindowInfo();
         if (target.ProcessName.Equals("notepad", StringComparison.OrdinalIgnoreCase))
         {
-            // Win11 Notepad can coalesce adjacent VK_PACKET events. Replace only the focused
-            // RichEdit selection, with a bounded synchronous call and no clipboard changes.
+            // Win11 Notepad main document uses RichEdit where VK_PACKET can coalesce -> use EM_REPLACESEL cleanly.
+            // For Win11 Notepad WinUI sub-controls (Ctrl+F Find, Ctrl+H Replace, Go To), fall through to standard SendInput/clipboard!
             var editor = System.Windows.Automation.AutomationElement.FocusedElement;
             var handle = new IntPtr(editor?.Current.NativeWindowHandle ?? 0);
             string cls = editor?.Current.ClassName ?? "";
-            if (handle == IntPtr.Zero || (!cls.StartsWith("RichEdit", StringComparison.OrdinalIgnoreCase) && cls != "Edit") ||
-                GetAncestor(handle, 2) != target.Hwnd || GetForegroundWindow() != target.Hwnd ||
-                new Security.ElevationService().IsWindowElevatedBeyondCurrentProcess(target.Hwnd))
-                throw new InvalidOperationException("Notepad editor is not focused.");
-            ct.ThrowIfCancellationRequested();
-            if (SendMessageTimeout(handle, 0x00C2, new IntPtr(1), text.ReplaceLineEndings("\r\n"), 2, 750, out _) == IntPtr.Zero)
-                throw new InvalidOperationException("Notepad did not confirm insertion. Inspect before retrying.");
-            return;
+            bool isMainRichEdit = handle != IntPtr.Zero &&
+                (cls.StartsWith("RichEdit", StringComparison.OrdinalIgnoreCase) || cls == "Edit") &&
+                GetAncestor(handle, 2) == target.Hwnd;
+            if (isMainRichEdit)
+            {
+                if (GetForegroundWindow() != target.Hwnd ||
+                    new Security.ElevationService().IsWindowElevatedBeyondCurrentProcess(target.Hwnd))
+                    throw new InvalidOperationException("Notepad editor is not focused.");
+                ct.ThrowIfCancellationRequested();
+                if (SendMessageTimeout(handle, 0x00C2, new IntPtr(1), text.ReplaceLineEndings("\r\n"), 2, 750, out _) == IntPtr.Zero)
+                    throw new InvalidOperationException("Notepad did not confirm insertion. Inspect before retrying.");
+                return;
+            }
         }
 
         // Atomic clipboard paste for long texts (>=80 chars) in browsers/editors/AI chatboxes:
@@ -583,7 +588,7 @@ public sealed class NativeInputEngine
         }
     }
 
-    private static string? TryGetClipboardUnicodeText()
+    internal static string? TryGetClipboardUnicodeText()
     {
         const uint CF_UNICODETEXT = 13;
         if (!OpenClipboard(IntPtr.Zero)) return null;

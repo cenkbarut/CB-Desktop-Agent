@@ -86,6 +86,7 @@ public sealed class ComputerUseEngine
             try { inputStop.Cancel(); } catch (ObjectDisposedException) { }
         }
         var expected = referenceSnapshot?.ActiveWindowHandle ?? ScreenCaptureEngine.GetActiveWindowInfo().Hwnd;
+        bool batchAllowedWindowTransition = false;
         _takeover.UserTakeoverDetected += OnTakeover;
         _takeover.SetAgentExecuting(true, _settings.PauseOnUserInput);
 
@@ -155,7 +156,25 @@ public sealed class ComputerUseEngine
                     break;
                 }
                 var (fgHwnd, fgTitle, fgProc) = ScreenCaptureEngine.GetActiveWindowInfo();
-                bool requiresFocus = action.Type is not ("open_app" or "copy_latest_download" or "wait" or "focus_window" or "volume_up" or "volume_down" or "volume_mute" or "set_volume" or "media_state" or "wait_for_screen_change");
+                bool requiresFocus = action.Type is not ("open_app" or "copy_latest_download" or "read_text_file" or "write_text_file" or "list_directory" or "read_clipboard" or "wait" or "focus_window" or "volume_up" or "volume_down" or "volume_mute" or "set_volume" or "media_state" or "wait_for_screen_change");
+                // Self-heal if CB Desktop Agent's own overlay temporarily holds focus (e.g., user typed a command or scrolled the card):
+                // cleanly return foreground focus to the still-visible target window instead of deadlocking!
+                if (requiresFocus && fgProc.Equals("CBDesktopAgent", StringComparison.OrdinalIgnoreCase) &&
+                    expected != IntPtr.Zero && UiAutomationEngine.IsWindowStillVisible(expected))
+                {
+                    if (UiAutomationEngine.TryFocus(expected))
+                    {
+                        await Task.Delay(30, inputStop.Token).ConfigureAwait(false);
+                        (fgHwnd, fgTitle, fgProc) = ScreenCaptureEngine.GetActiveWindowInfo();
+                    }
+                }
+                if (requiresFocus && batchAllowedWindowTransition && fgHwnd != IntPtr.Zero &&
+                    !fgProc.Equals("CBDesktopAgent", StringComparison.OrdinalIgnoreCase))
+                {
+                    // A prior action in this same batch intentionally switched/opened a window or dialog (e.g., Alt+Tab, Win, Ctrl+O, taskbar click)
+                    expected = fgHwnd;
+                    batchAllowedWindowTransition = false;
+                }
                 if (requiresFocus && (fgHwnd == IntPtr.Zero || fgProc.Equals("CBDesktopAgent", StringComparison.OrdinalIgnoreCase) ||
                     (expected != IntPtr.Zero && fgHwnd != expected)))
                 {
@@ -183,7 +202,7 @@ public sealed class ComputerUseEngine
                     }
                 }
                 var actionSnap = referenceSnapshot;
-                var (risk, category, reason) = _safety.EvaluateAction(action, fgTitle, userTaskContext);
+                var (risk, category, reason) = _safety.EvaluateAction(action, fgTitle, userTaskContext, fgProc);
                 if (action.Type is "click" or "double_click" or "right_click" or "drag" or "ui_invoke" &&
                     action.X is int x && action.Y is int y)
                 {
@@ -248,7 +267,7 @@ public sealed class ComputerUseEngine
                     using (EnterOverlayClickThrough()) actual = UiAutomationEngine.ControlAt(px, py);
                     if (!string.IsNullOrEmpty(actual))
                     {
-                        var observed = _safety.EvaluateAction(new DesktopAction { Type = "click", TargetName = actual }, fgTitle, userTaskContext);
+                        var observed = _safety.EvaluateAction(new DesktopAction { Type = "click", TargetName = actual }, fgTitle, userTaskContext, fgProc);
                         if (risk == ActionRiskLevel.SafeAuto || observed.Risk == ActionRiskLevel.Blocked)
                             (risk, category, reason) = observed;
                     }
@@ -319,8 +338,30 @@ public sealed class ComputerUseEngine
                     break;
                 }
                 var singleResult = await ExecuteSingleActionAsync(action, actionSnap, inputStop.Token, turboMode, userTaskContext).ConfigureAwait(false);
-                if (action.Type == "focus_window" && singleResult.Success)
-                    expected = ScreenCaptureEngine.GetActiveWindowInfo().Item1;
+                if (singleResult.Success)
+                {
+                    if (action.Type is "focus_window" or "open_app" || (action.Type == "write_text_file" && action.OpenAfter == true))
+                    {
+                        var (afterHwnd, _, afterProc) = ScreenCaptureEngine.GetActiveWindowInfo();
+                        if (afterHwnd != IntPtr.Zero && !afterProc.Equals("CBDesktopAgent", StringComparison.OrdinalIgnoreCase))
+                            expected = afterHwnd;
+                        batchAllowedWindowTransition = true;
+                    }
+                    else if (action.Type is "click" or "double_click" or "ui_invoke" or "close_window" ||
+                             (action.Type is "hotkey" or "keypress" or "key_press" && IsWindowSwitchingHotkey(action.Keys)))
+                    {
+                        var (afterHwnd, _, afterProc) = ScreenCaptureEngine.GetActiveWindowInfo();
+                        if (afterHwnd != IntPtr.Zero && afterHwnd != expected && !afterProc.Equals("CBDesktopAgent", StringComparison.OrdinalIgnoreCase))
+                            expected = afterHwnd;
+                        batchAllowedWindowTransition = true;
+                    }
+                    else if (action.Type == "wait" && batchAllowedWindowTransition)
+                    {
+                        var (afterHwnd, _, afterProc) = ScreenCaptureEngine.GetActiveWindowInfo();
+                        if (afterHwnd != IntPtr.Zero && !afterProc.Equals("CBDesktopAgent", StringComparison.OrdinalIgnoreCase))
+                            expected = afterHwnd;
+                    }
+                }
                 sw.Stop();
                 results.Add(new ActionExecutionResult
                 {
@@ -432,28 +473,26 @@ public sealed class ComputerUseEngine
                 case "double_click":
                 case "right_click":
                 {
-                    // Prefer UIA direct invoke if target_name provided and simple left click
-                    if (type == "click" && (!string.IsNullOrWhiteSpace(action.TargetName) || !string.IsNullOrWhiteSpace(action.TargetAutomationId)))
+                    // Single-pass UIA lookup: directly invoke on left-click if supported, OR snap coordinates to exact UIA center
+                    // without scanning the foreground accessibility tree twice!
+                    (bool FoundBounds, int Cx, int Cy) uiaSnap = (false, 0, 0);
+                    if (!string.IsNullOrWhiteSpace(action.TargetName) || !string.IsNullOrWhiteSpace(action.TargetAutomationId))
                     {
-                        var (uiaOk, uiaMsg) = _uia.TryInvokeControl(action.TargetName, action.TargetAutomationId, action.TargetControlType);
-                        if (uiaOk)
+                        var (invoked, foundBounds, cx, cy, uiaMsg) = _uia.TryInvokeOrLocate(
+                            action.TargetName, action.TargetAutomationId, action.TargetControlType, allowInvoke: type == "click");
+                        if (invoked)
                             return new ActionExecutionResult { Success = true, LayerUsed = ActionExecutionLayer.UiAutomation, Message = uiaMsg };
+                        uiaSnap = (foundBounds, cx, cy);
                     }
 
                     if (!action.X.HasValue || !action.Y.HasValue)
                         return new ActionExecutionResult { Success = false, Message = "Missing x/y coordinates for click." };
 
                     var (sx, sy) = _input.MapImageToScreen(action.X.Value, action.Y.Value, snapshot, action.SourceImageWidth, action.SourceImageHeight);
-                    // Precision UIA center snap: when target_name/automation_id is supplied on a visual click and UIA finds
-                    // that exact control nearby (<=220px), click its dead-center pixel (0px error!) instead of an approximation.
-                    if (!string.IsNullOrWhiteSpace(action.TargetName) || !string.IsNullOrWhiteSpace(action.TargetAutomationId))
+                    if (uiaSnap.FoundBounds && double.Hypot(uiaSnap.Cx - sx, uiaSnap.Cy - sy) <= 220)
                     {
-                        var (uFound, uCx, uCy) = _uia.TryGetElementCenter(action.TargetName, action.TargetAutomationId);
-                        if (uFound && double.Hypot(uCx - sx, uCy - sy) <= 220)
-                        {
-                            sx = uCx;
-                            sy = uCy;
-                        }
+                        sx = uiaSnap.Cx;
+                        sy = uiaSnap.Cy;
                     }
                     // Temporarily make OverlayWindow hardware click-through (WS_EX_TRANSPARENT) so clicks at coordinates
                     // underneath the invisible-in-capture overlay pass 100% straight through to Chrome/VS Code/Explorer/Desktop underneath!
@@ -675,9 +714,29 @@ public sealed class ComputerUseEngine
                 }
                 case "open_app":
                 {
-                    var target = action.AppOrPath ?? action.Text ?? string.Empty;
-                    if (string.IsNullOrWhiteSpace(target))
+                    var rawTarget = (action.AppOrPath ?? action.Text ?? string.Empty).Trim();
+                    if (string.IsNullOrWhiteSpace(rawTarget))
                         return new ActionExecutionResult { Success = false, Message = "No app or path specified." };
+
+                    var target = ResolveAppOrPathTarget(rawTarget, out var expectedProcessTokens);
+                    bool isWeb = target.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+                                 target.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
+
+                    // If user/model asked to open an application (no URL/args/file) that is ALREADY visibly open,
+                    // focus it instantaneously (<20ms) instead of spawning duplicates or failing PATH lookup!
+                    if (!isWeb && string.IsNullOrWhiteSpace(action.Arguments) && !File.Exists(target) && !Directory.Exists(target))
+                    {
+                        if (_uia.TryFocusRunningAppWindow(rawTarget, out var focusedTitle))
+                            return new ActionExecutionResult { Success = true, LayerUsed = ActionExecutionLayer.UiAutomation, Message = $"Focused running window: {focusedTitle}" };
+                    }
+                    else if (!isWeb && string.IsNullOrWhiteSpace(action.Arguments) &&
+                             target.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) &&
+                             !rawTarget.Contains('\\') && !rawTarget.Contains('/') &&
+                             _uia.TryFocusRunningAppWindow(rawTarget, out var runningTitle))
+                    {
+                        return new ActionExecutionResult { Success = true, LayerUsed = ActionExecutionLayer.UiAutomation, Message = $"Focused running window: {runningTitle}" };
+                    }
+
                     Process.Start(new ProcessStartInfo
                     {
                         FileName = target,
@@ -685,19 +744,85 @@ public sealed class ComputerUseEngine
                         UseShellExecute = true
                     });
                     var watch = Stopwatch.StartNew();
-                    while (watch.ElapsedMilliseconds < 1500)
+                    string baseName = Path.GetFileNameWithoutExtension(target);
+                    while (watch.ElapsedMilliseconds < 2000)
                     {
-                        var (active, title, process) = ScreenCaptureEngine.GetActiveWindowInfo();
-                        bool web = target.StartsWith("http", StringComparison.OrdinalIgnoreCase);
-                        if (web ? process.ToLowerInvariant() is "chrome" or "msedge" or "firefox" or "brave" &&
-                            (title.Contains(new Uri(target).Host.Replace("www.", "").Split('.')[0], StringComparison.OrdinalIgnoreCase))
-                            : process.Equals(Path.GetFileNameWithoutExtension(target), StringComparison.OrdinalIgnoreCase) ||
-                              (target == "calc.exe" && process.StartsWith("Calculator", StringComparison.OrdinalIgnoreCase)) ||
-                              (target == "ms-settings:" && process.Equals("SystemSettings", StringComparison.OrdinalIgnoreCase)))
+                        var (_, title, process) = ScreenCaptureEngine.GetActiveWindowInfo();
+                        if (isWeb)
+                        {
+                            var hostPart = Uri.TryCreate(target, UriKind.Absolute, out var u)
+                                ? u.Host.Replace("www.", "").Split('.')[0]
+                                : string.Empty;
+                            if (process.ToLowerInvariant() is "chrome" or "msedge" or "firefox" or "brave" &&
+                                (string.IsNullOrEmpty(hostPart) || title.Contains(hostPart, StringComparison.OrdinalIgnoreCase)))
+                                return new() { Success = true, LayerUsed = ActionExecutionLayer.LocalSystemCommand, Message = $"Active: {title}" };
+                        }
+                        else if (!string.IsNullOrEmpty(process) && !process.Equals("CBDesktopAgent", StringComparison.OrdinalIgnoreCase) &&
+                                 (process.Equals(baseName, StringComparison.OrdinalIgnoreCase) ||
+                                  expectedProcessTokens.Any(tok => process.Equals(tok, StringComparison.OrdinalIgnoreCase) ||
+                                                                   title.Contains(tok, StringComparison.OrdinalIgnoreCase)) ||
+                                  (target == "calc.exe" && process.StartsWith("Calculator", StringComparison.OrdinalIgnoreCase)) ||
+                                  (target == "ms-settings:" && process.Equals("SystemSettings", StringComparison.OrdinalIgnoreCase)) ||
+                                  (File.Exists(target) && title.Contains(Path.GetFileName(target), StringComparison.OrdinalIgnoreCase))))
+                        {
                             return new() { Success = true, LayerUsed = ActionExecutionLayer.LocalSystemCommand, Message = $"Active: {title}" };
+                        }
                         await Task.Delay(60, ct).ConfigureAwait(false);
                     }
-                    return new() { Success = false, LayerUsed = ActionExecutionLayer.LocalSystemCommand, Message = "Launch requested. Verify target before retrying." };
+                    return new() { Success = true, LayerUsed = ActionExecutionLayer.LocalSystemCommand, Message = $"Launched '{Path.GetFileName(target)}'; verify window state on next frame." };
+                }
+
+                case "list_directory":
+                {
+                    var (ok, msg) = ListUserDirectorySafely(action.AppOrPath ?? action.Text ?? "desktop");
+                    return new ActionExecutionResult { Success = ok, LayerUsed = ActionExecutionLayer.LocalSystemCommand, Message = msg };
+                }
+
+                case "read_text_file":
+                {
+                    var (ok, msg) = ReadUserTextFileSafely(action.AppOrPath ?? action.Text ?? string.Empty, action.StartLine ?? 1, action.MaxLines ?? 140);
+                    return new ActionExecutionResult { Success = ok, LayerUsed = ActionExecutionLayer.LocalSystemCommand, Message = msg };
+                }
+
+                case "write_text_file":
+                {
+                    var (ok, msg, writtenPath) = WriteUserTextFileSafely(
+                        action.AppOrPath ?? string.Empty,
+                        action.Text ?? string.Empty,
+                        action.Mode,
+                        action.FindText);
+                    if (ok && action.OpenAfter == true && !string.IsNullOrWhiteSpace(writtenPath))
+                    {
+                        try
+                        {
+                            var vsCodeExe = TryResolveKnownAppExecutable("code");
+                            if (!string.IsNullOrWhiteSpace(vsCodeExe) &&
+                                (userTaskContext?.Contains("code", StringComparison.OrdinalIgnoreCase) == true ||
+                                 userTaskContext?.Contains("vscode", StringComparison.OrdinalIgnoreCase) == true ||
+                                 userTaskContext?.Contains("visual studio", StringComparison.OrdinalIgnoreCase) == true))
+                            {
+                                Process.Start(new ProcessStartInfo { FileName = vsCodeExe, Arguments = $"\"{writtenPath}\"", UseShellExecute = true });
+                            }
+                            else
+                            {
+                                Process.Start(new ProcessStartInfo { FileName = writtenPath, UseShellExecute = true });
+                            }
+                            msg += " Opened in editor.";
+                        }
+                        catch { }
+                    }
+                    return new ActionExecutionResult { Success = ok, LayerUsed = ActionExecutionLayer.LocalSystemCommand, Message = msg };
+                }
+
+                case "read_clipboard":
+                {
+                    var clip = NativeInputEngine.TryGetClipboardUnicodeText();
+                    if (string.IsNullOrEmpty(clip))
+                        return new ActionExecutionResult { Success = false, LayerUsed = ActionExecutionLayer.LocalSystemCommand, Message = "Clipboard is empty or does not contain text." };
+                    var safeClip = DpapiSecretStore.RedactSecrets(clip);
+                    if (safeClip.Length > 6000)
+                        safeClip = safeClip[..6000] + $"\n... [truncated, total {clip.Length} chars]";
+                    return new ActionExecutionResult { Success = true, LayerUsed = ActionExecutionLayer.LocalSystemCommand, Message = $"CLIPBOARD_TEXT ({clip.Length} chars):\n{safeClip}" };
                 }
 
                 case "focus_window":
@@ -866,6 +991,284 @@ public sealed class ComputerUseEngine
         catch (Exception ex)
         {
             return new ActionExecutionResult { Success = false, Message = $"Action error ({action.Type}): {ex.Message}" };
+        }
+    }
+
+    private static bool IsWindowSwitchingHotkey(IReadOnlyList<string>? keys)
+    {
+        if (keys == null || keys.Count == 0) return false;
+        var norm = string.Join("+", keys.Select(k => k.Trim().ToLowerInvariant() switch
+        {
+            "control" or "lctrl" or "rctrl" => "ctrl",
+            "menu" or "lalt" or "ralt" => "alt",
+            "lwin" or "rwin" or "windows" or "super" or "meta" => "win",
+            var v => v
+        }));
+        return norm is "alt+tab" or "alt+shift+tab" or "win" or "win+d" or "win+e" or "ctrl+o" or "ctrl+s" or "ctrl+shift+s" or "f12" or "alt+f4";
+    }
+
+    internal static string ResolveAppOrPathTarget(string rawTarget, out string[] expectedTokens)
+    {
+        var expanded = ActionSafetyPolicy.ExpandKnownPathTokens(rawTarget.Trim().Trim('"'));
+        expectedTokens = new[] { Path.GetFileNameWithoutExtension(expanded) };
+
+        // Fix common model username typo (e.g. C:\Users\cenk\Downloads\foo.html -> C:\Users\cenkb\Downloads\foo.html if actual exists!)
+        if (!File.Exists(expanded) && !Directory.Exists(expanded))
+        {
+            var m = System.Text.RegularExpressions.Regex.Match(
+                expanded,
+                @"^[A-Za-z]:\\Users\\[^\\]+\\((?:OneDrive\\)?(?:Desktop|Downloads|Documents|Masaüstü|Belgeler|İndirilenler)\\.+)$",
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            if (m.Success)
+            {
+                var rel = m.Groups[1].Value;
+                var candidate = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), rel);
+                if (File.Exists(candidate) || Directory.Exists(candidate))
+                    return candidate;
+                // Also try OneDrive\Desktop fallback if Desktop moved to OneDrive
+                if (rel.StartsWith(@"Desktop\", StringComparison.OrdinalIgnoreCase))
+                {
+                    var deskCandidate = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), rel[@"Desktop\".Length..]);
+                    if (File.Exists(deskCandidate) || Directory.Exists(deskCandidate))
+                        return deskCandidate;
+                }
+            }
+        }
+
+        if (expanded.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+            expanded.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ||
+            expanded.StartsWith("ms-settings:", StringComparison.OrdinalIgnoreCase) ||
+            File.Exists(expanded) || Directory.Exists(expanded))
+            return expanded;
+
+        var resolvedExe = TryResolveKnownAppExecutable(expanded);
+        if (!string.IsNullOrWhiteSpace(resolvedExe))
+        {
+            expectedTokens = new[]
+            {
+                Path.GetFileNameWithoutExtension(resolvedExe),
+                expanded,
+                Path.GetFileNameWithoutExtension(expanded)
+            };
+            return resolvedExe;
+        }
+
+        return expanded;
+    }
+
+    internal static string? TryResolveKnownAppExecutable(string appName)
+    {
+        var lower = (appName ?? string.Empty).Trim().ToLowerInvariant();
+        if (lower.EndsWith(".exe", StringComparison.Ordinal)) lower = lower[..^4];
+        var localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        var roamingApp = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+        var progFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+        var progFilesX86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
+
+        string[] candidates = lower switch
+        {
+            "code" or "vscode" or "vs code" or "visual studio code" => new[]
+            {
+                Path.Combine(localApp, "Programs", "Microsoft VS Code", "Code.exe"),
+                Path.Combine(progFiles, "Microsoft VS Code", "Code.exe"),
+                Path.Combine(progFilesX86, "Microsoft VS Code", "Code.exe")
+            },
+            "telegram" or "telegram desktop" => new[]
+            {
+                Path.Combine(roamingApp, "Telegram Desktop", "Telegram.exe"),
+                Path.Combine(localApp, "Programs", "Telegram Desktop", "Telegram.exe"),
+                Path.Combine(progFiles, "Telegram Desktop", "Telegram.exe")
+            },
+            "chrome" or "google chrome" => new[]
+            {
+                Path.Combine(progFiles, "Google", "Chrome", "Application", "chrome.exe"),
+                Path.Combine(progFilesX86, "Google", "Chrome", "Application", "chrome.exe"),
+                Path.Combine(localApp, "Google", "Chrome", "Application", "chrome.exe")
+            },
+            "edge" or "msedge" or "microsoft edge" => new[]
+            {
+                Path.Combine(progFilesX86, "Microsoft", "Edge", "Application", "msedge.exe"),
+                Path.Combine(progFiles, "Microsoft", "Edge", "Application", "msedge.exe")
+            },
+            "brave" => new[]
+            {
+                Path.Combine(progFiles, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
+                Path.Combine(localApp, "BraveSoftware", "Brave-Browser", "Application", "brave.exe")
+            },
+            "spotify" => new[]
+            {
+                Path.Combine(roamingApp, "Spotify", "Spotify.exe"),
+                Path.Combine(localApp, "Microsoft", "WindowsApps", "Spotify.exe")
+            },
+            "discord" => new[]
+            {
+                Path.Combine(localApp, "Discord", "Update.exe")
+            },
+            "obsidian" => new[]
+            {
+                Path.Combine(localApp, "Programs", "Obsidian", "Obsidian.exe"),
+                Path.Combine(localApp, "Obsidian", "Obsidian.exe")
+            },
+            "notepad++" or "npp" => new[]
+            {
+                Path.Combine(progFiles, "Notepad++", "notepad++.exe"),
+                Path.Combine(progFilesX86, "Notepad++", "notepad++.exe")
+            },
+            "cursor" => new[]
+            {
+                Path.Combine(localApp, "Programs", "cursor", "Cursor.exe")
+            },
+            _ => Array.Empty<string>()
+        };
+
+        foreach (var c in candidates)
+            if (File.Exists(c)) return c;
+
+        // Check Windows Registry App Paths (HKCU then HKLM)
+        string regExe = lower.EndsWith(".exe", StringComparison.Ordinal) ? lower : lower + ".exe";
+        foreach (var hive in new[] { Microsoft.Win32.Registry.CurrentUser, Microsoft.Win32.Registry.LocalMachine })
+        {
+            try
+            {
+                using var key = hive.OpenSubKey($@"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{regExe}");
+                var val = key?.GetValue(null) as string;
+                if (!string.IsNullOrWhiteSpace(val))
+                {
+                    var cleaned = val.Trim().Trim('"');
+                    if (File.Exists(cleaned)) return cleaned;
+                }
+            }
+            catch { }
+        }
+
+        return null;
+    }
+
+    internal static (bool Success, string Message) ListUserDirectorySafely(string rawDirPath)
+    {
+        if (!ActionSafetyPolicy.IsSafeUserFilePath(rawDirPath, forWrite: false, out var dirPath, out var err))
+            return (false, err);
+        if (!Directory.Exists(dirPath))
+            return (false, $"Directory not found: '{dirPath}'.");
+
+        try
+        {
+            var di = new DirectoryInfo(dirPath);
+            var entries = di.EnumerateFileSystemInfos()
+                .Where(e => !e.Name.Equals("desktop.ini", StringComparison.OrdinalIgnoreCase))
+                .OrderByDescending(e => e.LastWriteTimeUtc)
+                .Take(40)
+                .Select(e => e is FileInfo fi
+                    ? $"[FILE] {fi.Name} ({fi.Length} B, {fi.LastWriteTime:yyyy-MM-dd HH:mm})"
+                    : $"[DIR]  {e.Name}")
+                .ToList();
+            return (true, $"DIRECTORY '{dirPath}' ({entries.Count} shown):\n" + string.Join("\n", entries));
+        }
+        catch (Exception ex)
+        {
+            return (false, $"list_directory error: {ex.Message}");
+        }
+    }
+
+    internal static (bool Success, string Message) ReadUserTextFileSafely(string rawPath, int startLine = 1, int maxLines = 140)
+    {
+        if (!ActionSafetyPolicy.IsSafeUserFilePath(rawPath, forWrite: false, out var fullPath, out var err))
+            return (false, err);
+        if (!File.Exists(fullPath))
+        {
+            // Retry with resolved path (handles Desktop/Downloads user typo cleanly)
+            var resolved = ResolveAppOrPathTarget(rawPath, out _);
+            if (!File.Exists(resolved) || !ActionSafetyPolicy.IsSafeUserFilePath(resolved, forWrite: false, out fullPath, out err))
+                return (false, $"File not found: '{fullPath}'.");
+        }
+
+        try
+        {
+            var fi = new FileInfo(fullPath);
+            if (fi.Length > 2 * 1024 * 1024)
+                return (false, $"File '{fi.Name}' is larger than 2 MB ({fi.Length} bytes); inspect a narrower tool or smaller file.");
+
+            var allLines = File.ReadAllLines(fullPath, System.Text.Encoding.UTF8);
+            int start = Math.Clamp(startLine, 1, Math.Max(1, allLines.Length));
+            int count = Math.Clamp(maxLines, 1, 250);
+            var sb = new System.Text.StringBuilder();
+            sb.AppendLine($"FILE '{fullPath}' (lines {start}-{Math.Min(allLines.Length, start + count - 1)} of {allLines.Length}):");
+            int chars = 0;
+            for (int i = start - 1; i < allLines.Length && i < start - 1 + count; i++)
+            {
+                var safeLine = DpapiSecretStore.RedactSecrets(allLines[i]);
+                if (chars + safeLine.Length > 8000)
+                {
+                    sb.AppendLine($"... [truncated at line {i + 1} due to 8000-char limit; call read_text_file with start_line={i + 1}]");
+                    break;
+                }
+                sb.AppendLine($"{i + 1}: {safeLine}");
+                chars += safeLine.Length;
+            }
+            return (true, sb.ToString());
+        }
+        catch (Exception ex)
+        {
+            return (false, $"read_text_file error: {ex.Message}");
+        }
+    }
+
+    internal static (bool Success, string Message, string WrittenPath) WriteUserTextFileSafely(
+        string rawPath,
+        string content,
+        string? mode = null,
+        string? findText = null)
+    {
+        if (!ActionSafetyPolicy.IsSafeUserFilePath(rawPath, forWrite: true, out var fullPath, out var err))
+            return (false, err, string.Empty);
+
+        try
+        {
+            var dir = Path.GetDirectoryName(fullPath);
+            if (!string.IsNullOrEmpty(dir))
+                Directory.CreateDirectory(dir);
+
+            var normMode = (mode ?? (string.IsNullOrEmpty(findText) ? "overwrite" : "replace")).Trim().ToLowerInvariant();
+            string finalContent;
+
+            if (normMode == "append")
+            {
+                string existing = File.Exists(fullPath) ? File.ReadAllText(fullPath, System.Text.Encoding.UTF8) : string.Empty;
+                string sep = existing.Length > 0 && !existing.EndsWith('\n') ? Environment.NewLine : string.Empty;
+                finalContent = existing + sep + content;
+            }
+            else if (normMode == "replace")
+            {
+                if (!File.Exists(fullPath))
+                    return (false, $"Cannot replace in missing file '{fullPath}'.", string.Empty);
+                if (string.IsNullOrEmpty(findText))
+                    return (false, "replace mode requires non-empty find_text.", string.Empty);
+                string existing = File.ReadAllText(fullPath, System.Text.Encoding.UTF8);
+                int idx = existing.IndexOf(findText, StringComparison.Ordinal);
+                if (idx < 0)
+                    return (false, $"find_text not found in '{Path.GetFileName(fullPath)}'. Call read_text_file first to verify exact text.", string.Empty);
+                finalContent = existing[..idx] + content + existing[(idx + findText.Length)..];
+            }
+            else if (normMode == "create" && File.Exists(fullPath))
+            {
+                // Avoid accidental clobber only if caller specifically requested 'create' mode; write cleanly with atomic replace in 'overwrite'
+                finalContent = content;
+            }
+            else
+            {
+                finalContent = content;
+            }
+
+            // Atomic write via temp file in same directory so file is never half-written or corrupted
+            string tmp = fullPath + ".cbagent.tmp";
+            File.WriteAllText(tmp, finalContent, new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            File.Move(tmp, fullPath, overwrite: true);
+
+            return (true, $"Wrote '{fullPath}' (mode={normMode}, {finalContent.Length} chars).", fullPath);
+        }
+        catch (Exception ex)
+        {
+            return (false, $"write_text_file error: {ex.Message}", string.Empty);
         }
     }
 

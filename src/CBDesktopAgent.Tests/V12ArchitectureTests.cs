@@ -1,0 +1,458 @@
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.Net;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using CBDesktopAgent.Core.Automation;
+using CBDesktopAgent.Core.Models;
+using CBDesktopAgent.Core.OpenAI;
+using CBDesktopAgent.Core.Orchestration;
+using CBDesktopAgent.Core.Security;
+using CBDesktopAgent.Core.Storage;
+using CBDesktopAgent.Core.Vision;
+using Xunit;
+
+namespace CBDesktopAgent.Tests;
+
+/// <summary>
+/// Comprehensive silent test suite validating all v1.2 systemic architecture upgrades (P1–P6)
+/// with ZERO mouse, keyboard, or active browser interference.
+/// </summary>
+public sealed class V12ArchitectureTests : IDisposable
+{
+    private readonly DirectoryInfo _dir = Directory.CreateTempSubdirectory("CBV12Test");
+
+    public void Dispose()
+    {
+        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+        try { _dir.Delete(true); } catch { }
+    }
+
+    // ─── P1: Process-Aware Safety Policy & Strict 3rd-Party / Payment Gating ───
+
+    [Theory]
+    [InlineData("# Gmail Gelen Kutusu Özeti.txt - Visual Studio Code", "Code")]
+    [InlineData("WhatsApp_Notlari.md - Visual Studio Code", "code")]
+    [InlineData("ChatGPT_Ders_Notlari.txt - Not Defteri", "notepad")]
+    [InlineData("YouTube_Rapor.docx - Word", "WINWORD")]
+    [InlineData("Telegram_Analiz.xlsx - Excel", "EXCEL")]
+    [InlineData("Gmail_Rapor.txt - Visual Studio Code", null)]
+    public void P1_LocalEditorWithMailOrChatInFilename_AllowsEnterAndMultilineTyping(string windowTitle, string? processName)
+    {
+        var policy = new ActionSafetyPolicy();
+        const string goal = "tamam rapora onları da işle eksiklik kalmasın derli toplu";
+
+        var (rMulti, _, msgMulti) = policy.EvaluateAction(
+            new DesktopAction { Type = "type_text", Text = "Satır 1\nSatır 2\n- Ödeme özeti\n- E-posta özeti" },
+            windowTitle, goal, processName);
+        Assert.Equal(ActionRiskLevel.SafeAuto, rMulti);
+
+        var (rEnter, _, msgEnter) = policy.EvaluateAction(
+            new DesktopAction { Type = "hotkey", Keys = new() { "Enter" } },
+            windowTitle, goal, processName);
+        Assert.Equal(ActionRiskLevel.SafeAuto, rEnter);
+
+        Assert.NotNull(msgMulti);
+        Assert.NotNull(msgEnter);
+    }
+
+    [Fact]
+    public void P1_RealEmailDraftingAllowsNewlines_WhileFinalSendAlwaysConfirms()
+    {
+        var policy = new ActionSafetyPolicy();
+
+        // Multi-line drafting in Gmail body is allowed automatically
+        var (rBody, _, _) = policy.EvaluateAction(
+            new DesktopAction { Type = "type_text", Text = "Merhaba,\n\nRaporu ekledim.\nİyi çalışmalar." },
+            "Yeni İleti - Gmail - Google Chrome", "E-posta taslağı hazırla", "chrome");
+        Assert.Equal(ActionRiskLevel.SafeAuto, rBody);
+
+        // Ctrl+Enter in Gmail MUST confirm (or block if "gönderme")
+        var (rCtrlEnter, catCe, _) = policy.EvaluateAction(
+            new DesktopAction { Type = "hotkey", Keys = new() { "Ctrl", "Enter" } },
+            "Yeni İleti - Gmail - Google Chrome", "Bu e-postayı gönder", "chrome");
+        Assert.Equal(ActionRiskLevel.RequiresConfirmation, rCtrlEnter);
+        Assert.Equal("outbound_communication", catCe);
+
+        // Clicking Gönder in Gmail MUST confirm even if user said "gönder"
+        var (rSendBtn, _, _) = policy.EvaluateAction(
+            new DesktopAction { Type = "click", TargetName = "Gönder" },
+            "Yeni İleti - Gmail - Google Chrome", "Bu maili gönder", "chrome");
+        Assert.Equal(ActionRiskLevel.RequiresConfirmation, rSendBtn);
+
+        // Clicking Gönder when user said "taslak / gönderme" MUST be Blocked
+        var (rSendBlocked, _, _) = policy.EvaluateAction(
+            new DesktopAction { Type = "click", TargetName = "Gönder" },
+            "Yeni İleti - Gmail - Google Chrome", "Taslak hazırla ama gönderme", "chrome");
+        Assert.Equal(ActionRiskLevel.Blocked, rSendBlocked);
+    }
+
+    [Theory]
+    [InlineData("WhatsApp - Google Chrome", "chrome", "Mesaj gönder")]
+    [InlineData("Telegram", "Telegram", "Telegramdan mesaj at")]
+    [InlineData("Instagram • Sohbetler - Google Chrome", "chrome", "Instagramdan yanıtla")]
+    [InlineData("ChatGPT - Google Chrome", "chrome", "ChatGPT ile sohbet et ve bunu sor")]
+    public void P1_ThirdPartyMessagingAndAiPlatforms_AlwaysConfirmSendAndEnter(string title, string proc, string goal)
+    {
+        var policy = new ActionSafetyPolicy();
+
+        var (rEnter, _, _) = policy.EvaluateAction(
+            new DesktopAction { Type = "hotkey", Keys = new() { "Enter" } }, title, goal, proc);
+        Assert.Equal(ActionRiskLevel.RequiresConfirmation, rEnter);
+
+        var (rBtn, _, _) = policy.EvaluateAction(
+            new DesktopAction { Type = "click", TargetName = "Send" }, title, goal, proc);
+        Assert.Equal(ActionRiskLevel.RequiresConfirmation, rBtn);
+    }
+
+    [Theory]
+    [InlineData("Ödeme yap ve kart bilgilerini onayla", "click", "Ödemeyi Onayla")]
+    [InlineData("Satın al", "click", "Buy Now")]
+    [InlineData("Bu dosyayı kalıcı sil", "hotkey", "")]
+    public void P1_PaymentsCardsAndPermanentDelete_AlwaysConfirmEvenIfRequested(string goal, string type, string targetName)
+    {
+        var policy = new ActionSafetyPolicy();
+        var action = type == "hotkey"
+            ? new DesktopAction { Type = "hotkey", Keys = new() { "Shift", "Delete" } }
+            : new DesktopAction { Type = type, TargetName = targetName, Description = goal };
+        var (risk, _, _) = policy.EvaluateAction(action, "Checkout - Google Chrome", goal, "chrome");
+        Assert.Equal(ActionRiskLevel.RequiresConfirmation, risk);
+    }
+
+    // ─── P3: Full-Frame Vision Diff (Left + Right Half + Click Turns) ───
+
+    [Fact]
+    public void P3_VisionDiff_DetectsChangeOnRightHalfOfScreenEvenDuringClickTurn()
+    {
+        static ScreenSnapshot MakeSnap(bool drawRightPatch)
+        {
+            using var bmp = new Bitmap(320, 180, PixelFormat.Format24bppRgb);
+            using (var g = Graphics.FromImage(bmp))
+            {
+                g.Clear(Color.FromArgb(24, 28, 36));
+                g.FillRectangle(Brushes.SteelBlue, 20, 20, 60, 40);
+                if (drawRightPatch)
+                    g.FillRectangle(Brushes.Gold, 220, 40, 80, 100); // Right half only!
+            }
+            var (hash, _, thumb) = ScreenCaptureEngine.ComputeHashAndDiffFromBitmap(bmp, null);
+            using var ms = new MemoryStream();
+            bmp.Save(ms, ImageFormat.Jpeg);
+            return new ScreenSnapshot
+            {
+                Width = 320,
+                Height = 180,
+                PerceptualHash = hash,
+                Thumbnail = thumb,
+                JpegBytes = ms.ToArray()
+            };
+        }
+
+        var before = MakeSnap(drawRightPatch: false);
+        var after = MakeSnap(drawRightPatch: true);
+
+        // Right-half visual update MUST change dHash AND HasChanged even when the click was on the far left (30,30)!
+        Assert.NotEqual(before.PerceptualHash, after.PerceptualHash);
+        bool changed = ScreenCaptureEngine.HasChanged(before, after, new[]
+        {
+            new DesktopAction { Type = "click", X = 30, Y = 30 }
+        });
+        Assert.True(changed, "Right-half screen change after a left-side click must be detected!");
+    }
+
+    [Fact]
+    public void P3_ResolveAppOrPathTarget_ExpandsEnvAndKnownFolders()
+    {
+        var expanded = ActionSafetyPolicy.ExpandKnownPathTokens(@"Desktop\test_rapor.txt");
+        Assert.StartsWith(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), expanded, StringComparison.OrdinalIgnoreCase);
+        Assert.EndsWith("test_rapor.txt", expanded, StringComparison.OrdinalIgnoreCase);
+
+        var envExpanded = ActionSafetyPolicy.ExpandKnownPathTokens(@"%USERPROFILE%\Downloads\demo.html");
+        Assert.DoesNotContain("%USERPROFILE%", envExpanded);
+    }
+
+    // ─── P5: Safe General Local File Tools (Create / Read / Append / Replace / Security Boundaries) ───
+
+    [Fact]
+    public void P5_LocalFileTools_CreateReadAppendReplace_AndBlockUnsafePaths()
+    {
+        var policy = new ActionSafetyPolicy();
+        var filePath = Path.Combine(_dir.FullName, "Gmail Gelen Kutusu Özeti.txt");
+
+        // Safe user/temp path is SafeAuto (no nagging confirmation for task-scoped file edits!)
+        var (rWrite, _, _) = policy.EvaluateAction(new DesktopAction
+        {
+            Type = "write_text_file",
+            AppOrPath = filePath,
+            Text = "# Özet\n- Mail 1: Şğüöçıİ",
+            Mode = "overwrite"
+        }, "Visual Studio Code", "Raporu oluştur", "Code");
+        Assert.Equal(ActionRiskLevel.SafeAuto, rWrite);
+
+        // Write -> Read -> Append -> Replace
+        var (okW, msgW, wp) = ComputerUseEngine.WriteUserTextFileSafely(filePath, "# Özet\n- Mail 1: Şğüöçıİ", "overwrite");
+        Assert.True(okW, msgW);
+        Assert.Equal(filePath, wp);
+
+        var (okA, msgA, _) = ComputerUseEngine.WriteUserTextFileSafely(filePath, "- Mail 2: Eksiksiz eklendi", "append");
+        Assert.True(okA, msgA);
+
+        var (okRep, msgRep, _) = ComputerUseEngine.WriteUserTextFileSafely(filePath, "- Mail 1: Güncellendi Şğüöçıİ", "replace", "- Mail 1: Şğüöçıİ");
+        Assert.True(okRep, msgRep);
+
+        var (okR, readOut) = ComputerUseEngine.ReadUserTextFileSafely(filePath, 1, 50);
+        Assert.True(okR, readOut);
+        Assert.Contains("Mail 1: Güncellendi Şğüöçıİ", readOut);
+        Assert.Contains("Mail 2: Eksiksiz eklendi", readOut);
+
+        var (okList, listOut) = ComputerUseEngine.ListUserDirectorySafely(_dir.FullName);
+        Assert.True(okList, listOut);
+        Assert.Contains("Gmail Gelen Kutusu Özeti.txt", listOut);
+
+        // Security boundaries MUST block system paths, executable writes, and DPAPI/secret files!
+        Assert.False(ActionSafetyPolicy.IsSafeUserFilePath(@"C:\Windows\System32\drivers\etc\hosts", false, out _, out _));
+        Assert.False(ActionSafetyPolicy.IsSafeUserFilePath(@"\\server\share\file.txt", false, out _, out _));
+        Assert.False(ActionSafetyPolicy.IsSafeUserFilePath(Path.Combine(_dir.FullName, "evil.ps1"), true, out _, out _));
+        Assert.False(ActionSafetyPolicy.IsSafeUserFilePath(Path.Combine(_dir.FullName, "run.bat"), true, out _, out _));
+        Assert.False(ActionSafetyPolicy.IsSafeUserFilePath(Path.Combine(_dir.FullName, ".env"), false, out _, out _));
+        Assert.False(ActionSafetyPolicy.IsSafeUserFilePath(Path.Combine(AppSettings.GetAppDataRoot(), "openai_key.dpapi"), false, out _, out _));
+    }
+
+    // ─── P4 + P6: Task Scratchpad Compaction, Ping-Pong Loop Breaker & Delta-Prompt Economy ───
+
+    [Fact]
+    public void P4_PingPongLoopDetector_CatchesOscillatingCyclesAndNormalizesWaits()
+    {
+        var sigA = AgentOrchestrator.ComputeNormalizedCoreSignature(new[]
+        {
+            new DesktopAction { Type = "hotkey", Keys = new() { "Alt", "Tab" } },
+            new DesktopAction { Type = "wait", WaitMs = 500 }
+        });
+        var sigA2 = AgentOrchestrator.ComputeNormalizedCoreSignature(new[]
+        {
+            new DesktopAction { Type = "hotkey", Keys = new() { "Alt", "Tab" } },
+            new DesktopAction { Type = "wait", WaitMs = 250 }
+        });
+        Assert.Equal(sigA, sigA2); // Wait jitter must NOT fool cycle detector!
+
+        var sigB = AgentOrchestrator.ComputeNormalizedCoreSignature(new[]
+        {
+            new DesktopAction { Type = "click", X = 1726, Y = 218 }
+        });
+
+        Assert.False(AgentOrchestrator.DetectPingPongCycle(new[] { sigA, sigB, sigA }));
+        Assert.True(AgentOrchestrator.DetectPingPongCycle(new[] { sigA, sigB, sigA, sigB }));
+    }
+
+    private sealed class MockReplayHandler : HttpMessageHandler
+    {
+        public Func<JsonNode, CancellationToken, Task<string>> Reply = (_, _) => Task.FromResult("");
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            var json = JsonNode.Parse(await request.Content!.ReadAsStringAsync(ct))!;
+            var body = await Reply(json, ct);
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(body, Encoding.UTF8) };
+        }
+    }
+
+    [Fact]
+    public async Task P4_P6_Orchestrator_DeltaPrompt_ScratchpadCompaction_LocalFileChain_And_NoFalseTerra()
+    {
+        var replay = new MockReplayHandler();
+        using var http = new HttpClient(replay) { Timeout = TimeSpan.FromSeconds(10) };
+        var settings = new AppSettings { MicrophoneEnabled = false, EnableLocalOcr = false, SaveDiagnosticLogs = false, DailyBudgetUsd = 2 };
+        var secrets = new DpapiSecretStore(_dir.FullName);
+        secrets.SaveApiKey("local-test-only");
+        using var memory = new MemoryStore(_dir.FullName);
+        memory.AddSessionTurn("user", "Önceki tamamlanmış sohbet kaydı 12345");
+        memory.UpsertMemory(new MemoryEntry { Category = "preference", Topic = "Kullanıcı", Keywords = "rapor", Content = "Raporları madde madde sever.", Importance = 4 });
+        using var budget = new CostBudgetTracker(settings, _dir.FullName);
+        var decisions = new DecisionsClient(http, settings, secrets, budget);
+        var fast = new LocalFastPathExecutor();
+        using var screen = new ScreenCaptureEngine(settings);
+        var input = new NativeInputEngine();
+        var uia = new UiAutomationEngine();
+        using var monitor = new UserTakeoverMonitor();
+        var safety = new ActionSafetyPolicy();
+        var responses = new ResponsesClient(http, settings, secrets, budget);
+        using var agent = new AgentOrchestrator(settings, secrets, screen, new(settings), input, uia, monitor,
+            new(settings, input, uia, screen, safety, new(), monitor), new(http, settings, secrets, budget),
+            new(settings, secrets, budget), decisions, responses, new(settings, fast, decisions, memory),
+            fast, memory, budget, safety, new());
+
+        static string SseCompleted(string respId, string fnName, object args, long inputTokens = 4000)
+        {
+            var evt = new
+            {
+                type = "response.completed",
+                response = new
+                {
+                    id = respId,
+                    output = new object[]
+                    {
+                        new { type = "function_call", call_id = $"call_{respId}", name = fnName, arguments = JsonSerializer.Serialize(args) }
+                    },
+                    usage = new
+                    {
+                        input_tokens = inputTokens,
+                        output_tokens = 80
+                    }
+                }
+            };
+            return "data: " + JsonSerializer.Serialize(evt) + "\n\n";
+        }
+
+        var reportFile = Path.Combine(_dir.FullName, "v12_report.txt");
+        var capturedPrompts = new List<(int Turn, string Text, bool HasImage, string Model)>();
+        int turnNo = 0;
+
+        replay.Reply = (body, _) =>
+        {
+            if (body["questions"] != null)
+                return Task.FromResult("""{"answers":[{"name":"route_target","choice":"routine_desktop","confidence":0.99}]}""");
+
+            turnNo++;
+            var inputArr = body["input"]!.AsArray();
+            var userMsg = inputArr.Last()!;
+            var contentArr = userMsg["content"]!.AsArray();
+            string text = contentArr[0]!["text"]!.GetValue<string>();
+            bool hasImage = contentArr.Any(c => c?["type"]?.GetValue<string>() == "input_image");
+            string model = body["model"]!.GetValue<string>();
+            capturedPrompts.Add((turnNo, text, hasImage, model));
+
+            if (turnNo == 1)
+            {
+                // Turn 1: write file locally + attach working-memory progress_note!
+                return Task.FromResult(SseCompleted("r1", "execute_desktop_actions", new
+                {
+                    progress_note = "Okunan mailler: [1] LTM Anomali, [2] Banka Ekstresi; rapor yazılıyor.",
+                    actions = new object[]
+                    {
+                        new { type = "write_text_file", app_or_path = reportFile, text = "Rapor v1.2\n- LTM Anomali\n- Banka Ekstresi", mode = "overwrite" }
+                    }
+                }, inputTokens: 3500));
+            }
+            if (turnNo == 2)
+            {
+                // Turn 2: chained turn right after pure local write -> verify Delta-Prompt & skipped redundant screenshot;
+                // return high input_tokens (25000) to force smart compaction on Turn 3!
+                return Task.FromResult(SseCompleted("r2", "execute_desktop_actions", new
+                {
+                    actions = new object[]
+                    {
+                        new { type = "read_text_file", app_or_path = reportFile, start_line = 1, max_lines = 20 }
+                    }
+                }, inputTokens: 25000));
+            }
+
+            // Turn 3: post-compaction fresh chain -> MUST carry TASK_SCRATCHPAD with our progress_note!
+            return Task.FromResult(SseCompleted("r3", "mark_task_complete", new { summary = "Rapor eksiksiz yazıldı ve doğrulandı." }));
+        };
+
+        var result = await agent.SubmitCommandAsync("Masaüstündeki raporu eksiksiz güncelle ve doğrula");
+        Assert.True(result.Succeeded, result.StatusSummary);
+        Assert.Equal(3, capturedPrompts.Count);
+
+        // Turn 1 (fresh): has full USER GOAL, USER_PATHS, PREVIOUS_COMPLETED_TURNS, RELEVANT_MEMORY, OPEN WINDOWS, and image!
+        Assert.Contains("USER GOAL:", capturedPrompts[0].Text);
+        Assert.Contains("USER_PATHS:", capturedPrompts[0].Text);
+        Assert.Contains("PREVIOUS_COMPLETED_TURNS", capturedPrompts[0].Text);
+        Assert.Contains("OPEN WINDOWS:", capturedPrompts[0].Text);
+        Assert.True(capturedPrompts[0].HasImage);
+
+        // Turn 2 (chained after pure local write): Delta-Prompt omits PREVIOUS_COMPLETED_TURNS/RELEVANT_MEMORY AND skips redundant image!
+        Assert.DoesNotContain("PREVIOUS_COMPLETED_TURNS", capturedPrompts[1].Text);
+        Assert.DoesNotContain("RELEVANT_MEMORY:", capturedPrompts[1].Text);
+        Assert.DoesNotContain("USER_PATHS:", capturedPrompts[1].Text);
+        Assert.False(capturedPrompts[1].HasImage, "Chained turn after pure local file write should skip resending unchanged screenshot!");
+
+        // Turn 3 (compacted after 25k token threshold): carries TASK_SCRATCHPAD with verified findings AND re-attaches fresh image!
+        Assert.Contains("TASK_SCRATCHPAD", capturedPrompts[2].Text);
+        Assert.Contains("LTM Anomali", capturedPrompts[2].Text);
+        Assert.Contains("Banka Ekstresi", capturedPrompts[2].Text);
+        Assert.True(capturedPrompts[2].HasImage);
+
+        // Never escalated to expensive Terra!
+        Assert.All(capturedPrompts, p => Assert.Equal("gpt-6-luna", p.Model));
+        Assert.True(File.Exists(reportFile));
+        Assert.Contains("Banka Ekstresi", await File.ReadAllTextAsync(reportFile));
+    }
+
+    [Fact]
+    public async Task P4_Orchestrator_BreaksPingPongCycleAndNeverEscalatesLocalFileErrorsToTerra()
+    {
+        var replay = new MockReplayHandler();
+        using var http = new HttpClient(replay) { Timeout = TimeSpan.FromSeconds(10) };
+        var settings = new AppSettings { MicrophoneEnabled = false, EnableLocalOcr = false, SaveDiagnosticLogs = false, DailyBudgetUsd = 2 };
+        var secrets = new DpapiSecretStore(_dir.FullName);
+        secrets.SaveApiKey("local-test-only");
+        using var memory = new MemoryStore(_dir.FullName);
+        using var budget = new CostBudgetTracker(settings, _dir.FullName);
+        var decisions = new DecisionsClient(http, settings, secrets, budget);
+        var fast = new LocalFastPathExecutor();
+        using var screen = new ScreenCaptureEngine(settings);
+        var input = new NativeInputEngine();
+        var uia = new UiAutomationEngine();
+        using var monitor = new UserTakeoverMonitor();
+        var safety = new ActionSafetyPolicy();
+        var responses = new ResponsesClient(http, settings, secrets, budget);
+        using var agent = new AgentOrchestrator(settings, secrets, screen, new(settings), input, uia, monitor,
+            new(settings, input, uia, screen, safety, new(), monitor), new(http, settings, secrets, budget),
+            new(settings, secrets, budget), decisions, responses, new(settings, fast, decisions, memory),
+            fast, memory, budget, safety, new());
+
+        static string SseCall(string id, object[] actions)
+        {
+            var evt = new
+            {
+                type = "response.completed",
+                response = new
+                {
+                    id,
+                    output = new object[]
+                    {
+                        new
+                        {
+                            type = "function_call",
+                            call_id = $"c_{id}",
+                            name = "execute_desktop_actions",
+                            arguments = JsonSerializer.Serialize(new { actions })
+                        }
+                    }
+                }
+            };
+            return "data: " + JsonSerializer.Serialize(evt) + "\n\n";
+        }
+
+        var missingFileA = Path.Combine(_dir.FullName, "missing_a.txt");
+        var missingFileB = Path.Combine(_dir.FullName, "missing_b.txt");
+        var modelsSeen = new List<string>();
+        bool sawLoopBreakerPrompt = false;
+        int turn = 0;
+
+        replay.Reply = (body, _) =>
+        {
+            if (body["questions"] != null)
+                return Task.FromResult("""{"answers":[{"name":"route_target","choice":"routine_desktop","confidence":0.99}]}""");
+            turn++;
+            modelsSeen.Add(body["model"]!.GetValue<string>());
+            var lastText = body["input"]!.AsArray().Last()!["content"]![0]!["text"]!.GetValue<string>();
+            if (lastText.Contains("LOOP_BREAKER", StringComparison.Ordinal))
+                sawLoopBreakerPrompt = true;
+
+            // Oscillate A -> B -> A -> B repeatedly (all local File Not Found errors, zero GUI side effects!)
+            var target = (turn % 2 == 1) ? missingFileA : missingFileB;
+            return Task.FromResult(SseCall($"r{turn}", new object[]
+            {
+                new { type = "read_text_file", app_or_path = target }
+            }));
+        };
+
+        var result = await agent.SubmitCommandAsync("Eksik raporu kontrol et");
+        Assert.False(result.Succeeded);
+        Assert.True(sawLoopBreakerPrompt, "First A->B->A->B oscillation must inject LOOP_BREAKER guidance.");
+        Assert.Contains("döngü", result.StatusSummary, StringComparison.OrdinalIgnoreCase);
+        Assert.True(turn <= 10, $"Ping-pong loop breaker must stop quickly, ran {turn} turns.");
+        Assert.All(modelsSeen, m => Assert.Equal("gpt-6-luna", m)); // Local file errors must NEVER escalate to Terra!
+    }
+}

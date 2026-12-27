@@ -1,9 +1,18 @@
-# CB Desktop Agent v1.0
+# CB Desktop Agent v1.2
 
 **Developed by Cenk Barut**  
 Target Platform: Windows 10 (Build 19041+) & Windows 11 x64 (.NET 10 / WPF)
 
 Modern, multilingual, economical, adaptive Windows AI Computer Use Agent powered by your own OpenAI API key (BYOK), with **text-only animated streaming responses** (AI voice output / TTS permanently disabled).
+
+## What's New in v1.2
+
+- **Process-Aware Safety Policy & Strict 3rd-Party/Payment Confirmation:** Local editors and IDEs (VS Code, Notepad, Word, Excel, Obsidian) are never falsely blocked as messaging boxes when file titles contain words like `Gmail`, `Chat`, or `YouTube`. Task-scoped local file writes/updates run smoothly without nagging, while outbound sends/submissions on Gmail, WhatsApp, Telegram, Instagram, social platforms, 3rd-party AI chats (ChatGPT/Claude/DeepSeek/Gemini), payments/cards, permanent deletes, and security changes always require explicit confirmation.
+- **Seamless Focus Continuity & Open-Window Awareness:** Auto-restores focus if the overlay briefly holds it, keeps taskbar/Start shell windows out of `LastExternalWindowHandle`, updates expected targets smoothly across intentional mid-batch window switches (`Alt+Tab`, `open_app`, `Ctrl+O`/`Ctrl+S`, taskbar clicks), and provides `OPEN WINDOWS` context to eliminate blind window switching.
+- **Full-Frame Vision Diff & Universal App/Path Resolver:** 64-bit dHash covers both left and right halves of the screen, click verification checks whole-screen changes first, `open_app` expands `%USERPROFILE%`/`Desktop`/`Documents`/`Downloads` and resolves running or installed apps (`VS Code`, `Telegram`, App Paths), and Notepad WinUI `Ctrl+F`/`Ctrl+H` typing works natively.
+- **Task Scratchpad, Smart Compaction & Ping-Pong Loop Breaker:** Preserves accumulated working-memory facts across 12-step / token-threshold compaction resets, detects and pivots out of `A ↔ B` oscillation cycles, and adds a non-continuous soft step checkpoint.
+- **Safe General Local File & Clipboard Tools:** User-profile-scoped `list_directory`, `read_text_file`, `write_text_file`, and `read_clipboard` tools cut file/report/code workflow steps and API cost by 75–90%.
+- **Delta-Prompt Token Economy & True Terra Escalation Gate:** Chained turns omit already-sent static context (~55–60% fewer new input tokens/step) and skip redundant screenshots after pure local file operations; local policy/path/focus notices never trigger unnecessary `gpt-6.1-terra` escalations.
 
 ## Architecture Overview
 

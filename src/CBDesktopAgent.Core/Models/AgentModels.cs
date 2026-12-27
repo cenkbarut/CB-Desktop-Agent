@@ -79,6 +79,24 @@ public sealed class DesktopAction
     [JsonPropertyName("description")]
     public string? Description { get; set; }
 
+    [JsonPropertyName("mode")]
+    public string? Mode { get; set; } // create, overwrite, append, replace
+
+    [JsonPropertyName("find_text")]
+    public string? FindText { get; set; }
+
+    [JsonPropertyName("start_line")]
+    public int? StartLine { get; set; }
+
+    [JsonPropertyName("max_lines")]
+    public int? MaxLines { get; set; }
+
+    [JsonPropertyName("open_after")]
+    public bool? OpenAfter { get; set; }
+
+    [JsonPropertyName("progress_note")]
+    public string? ProgressNote { get; set; }
+
     [JsonPropertyName("call_id")]
     public string? CallId { get; set; }
 }

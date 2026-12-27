@@ -26,6 +26,7 @@ public sealed class ResponsesTurnResult
     public string? EscalationReason { get; init; }
     public (int X, int Y, int W, int H)? RequestedCropRegion { get; init; }
     public List<(string Topic, string Content, string Keywords)> MemorySaves { get; init; } = new();
+    public string? ProgressNote { get; init; }
     public UsageRecord? Usage { get; init; }
     public long FirstTokenMs { get; init; }
     public long TotalLatencyMs { get; init; }
@@ -269,6 +270,7 @@ public sealed class ResponsesClient
                 var items = new Dictionary<string, JsonNode>();
                 bool escalateToTerra = false;
                 string? escalationReason = null;
+                string? progressNote = null;
                 (int X, int Y, int W, int H)? cropReq = null;
                 string responseId = string.Empty;
                 UsageRecord? usageRecord = null;
@@ -363,7 +365,7 @@ public sealed class ResponsesClient
                         if (item["name"]?.GetValue<string>() == "mark_task_complete")
                             summary = ParseJsonLenient(item["arguments"]!.GetValue<string>())?["summary"]?.GetValue<string>();
                         ParseCompletedOutputItem(item, screenshot, actions, toolCallIds, memorySaves,
-                            ref taskCompleted, ref escalateToTerra, ref escalationReason, ref cropReq, maxActionsPerTurn);
+                            ref taskCompleted, ref escalateToTerra, ref escalationReason, ref cropReq, ref progressNote, maxActionsPerTurn);
                     }
                 }
                 catch (Exception ex) when (ex is JsonException or InvalidOperationException or FormatException or ArgumentException)
@@ -408,6 +410,7 @@ public sealed class ResponsesClient
                     EscalationReason = escalationReason,
                     RequestedCropRegion = cropReq,
                     MemorySaves = memorySaves,
+                    ProgressNote = progressNote,
                     Usage = usageRecord,
                     FirstTokenMs = firstTokenMs,
                     TotalLatencyMs = sw.ElapsedMilliseconds,
@@ -451,6 +454,24 @@ public sealed class ResponsesClient
         ref (int X, int Y, int W, int H)? cropReq,
         int maxActionsPerTurn = 6)
     {
+        string? ignoredNote = null;
+        ParseCompletedOutputItem(item, screenshot, actions, toolCallIds, memorySaves,
+            ref taskCompleted, ref escalateToTerra, ref escalationReason, ref cropReq, ref ignoredNote, maxActionsPerTurn);
+    }
+
+    internal static void ParseCompletedOutputItem(
+        JsonNode item,
+        ScreenSnapshot? screenshot,
+        List<DesktopAction> actions,
+        List<string> toolCallIds,
+        List<(string Topic, string Content, string Keywords)> memorySaves,
+        ref bool taskCompleted,
+        ref bool escalateToTerra,
+        ref string? escalationReason,
+        ref (int X, int Y, int W, int H)? cropReq,
+        ref string? progressNote,
+        int maxActionsPerTurn = 6)
+    {
         var itemType = item["type"]?.GetValue<string>() ?? string.Empty;
         var callId = item["call_id"]?.GetValue<string>();
 
@@ -479,6 +500,9 @@ public sealed class ResponsesClient
 
             if (fnName == "execute_desktop_actions" && args["actions"] is JsonArray arr)
             {
+                var topNote = args["progress_note"]?.GetValue<string>()?.Trim();
+                if (!string.IsNullOrWhiteSpace(topNote))
+                    progressNote = topNote;
                 if (arr.Count < 1) throw new JsonException("Empty actions array.");
                 // Strict cap for standard 6-action mode (preserves exact validation tests);
                 // in Turbo/Continuous mode (maxActionsPerTurn > 6), gracefully execute up to maxActionsPerTurn instead of crashing mid-game!
@@ -715,9 +739,11 @@ public sealed class ResponsesClient
         if (a.Type is "focus_window" or "close_all_windows" && string.IsNullOrWhiteSpace(a.TargetName) && !string.IsNullOrWhiteSpace(a.Text))
             a.TargetName = a.Text.Trim();
 
-        // Normalize text -> app_or_path fallback for open_app
-        if (a.Type == "open_app" && string.IsNullOrWhiteSpace(a.AppOrPath) && !string.IsNullOrWhiteSpace(a.Text))
+        // Normalize text -> app_or_path fallback for app/file commands
+        if (a.Type is "open_app" or "read_text_file" or "list_directory" && string.IsNullOrWhiteSpace(a.AppOrPath) && !string.IsNullOrWhiteSpace(a.Text))
             a.AppOrPath = a.Text.Trim();
+        if (a.Type == "list_directory" && string.IsNullOrWhiteSpace(a.AppOrPath))
+            a.AppOrPath = "desktop";
 
         // Normalize set_volume from text ("50%") if delta_y omitted
         if (a.Type == "set_volume" && !a.DeltaY.HasValue && !string.IsNullOrWhiteSpace(a.Text))
@@ -738,6 +764,9 @@ public sealed class ResponsesClient
         "type_text" => !string.IsNullOrEmpty(a.Text),
         "hotkey" => a.Keys is { Count: > 0 and <= 5 } && a.Keys.All(k => Automation.NativeInputEngine.TryMapVirtualKey(k, out _)),
         "open_app" => !string.IsNullOrWhiteSpace(a.AppOrPath),
+        "read_text_file" => !string.IsNullOrWhiteSpace(a.AppOrPath),
+        "write_text_file" => !string.IsNullOrWhiteSpace(a.AppOrPath) && a.Text != null,
+        "list_directory" or "read_clipboard" => true,
         "window_resize" => a.Width > 0 || a.Height > 0,
         "window_move" => a.X.HasValue && a.Y.HasValue,
         "set_volume" => a.DeltaY is >= 0 and <= 100,
@@ -766,12 +795,13 @@ public sealed class ResponsesClient
             ["type"] = "function",
             ["name"] = "execute_desktop_actions",
             ["strict"] = false,
-            ["description"] = $"Execute 1-{maxActionsPerTurn} actions on a stable target. Omit unused fields. Provide target_name for UIA, keys for hotkey, app_or_path for launch, delta_y for volume percent or wheel magnitude.",
+            ["description"] = $"Execute 1-{maxActionsPerTurn} actions on a stable target. Omit unused fields. Provide target_name for UIA, keys for hotkey, app_or_path for launch/file ops, delta_y for volume percent or wheel magnitude. For multi-item tasks, pass a brief progress_note summarizing findings/progress so memory persists across turns.",
             ["parameters"] = new JsonObject
             {
                 ["type"] = "object",
                 ["properties"] = new JsonObject
                 {
+                    ["progress_note"] = new JsonObject { ["type"] = "string", ["description"] = "Optional concise working-memory note of verified facts read so far, completed items, and next sub-steps (preserved across compaction)." },
                     ["actions"] = new JsonObject
                     {
                         ["type"] = "array", ["minItems"] = 1, ["maxItems"] = maxActionsPerTurn,
@@ -786,8 +816,10 @@ public sealed class ResponsesClient
                                     ["enum"] = new JsonArray(
                                         "ui_invoke", "ui_set_value", "click", "double_click", "right_click",
                                         "move", "drag", "scroll", "continuous_scroll", "type_text", "hotkey", "select_all",
-                                        "copy", "paste", "delete_selection", "open_app", "copy_latest_download", "focus_window", "maximize_window",
-                                        "window_move", "window_resize", "close_window", "close_all_windows", "wait", "wait_for_screen_change",
+                                        "copy", "paste", "delete_selection", "open_app", "copy_latest_download",
+                                        "list_directory", "read_text_file", "write_text_file", "read_clipboard",
+                                        "focus_window", "maximize_window", "window_move", "window_resize",
+                                        "close_window", "close_all_windows", "wait", "wait_for_screen_change",
                                         "volume_up", "volume_down", "volume_mute", "set_volume")
                                 },
                                 ["x"] = new JsonObject { ["type"] = "integer" },
@@ -807,8 +839,13 @@ public sealed class ResponsesClient
                                 ["keys"] = new JsonObject { ["type"] = "array", ["items"] = new JsonObject { ["type"] = "string" } },
                                 ["target_name"] = new JsonObject { ["type"] = "string" },
                                 ["target_automation_id"] = new JsonObject { ["type"] = "string" },
-                                ["app_or_path"] = new JsonObject { ["type"] = "string" },
+                                ["app_or_path"] = new JsonObject { ["type"] = "string", ["description"] = "App name/path, URL, or user-profile file/folder path (supports Desktop\\..., Documents\\..., Downloads\\..., %USERPROFILE%)." },
                                 ["arguments"] = new JsonObject { ["type"] = "string" },
+                                ["mode"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("create", "overwrite", "append", "replace"), ["description"] = "For write_text_file: create, overwrite, append, or replace (requires find_text)." },
+                                ["find_text"] = new JsonObject { ["type"] = "string", ["description"] = "Exact substring to replace when write_text_file mode='replace'." },
+                                ["start_line"] = new JsonObject { ["type"] = "integer", ["description"] = "1-based start line for read_text_file." },
+                                ["max_lines"] = new JsonObject { ["type"] = "integer", ["description"] = "Max lines to read for read_text_file (default 140)." },
+                                ["open_after"] = new JsonObject { ["type"] = "boolean", ["description"] = "For write_text_file: open the saved file in editor right after writing." },
                                 ["wait_ms"] = new JsonObject { ["type"] = "integer" },
                                 ["timeout_ms"] = new JsonObject { ["type"] = "integer", ["description"] = "Max wait ms for wait_for_screen_change (default 12000; wakes immediately on visual change at $0 cost)." },
                                 ["description"] = new JsonObject { ["type"] = "string" }

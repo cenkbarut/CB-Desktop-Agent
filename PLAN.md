@@ -73,3 +73,33 @@ Durum: **Uygulandı ve Doğrulandı**
   4. Dinamik ekran+hafıza kelime ipucu üretimi (`Cenk Barut`) testi.
   5. Canlı OpenAI `gpt-transcribe` + `/v1/decisions` + 2 adımlı `/v1/responses` doğrulaması.
 - Tüm testler geçtikten sonra `CBDesktopAgent.exe` ve `CBDesktopAgent_Setup.exe` yeniden paketlenecektir.
+
+---
+
+# CB Desktop Agent v1.2 — Sistemik Mimari, Hız ve F/P Operasyon Patchi
+
+Tarih: 2026-12-27 | Geliştirici: Cenk Barut  
+Durum: **Uygulandı ve Doğrulandı**
+
+## Canlı Oturum Bulgularına Dayalı 6 Genel İyileştirme Paketi (P1–P6)
+
+1. **P1 — Süreç Duyarlı Güvenlik & Kesin 3. Taraf / Ödeme Onayı (`ActionSafetyPolicy.cs`, `ComputerUseEngine.cs`):**
+   - VS Code, Notepad, Word, Excel, Obsidian vb. yerel editör/IDE uygulamalarında dosya adında `Gmail`, `Chat`, `YouTube`, `WhatsApp`, `Telegram` geçse dahi `sensitiveField` / `possible submit` yanlış pozitif blokajı kaldırıldı.
+   - Görev kapsamındaki yerel dosya oluşturma/okuma/ekleme/güncelleme işlemleri onay sormadan akıcı çalışır.
+   - Gmail/e-posta gönderimi (taslak serbest), WhatsApp/Telegram/Instagram/sosyal medya/ChatGPT-3. taraf platform gönderimleri, ödeme/kart/checkout/transfer, kalıcı silme (`Shift+Delete`) ve sistem güvenlik değişiklikleri her zaman açık kullanıcı onayı ister.
+2. **P2 — Kusursuz Odak (Focus) & Batch Sürekliliği (`ComputerUseEngine.cs`, `ScreenCaptureEngine.cs`, `UiAutomationEngine.cs`):**
+   - `LastExternalWindowHandle` görev çubuğu ve Başlat menüsüyle kirlenmez.
+   - Overlay geçici olarak odaktaysa hedef pencereye otomatik `TryFocus` yapılır (deadlock biter).
+   - Aynı batch içindeki meşru pencere geçişlerinde (`open_app`, `focus_window`, `Alt+Tab`, `Win`, `Ctrl+O`/`Ctrl+S`, görev çubuğu/pencere tıklaması) `expected` güvenle güncellenir; `OPEN WINDOWS` bağlamı ile kör `Alt+Tab` sonlanır.
+3. **P3 — Doğru Tam Ekran Diff, Akıllı `open_app`, Notepad WinUI & Tek Geçiş UIA (`ScreenCaptureEngine.cs`, `ComputerUseEngine.cs`, `NativeInputEngine.cs`):**
+   - 64-bit dHash ekranın hem sol hem sağ yarısını kapsar; `HasChanged` tıklama turlarında önce tüm ekran farkını, ardından 48×48 yerel bölge + seyrek ızgara farkını doğrular.
+   - `open_app` ortam değişkenlerini/klasör kısayollarını (`%USERPROFILE%`, `Desktop\...`, `Documents\...`, `Downloads\...`) genişletir, açık uygulamaya anında odaklanır, App Paths ve bilinen kurulum yollarını (`VS Code`, `Telegram`, vb.) çözer.
+   - Notepad WinUI `Ctrl+F`/`Ctrl+H` kutuları standart Unicode/clipboard girişine düşer; `click` UIA taraması tek geçişe indirildi.
+4. **P4 — Görev İçi Çalışma Belleği (`TASK_SCRATCHPAD`), Akıllı Compaction & Ping-Pong Döngü Kırıcı (`AgentOrchestrator.cs`, `ResponsesClient.cs`):**
+   - `progress_note` çalışma belleği ve dosya kilometre taşları compaction sıfırlamasında (12 adım veya 24k token) yeni zincire taşınarak çok adımlı görevlerde amneziyi bitirir.
+   - `A → B → A → B` ping-pong döngü kırıcı ve sürekli olmayan görevlerde 35 adım yumuşak kontrol noktası eklendi.
+5. **P5 — Genel Güvenli Yerel Dosya & Pano Araçları (`ComputerUseEngine.cs`, `ResponsesClient.cs`, `ActionSafetyPolicy.cs`):**
+   - Kullanıcı profili sınırları içinde (`list_directory`, `read_text_file`, `write_text_file`, `read_clipboard`); tehlikeli çalıştırılabilir uzantılar, sistem dizinleri ve gizli anahtar/DPAPI dosyaları kesin engelli.
+6. **P6 — Delta-Prompt Token Ekonomisi & Gerçek Terra Kapısı (`AgentOrchestrator.cs`):**
+   - Zincirli turlarda zaten gönderilmiş sabit bağlam (sohbet geçmişi, hafıza, yollar, önceki adımlar, değişmeyen UIA) tekrar gönderilmez ve saf yerel dosya adımlarından sonra değişmeyen ekran görüntüsü tekrar eklenmez (~%55–60 daha az yeni input token).
+   - Yerel politika/yol/odak uyarıları gereksiz `gpt-6.1-terra` eskalasyonunu tetiklemez.
