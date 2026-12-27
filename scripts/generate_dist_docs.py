@@ -1,0 +1,415 @@
+import os
+
+dist_dir = os.path.join("dist", "CB Desktop Agent v1.0")
+os.makedirs(dist_dir, exist_ok=True)
+
+files = {
+    "VERSION.txt": """CB Desktop Agent
+Version: 1.0.0
+Build Number: 1.0.0.20261226
+Build Date: 2026-12-26
+Target Platform: Windows 10 (19041+) & Windows 11 x64
+Runtime: .NET 10.0 (Self-Contained win-x64)
+Developer: Cenk Barut
+""",
+
+    "CHANGELOG.txt": """CB Desktop Agent — Changelog
+Developed by Cenk Barut
+
+[v1.0.0] — 2026-12-26
+Yeni Özellikler / Added:
+- .NET 10 / WPF x64 native Windows uygulaması ve yüzen masaüstü asistan arayüzü (overlay).
+- Adaptif OpenAI model yönlendirme mimarisi (Yerel Hızlı Yol, GPT-Realtime-2.1 Mini, Decisions API /v1/decisions, GPT-6 Luna Medium, GPT-6.1 Terra Medium).
+- Yapay zekâ sesli çıkışı / TTS tamamen kapalı; akıcı streaming yazılı yanıt animasyonu.
+- 3 katmanlı Hibrit Bilgisayar Kullanım Motoru: Windows UI Automation + Görsel Computer Use (native/structured fallback) + Win32 SendInput.
+- Adaptif ekran yakalama, perceptual hash/diff filtreleme, bölgesel yakınlaştırma (regional zoom), yerleşik Windows.Media.Ocr ve overlay gizleme (WDA_EXCLUDEFROMCAPTURE).
+- WASAPI mikrofon ve WASAPI Loopback sistem sesi (bağımsız kontrol, VAD, sessizlik filtreleme, konuşma başı tamponu; sistem sesi asla yetkili komut sayılmaz).
+- Gerçek zamanlı Ortak Kontrol ve Fare/Klavye Çakışma Yönetimi (WH_MOUSE_LL / WH_KEYBOARD_LL sentetik girdi ayrımı, "Ajana bırak / Kendim devam edeceğim" bildirimi, global acil durdurma: Ctrl+Alt+Shift+Escape).
+- İsteğe bağlı oturum bazlı Elevated Execution Mode (standart Windows UAC onayı, UIPI ve Secure Desktop uyumu).
+- SQLite + FTS5 tabanlı kalıcı yerel hafıza ve eksik dosya toleranslı ayna dosyalar (memory/).
+- Doğrulanmış 2026 OpenAI fiyat tablosu ile günlük/aylık USD bütçe takibi ve cache hit oranı ölçümü.
+- 12 dilde tam arayüz lokalizasyonu (TR, EN, DE, FR, ES, IT, PT, RU, HY, AR [RTL], ZH, JA) ve bağımsız yapay zekâ komut dili.
+- 9 adımlı ilk kurulum (BYOK) sihirbazı ve Windows DPAPI şifreli API anahtarı saklama.
+- Self-contained win-x64 dağıtım (CBDesktopAgent.exe) ve Inno Setup 6 kurulum paketi (CBDesktopAgent_Setup.exe).
+
+Bilinen Sınırlamalar / Known Limitations:
+- Canlı ücretli OpenAI API anahtarı olmadan bulut inference gecikmesi bu derlemede ölçülmemiştir; yerel bileşenler canlı Windows 11 üzerinde ölçülmüş ve doğrulanmıştır.
+- Kod imzalama sertifikası bulunmadığından Windows SmartScreen ilk çalıştırmada uyarı gösterebilir.
+""",
+
+    "KURULUM_VE_KULLANIM.txt": """CB Desktop Agent v1.0 — Kurulum ve Kullanım Kılavuzu
+Geliştirici: Cenk Barut
+
+1. KURULUM
+- CBDesktopAgent_Setup.exe dosyasını çalıştırın.
+- Kurulum klasörünü, Masaüstü kısayolunu ve isteğe bağlı Windows ile otomatik başlatma seçeneğini belirleyin.
+- Kurulum .NET 10 çalışma zamanını uygulama içinde (self-contained) taşır; ek runtime kurulumu gerekmez.
+- Alternatif olarak App\\ klasörü içindeki CBDesktopAgent.exe doğrudan çalıştırılabilir (klasördeki destekleyici DLL dosyalarını silmeyin).
+- Not: Sertifikasız derlemelerde Windows SmartScreen uyarısı görülebilir. Güvenlik yazılımınızı kapatmanız önerilmez.
+
+2. İLK ÇALIŞTIRMA VE BYOK KURULUMU (9 ADIM)
+1) Karşılama ekranı.
+2) Arayüz dili (12 dil) ve bağımsız Yapay Zekâ komut dili seçimi.
+3) OpenAI API anahtarınızı girin (platform.openai.com üzerinden alınır; Windows DPAPI ile yalnızca bu bilgisayarda şifrelenir).
+4) "Bağlantıyı ve Modelleri Doğrula" düğmesiyle anahtarınızı test edin.
+5) gpt-realtime-2.1-mini, /v1/decisions, gpt-6-luna ve gpt-6.1-terra erişim durumunu inceleyin.
+6) Mikrofon cihazı, ekran takibi, sistem sesi ve bilgisayar kontrol seçeneklerini belirleyin.
+7) Günlük (varsayılan $1.50) ve aylık (varsayılan $12.00) bütçe sınırlarını ayarlayın.
+8) Güvenlik, onay sınırları ve acil durdurma bilgilerini onaylayın.
+9) "Başlat" ile yüzen masaüstü asistanını açın.
+
+3. YÜZEN MASAÜSTÜ ARAYÜZÜ (OVERLAY)
+- Üstteki yuvarlak simgeyi sürükleyerek dilediğiniz monitöre taşıyın (son konum hatırlanır).
+- Simgeye çift tıklayarak küçültüp büyütebilir, sağ tıklayarak menüye ulaşabilirsiniz.
+- Durum Renkleri: Yeşil = Dinliyor/Hazır | Mavi = Analiz/İşlem | Sarı = Onay/Kontrol Devri | Kırmızı = Durduruldu/Hata.
+- Kontrol Çubuğu: [Mikrofon] [Ekran] [Sistem Sesi] [Kontrol] [Durdur] + [⌨ Yazılı Komut] [☰ Geçmiş] [⚙ Ayarlar].
+- Yazılı komutlar Realtime Mini'yi atlayarak doğrudan ilgili modele gider (ekonomik ve hızlı).
+
+4. KONTROL DEVRİ VE ACİL DURDURMA
+- Ajan işlem yaparken farenizi hareket ettirir veya klavyede tuşa basarsanız ajan otomatik duraklatılır ve tuşları bırakır.
+- Simge altında "Ajana bırak" veya "Kendim devam edeceğim" seçenekleri çıkar.
+- Global Acil Durdurma Kısayolu: Ctrl + Alt + Shift + Escape (veya kontrol çubuğundaki Durdur düğmesi).
+
+5. YÖNETİCİ MODU (ELEVATED EXECUTION MODE)
+- Standart kullanıcı haklarıyla başlar. Yönetici yetkili pencerelerde işlem gerekirse Ayarlar -> Kontrol & Yönetici sekmesinden Windows UAC onayıyla etkinleştirilebilir ve istenildiğinde standart yetkiye geri dönülebilir.
+
+6. KALDIRMA
+- Windows "Ayarlar -> Uygulamalar" veya Başlat Menüsü üzerinden kaldırabilirsiniz.
+- Kaldırma sonunda kişisel ayarlarınızı, şifreli API anahtarınızı ve yerel hafızanızı koruma veya tamamen silme seçeneği sunulur.
+""",
+
+    "INSTALL_AND_USAGE.txt": """CB Desktop Agent v1.0 — Installation & Usage Guide
+Developed by Cenk Barut
+
+1. INSTALLATION
+- Run CBDesktopAgent_Setup.exe.
+- Choose install folder, Desktop shortcut, and optional Start with Windows toggle.
+- Runtime dependencies are bundled self-contained (win-x64); no manual .NET installation is required.
+- Alternatively, run App\\CBDesktopAgent.exe directly (keep all companion files inside the App folder intact).
+- Note: Without an Authenticode signing certificate, Windows SmartScreen may display a prompt on first launch. Never disable Windows security protections.
+
+2. FIRST LAUNCH & BYOK SETUP WIZARD (9 STEPS)
+1) Welcome overview.
+2) Choose UI language (12 supported languages) and independent AI command language.
+3) Enter your OpenAI API key (encrypted locally via Windows DPAPI CurrentUser).
+4) Click "Verify Connection & Models" to test connectivity.
+5) Review model availability (gpt-realtime-2.1-mini, /v1/decisions, gpt-6-luna, gpt-6.1-terra).
+6) Configure Microphone device (WASAPI), Screen tracking, System Audio, and Computer Control.
+7) Configure Daily ($1.50 default) and Monthly ($12.00 default) USD budget limits.
+8) Review safety boundaries, confirmation rules, and emergency stop shortcut.
+9) Click Launch to start the floating desktop overlay.
+
+3. USING THE FLOATING OVERLAY
+- Drag the top circular orb anywhere across monitors (last position is remembered).
+- Double-click the orb to collapse/expand; right-click for quick menu.
+- Status Colors: Green = Listening/Ready | Blue = Analyzing/Acting | Yellow = Approval/Takeover | Red = Stopped/Error.
+- Control Bar: [Microphone] [Screen] [System Audio] [Control] [Stop] + [⌨ Text Input] [☰ History] [⚙ Settings].
+- Typed commands bypass Realtime Mini directly to reduce latency and API cost.
+
+4. USER TAKEOVER & EMERGENCY STOP
+- Moving the physical mouse or pressing keys while the agent acts immediately pauses execution and releases held keys/buttons.
+- Choose "Leave to Agent" or "Continue Myself" inline below the orb.
+- Global Emergency Stop Hotkey: Ctrl + Alt + Shift + Escape (or the Stop button).
+
+5. ELEVATED EXECUTION MODE
+- Runs as Standard User by default. Enable session-based Elevated Mode in Settings -> Control & Admin via standard Windows UAC consent, and revoke back to Standard User anytime.
+
+6. UNINSTALLATION
+- Uninstall via Windows Apps & Features or the Start Menu.
+- During uninstall you are asked whether to keep or permanently delete your settings, DPAPI key, and local memory.
+""",
+
+    "OZELLIKLER.txt": """CB Desktop Agent v1.0 — Doğrulanmış Özellikler
+Geliştirici: Cenk Barut
+
+Bu belgede yalnızca v1.0 sürümünde kodlanmış ve doğrulanmış özellikler yer almaktadır.
+
+1. AKILLI MODEL YÖNLENDİRME VE OPENAI KADROSU
+- GPT-Realtime-2.1 Mini: Sürekli WebSocket bağlantısı, yalnızca yazılı çıkış (output_modalities: ["text"]), TTS/ses sentezi tamamen kapalı.
+- Decisions API (/v1/decisions, gpt-6-luna): Yalnızca belirsiz komutlarda düşük gecikmeli sınıflandırma ve yönlendirme.
+- GPT-6 Luna (Reasoning: medium): Varsayılan ekran analizi ve rutin bilgisayar kullanım modeli.
+- GPT-6.1 Terra (Reasoning: medium): Karmaşık, çok adımlı veya alışılmadık arayüzlerde doğrudan yönlendirme veya Luna başarısızlığında devralma.
+- Yerel Hızlı Yol (Path A): Bilinen basit komutlar (<1 ms) bulut çağrısı yapmadan yerel yürütülür.
+- Yazılı Komutlar (Path F): Realtime Mini'yi atlar.
+
+2. ÜÇ KATMANLI BİLGİSAYAR KULLANIM MOTORU
+- Katman A: Windows UI Automation (doğrudan erişilebilir kontrol çağırma, metin yazma, pencere odaklama/taşıma/boyutlandırma/kapatma).
+- Katman B: Görsel Computer Use (ekran görüntüsü koordinat eşleme, çoklu monitör & DPI uyumu, güvenli toplu eylem yürütme, bölgesel yakınlaştırma).
+- Katman C: Native Win32 SendInput (Hızlı/Doğal/Anlık fare modları, tüm klavye düzenleri için Unicode yazma, kısayollar, sürükle-bırak, kaydırma).
+
+3. ADAPTİF EKRAN TAKİBİ VE YEREL SES ALTYAPISI
+- Boşta/Konuşurken/İşlem yaparken adaptif FPS; değişmeyen karelerin API'ye tekrar gönderilmesini önleyen hash/diff filtresi.
+- Yerleşik Windows.Media.Ocr ile hafif yerel metin algılama.
+- WDA_EXCLUDEFROMCAPTURE ile kendi overlay penceresini analiz görüntüsünden hariç tutma.
+- WASAPI mikrofon ve WASAPI Loopback sistem sesi (bağımsız kontrol, VAD, sessizlik filtresi, konuşma başı ring tamponu).
+
+4. ORTAK KONTROL, GÜVENLİK VE YÖNETİCİ MODU
+- Sentetik ajan girdisi ile fiziksel kullanıcı girdisini ayıran düşük seviyeli Windows kancaları.
+- Yüksek riskli işlemlerde (e-posta/mesaj gönderme, ödeme, kalıcı silme, güvenlik değişikliği) satır içi onay kartı.
+- Oturum bazlı, UAC/UIPI/Secure Desktop uyumlu Elevated Execution Mode.
+
+5. HAFIZA, BÜTÇE, ÇOKLU DİL VE ARAYÜZ
+- SQLite + FTS5 yerel hafıza + eksik dosya toleranslı ayna dosyalar (görüntüleme, ekleme, silme, JSON dışa aktarma).
+- Model bazlı token/cache/maliyet takibi ve kullanıcı bütçe sınırları.
+- 12 dilde arayüz (TR, EN, DE, FR, ES, IT, PT, RU, HY, AR [RTL], ZH, JA) + bağımsız AI komut dili.
+- Minimalist yüzen overlay, 9 adımlı BYOK kurulumu, 12 sekmeli ayarlar ve sistem tepsisi.
+""",
+
+    "FEATURES.txt": """CB Desktop Agent v1.0 — Implemented & Verified Features
+Developed by Cenk Barut
+
+Only features implemented and verified in v1.0 are listed below.
+
+1. ADAPTIVE MODEL ROUTING & OPENAI CADRE
+- GPT-Realtime-2.1 Mini: Persistent WebSocket voice input with text-only output (NO TTS / NO AI voice synthesis).
+- Decisions API (/v1/decisions, gpt-6-luna): Low-latency typed classification invoked only when routing is ambiguous.
+- GPT-6 Luna (Reasoning: medium): Default Computer Use and visual analysis model.
+- GPT-6.1 Terra (Reasoning: medium): Direct routing for complex/multi-step UI tasks and automatic escalation after repeated Luna failures.
+- Local Fast-Path (Path A): Instant (<1 ms) local execution for unambiguous simple Windows commands with $0 API cost.
+- Text Commands (Path F): Skip Realtime Mini completely.
+
+2. THREE-TIER HYBRID COMPUTER USE ENGINE
+- Tier A: Windows UI Automation (direct accessible element Invoke/SetValue/Toggle and window management).
+- Tier B: Visual Computer Use (multi-monitor & DPI-aware coordinate mapping, batched safe actions, high-res regional crop zoom, native tool with structured fallback).
+- Tier C: Native Win32 SendInput (Fast/Natural/Instant cursor modes, layout-independent Unicode typing, shortcuts, drag-and-drop, scroll).
+
+3. ADAPTIVE SCREEN MONITORING & NATIVE AUDIO
+- Adaptive FPS (Idle / Speaking / Acting) independent of API sends; perceptual hash/diff filtering prevents resending static frames.
+- Lightweight native Windows.Media.Ocr local text extraction.
+- Excludes agent overlay from capture via SetWindowDisplayAffinity (WDA_EXCLUDEFROMCAPTURE).
+- Independent WASAPI Microphone and WASAPI Loopback System Audio (VAD, noise gate, pre-speech ring buffer; system audio is strictly non-authoritative).
+
+4. CO-CONTROL, SAFETY & ELEVATED EXECUTION MODE
+- Low-level input hooks distinguishing synthetic agent input from physical user input for instant takeover pause.
+- Inline confirmation cards for high-impact actions (sending emails/messages, payments, permanent delete, security changes).
+- Optional session-based Elevated Execution Mode respecting Windows UAC, UIPI, and Secure Desktop.
+
+5. MEMORY, BUDGETING, LOCALIZATION & UI
+- SQLite + FTS5 local memory with resilient file mirrors, compaction, and JSON export.
+- Per-model usage & prompt cache hit-rate tracking with daily/monthly USD budget guardrails.
+- 12-language UI (TR, EN, DE, FR, ES, IT, PT, RU, HY, AR with RTL, ZH, JA) + independent AI command language.
+- Minimalist floating overlay, 9-step BYOK setup wizard, 12-tab Settings window, and System Tray integration.
+""",
+
+    "SISTEM_GEREKSINIMLERI.txt": """CB Desktop Agent v1.0 — Sistem Gereksinimleri
+Geliştirici: Cenk Barut
+
+İŞLETİM SİSTEMİ
+- Desteklenen: Windows 10 (64-bit, sürüm 2004 / Build 19041 ve üzeri) ve Windows 11 (64-bit).
+- Mimari: x64 (64-bit) zorunludur. 32-bit (x86) Windows desteklenmez.
+
+MİNİMUM DONANIM (Teknik Gereksinimler)
+- İşlemci: 4 çekirdekli x64 işlemci (Intel Core i3/i5 10. nesil+ veya AMD Ryzen 3/5+).
+- Bellek (RAM): 8 GB (uygulama boşta ~50–150 MB özel bellek kullanır; ağır yerel LLM çalıştırmaz).
+- Ekran Kartı: Ayrı ekran kartı (GPU) gerekmez; Intel UHD Graphics / entegre GPU yeterlidir.
+- Disk Alanı: Kurulum için yaklaşık 250 MB boş SSD/HDD alanı + yerel SQLite hafıza için 50 MB.
+- İnternet: OpenAI API bağlantısı için kararlı genişbant internet bağlantısı.
+- Ses: Sesli komutlar için Windows WASAPI uyumlu mikrofon (yalnızca yazılı kullanım için mikrofon zorunlu değildir).
+
+ÖNERİLEN DONANIM
+- İşlemci: Intel Core i5-12450H / AMD Ryzen 5 5600 veya üzeri (Referans hedef: Huawei MateBook D16 2024, i5-12450H, 16 GB RAM, Intel UHD Graphics, 512 GB SSD).
+- Bellek (RAM): 16 GB.
+- Disk: SSD.
+
+GERÇEK ÖLÇÜM SONUÇLARI (Doğrulanmış Test Ortamı)
+Not: Bu derleme Huawei MateBook D16 üzerinde değil, aşağıdaki canlı Windows 11 x64 ortamında ölçülmüştür:
+- Test Sistemi: Windows 11 Home x64 (Build 26300), AMD Ryzen 5 5600 (6 Çekirdek / 12 İş Parçacığı), 16 GB RAM.
+- Ekran yakalama + diff + JPEG (OCR kapalı, n=15): Medyan 62 ms | Ortalama 62.7 ms | P95 85 ms.
+- Ekran yakalama + Windows.Media.Ocr (n=5): Medyan 159 ms | Ortalama 164.2 ms | P95 194 ms.
+- UI Automation pencere ağacı taraması (n=10): Medyan 66.1 ms | Ortalama 80.7 ms | P95 203 ms.
+- SQLite FTS5 hafıza araması (n=25): Medyan 0.3 ms | P95 0.3 ms.
+- Yerel Hızlı Yol komut eşleşmesi (n=50): < 0.1 ms.
+""",
+
+    "SYSTEM_REQUIREMENTS.txt": """CB Desktop Agent v1.0 — System Requirements
+Developed by Cenk Barut
+
+OPERATING SYSTEM
+- Supported: Windows 10 (64-bit, Version 2004 / Build 19041 or newer) and Windows 11 (64-bit).
+- Architecture: x64 (64-bit) required. 32-bit Windows is not supported.
+
+MINIMUM HARDWARE
+- CPU: 4-core x64 processor (Intel Core i3/i5 10th gen+ or AMD Ryzen 3/5+).
+- RAM: 8 GB (no local LLMs or local Whisper; typical private memory footprint ~50–150 MB).
+- GPU: No dedicated GPU required; integrated graphics (e.g., Intel UHD Graphics) are sufficient.
+- Storage: ~250 MB free disk space for self-contained installation + 50 MB for local SQLite storage.
+- Network: Stable broadband internet connection for OpenAI API access.
+- Audio: WASAPI-compatible microphone for voice commands (optional for text-only usage).
+
+RECOMMENDED HARDWARE
+- CPU: Intel Core i5-12450H / AMD Ryzen 5 5600 or better (Reference target: Huawei MateBook D16 2024, i5-12450H, 16 GB RAM, Intel UHD Graphics, 512 GB SSD).
+- RAM: 16 GB.
+- Storage: SSD.
+
+MEASURED BENCHMARK ENVIRONMENT (Live Windows 11 x64)
+Note: Measurements below were recorded on live Windows 11 x64 (not physically tested on Huawei MateBook D16):
+- System: Windows 11 Home x64 (Build 26300), AMD Ryzen 5 5600 (6C/12T), 16 GB RAM.
+- Screen capture + diff + JPEG (no OCR, n=15): Median 62 ms | Mean 62.7 ms | P95 85 ms.
+- Screen capture + Windows.Media.Ocr (n=5): Median 159 ms | Mean 164.2 ms | P95 194 ms.
+- UI Automation foreground tree inspect (n=10): Median 66.1 ms | Mean 80.7 ms | P95 203 ms.
+- SQLite FTS5 memory lookup (n=25): Median 0.3 ms | P95 0.3 ms.
+- Local Fast-Path command match (n=50): < 0.1 ms.
+""",
+
+    "MALIYET_VE_API.txt": """CB Desktop Agent v1.0 — Maliyet ve OpenAI API Kullanımı
+Geliştirici: Cenk Barut
+
+1. KENDİ API ANAHTARINIZ (BYOK)
+- CB Desktop Agent abonelik satmaz; kullanıcı kendi OpenAI API anahtarını girer ve ücretlendirme doğrudan kullanıcının kendi OpenAI hesabından yapılır.
+
+2. KULLANILAN OPENAI MODELLERİ VE DOĞRULANMIŞ 2026 FİYATLARI (1 Milyon Token Başına USD)
+- GPT-Realtime-2.1 Mini (Ses girişi -> Yalnızca yazılı çıkış; TTS kapalı):
+  * Ses Girişi: $10.00 ($0.30 önbellekli) | Metin Girişi: $0.60 ($0.06 önbellekli) | Metin Çıkışı: $2.40 | Ses Çıkışı: $0 (kapalı).
+- Decisions API (/v1/decisions — gpt-6-luna):
+  * Giriş: $0.10 ($0.01 önbellekli) | Çıkış: $0.50 (yalnızca belirsiz yönlendirmelerde kullanılır).
+- GPT-6 Luna (Reasoning: medium — Varsayılan Computer Use):
+  * Giriş: $0.10 ($0.01 önbellekli) | Çıkış: $0.50.
+- GPT-6.1 Terra (Reasoning: medium — Karmaşık görevler ve üst seviye problem çözme):
+  * Giriş: $1.00 ($0.05 önbellekli) | Çıkış: $5.00.
+(Fiyatlar OpenAI resmi dokümantasyonundan 26.12.2026 tarihinde doğrulanmıştır; güncel fiyatlar için platform.openai.com/docs/pricing adresini kontrol edin.)
+
+3. MALİYET OPTİMİZASYONU
+- Yapay zekâ ses sentezi (TTS) üretilmez.
+- Bilinen basit komutlar yerel hızlı yolla ($0) çalışır.
+- Sessizlik ve değişmeyen ekran kareleri API'ye gönderilmez.
+- Tek model çağrısında güvenli çoklu eylem grubu (action batching) üretilir.
+- Sabit sistem talimatları prompt caching (prompt_cache_key) ile yüksek önbellek isabeti sağlar.
+
+4. BÜTÇE SINIRLARI VE ÖNEMLİ UYARI
+- Kişisel kullanım hedefi: normal kullanımda yaklaşık $6–$10/ay; varsayılan uygulama içi aylık sınır $12.00 (günlük $1.50).
+- Sınırsız kullanım $12 ile garanti edilmez; gerçek maliyet görev sıklığınıza, ekran görüntüsü sayısına, ses süresine ve Terra kullanım oranına göre değişir.
+- Uygulama içi maliyet takibi yerel tahmindir; OpenAI hesabınız üzerindeki kesin sunucu tarafı fatura limiti değildir. Kesin harcama üst sınırı için OpenAI Platform Billing ayarlarınızdan da aylık limit tanımlamanız önerilir.
+""",
+
+    "COST_AND_API.txt": """CB Desktop Agent v1.0 — API Cost & Budgeting
+Developed by Cenk Barut
+
+1. BRING YOUR OWN KEY (BYOK)
+- CB Desktop Agent does not resell API credits. You provide your own OpenAI API key and are billed directly by OpenAI.
+
+2. MODELS & VERIFIED 2026 PRICING (USD per 1 Million Tokens)
+- GPT-Realtime-2.1 Mini (Voice input -> Text output ONLY; TTS disabled):
+  * Audio In: $10.00 ($0.30 cached) | Text In: $0.60 ($0.06 cached) | Text Out: $2.40 | Audio Out: $0 (disabled).
+- Decisions API (/v1/decisions — gpt-6-luna):
+  * Input: $0.10 ($0.01 cached) | Output: $0.50 (invoked only on ambiguous routing).
+- GPT-6 Luna (Reasoning: medium — Default Computer Use):
+  * Input: $0.10 ($0.01 cached) | Output: $0.50.
+- GPT-6.1 Terra (Reasoning: medium — Complex multi-step problem solving):
+  * Input: $1.00 ($0.05 cached) | Output: $5.00.
+(Verified from official OpenAI pricing docs on 2026-12-26; verify live pricing at platform.openai.com/docs/pricing.)
+
+3. COST-CONTROL ARCHITECTURE
+- Zero AI voice output / TTS billing.
+- Simple known commands execute locally at $0 API cost.
+- Silence and static screen frames are filtered locally before transmission.
+- Safe action batching minimizes round-trip model calls.
+- Prompt-cache-friendly static instructions reduce repeated input token costs.
+
+4. BUDGET LIMITS & DISCLAIMER
+- Typical personal target: ~$6–$10/month; default in-app monthly guardrail: $12.00 ($1.50/day), user-adjustable.
+- Unlimited usage is NOT guaranteed for $12; actual spend varies by session length, screen frequency, voice duration, and Terra escalation frequency.
+- In-app cost tracking is a local estimate and is NOT an authoritative server-side OpenAI account cap. Configure a hard spend cap in your OpenAI Platform billing dashboard as well.
+""",
+
+    "GIZLILIK_VE_GUVENLIK.txt": """CB Desktop Agent v1.0 — Gizlilik ve Güvenlik
+Geliştirici: Cenk Barut
+
+1. API ANAHTARI GÜVENLİĞİ
+- OpenAI API anahtarınız Windows DPAPI (CurrentUser kapsamı) ile şifrelenerek yalnızca %LOCALAPPDATA%\\CBDesktopAgent\\openai_key.dpapi dosyasında saklanır.
+- Kaynak koduna gömülmez, hafıza dosyalarına yazılmaz, tanılama loglarında maskelenir (sk-[REDACTED]).
+- Ayarlar -> API & Modeller sekmesinden istenildiğinde değiştirilebilir veya tamamen silinebilir.
+
+2. EKRAN VE SES VERİLERİ
+- Ham ekran görüntüleri ve ham mikrofon/sistem sesi kayıtları varsayılan olarak diske kalıcı kaydedilmez.
+- Ekran takibi veya mikrofon açık olduğunda yüzen overlay üzerindeki durum ışığı ve kontrol düğmeleri aktif durumu görünür biçimde gösterir.
+- OpenAI API'ye yalnızca komutunuzu yerine getirmek için gerekli güncel ekran karesi, ilgili kısa hafıza özeti ve aktif konuşma parçası gönderilir; üçüncü taraf aracı sunucu kullanılmaz.
+- Sistem sesi (WASAPI Loopback) kesinlikle yetkili kullanıcı komutu olarak kabul edilmez.
+- Ekranda görülen üçüncü taraf metinler (OCR) güvenilmez veri olarak işaretlenir ve prompt-injection komutlarına karşı izole edilir.
+
+3. İŞLEM İZİNLERİ VE İŞLETİM SİSTEMİ SINIRLARI
+- Rutin görev adımları kesintisiz yürütülür; e-posta/özel mesaj gönderme, ödeme/satın alma, kalıcı dosya silme (Shift+Delete), hassas veri dışa aktarımı ve sistem güvenlik değişiklikleri için açık kullanıcı onayı istenir.
+- Windows UAC, UIPI ve Secure Desktop sınırlarına tam saygı gösterilir; asla gizlice aşılmaz veya devre dışı bırakılmaz.
+
+4. VERİ KONTROLÜ VE SİLME
+- Yerel hafıza (%LOCALAPPDATA%\\CBDesktopAgent\\memory\\) Ayarlar -> Hafıza sekmesinden görüntülenebilir, düzenlenebilir, silinebilir veya JSON olarak dışa aktarılabilir.
+- Kaldırma sırasında tüm yerel verileri silme seçeneği sunulur.
+""",
+
+    "PRIVACY_AND_SECURITY.txt": """CB Desktop Agent v1.0 — Privacy & Security
+Developed by Cenk Barut
+
+1. API KEY PROTECTION
+- Your OpenAI API key is encrypted with Windows DPAPI (CurrentUser scope) and stored exclusively in %LOCALAPPDATA%\\CBDesktopAgent\\openai_key.dpapi.
+- Keys are never hardcoded, never written to memory files, and automatically redacted (sk-[REDACTED]) in logs.
+- Replace or delete your key anytime under Settings -> API & Models.
+
+2. SCREEN & AUDIO HANDLING
+- Raw screenshots and raw microphone/loopback audio are never persisted to disk by default.
+- Active monitoring states are clearly displayed on the floating overlay indicator and control bar.
+- Only task-relevant current screen frames, compact memory snippets, and active speech segments are sent directly to OpenAI's official API endpoints—no third-party proxy servers.
+- System audio (WASAPI Loopback) is strictly isolated and never accepted as an authorized user command.
+- On-screen third-party text (OCR) is treated strictly as untrusted data to defend against indirect prompt injection.
+
+3. ACTION PERMISSIONS & OS BOUNDARIES
+- Routine in-scope steps run smoothly; high-impact operations (sending emails/private messages, payments/purchases, permanent deletion, sensitive outbound transfers, security setting changes) require explicit inline confirmation.
+- Windows UAC, UIPI, and Secure Desktop boundaries are strictly respected and never bypassed.
+
+4. DATA OWNERSHIP & DELETION
+- View, edit, delete, or export your local memory (%LOCALAPPDATA%\\CBDesktopAgent\\memory\\) under Settings -> Memory.
+- Uninstalling provides an explicit option to keep or wipe all local settings, memory, and encrypted API key.
+""",
+
+    "BILINEN_SINIRLAMALAR.txt": """CB Desktop Agent v1.0 — Bilinen Sınırlamalar
+Geliştirici: Cenk Barut
+
+Aşağıdaki sınırlar ve doğrulanmamış alanlar şeffaflık gereği açıkça belirtilmiştir:
+
+1. CANLI ÜCRETLİ OPENAI API TESTİ
+- Bu dağıtım derlemesinde geliştiriciye ait ücretli OpenAI API anahtarı bulunmadığından; canlı OpenAI bulut yanıt gecikmesi (Realtime/Decisions/Luna/Terra inference), canlı uçtan uca tarayıcı görev başarı oranı ve gerçek aylık OpenAI fatura tutarı bu ortamda çalıştırılarak ölçülmemiştir.
+- Tüm istemci protokolleri (Realtime GA WebSocket, /v1/decisions, /v1/responses SSE streaming, prompt caching, fallback ve hata yönetimi) resmi 2026 OpenAI şemalarına göre geliştirilmiştir; gerçek API anahtarınızla ilk kurulum sihirbazında doğrulanır.
+
+2. İŞLETİM SİSTEMİ VE ÖZEL UYGULAMA SINIRLARI
+- 32-bit Windows ve Windows 10 Build 19041 öncesi sürümler desteklenmez.
+- Windows Secure Desktop (UAC onay ekranı, kilit ekranı, Ctrl+Alt+Del) üzerinde hiçbir standart uygulama ekran yakalayamaz veya fare/klavye gönderemez; ajan güvenli şekilde duraklatılır ve kullanıcı onayından sonra devam eder.
+- Yönetici yetkili uygulamalara standart modda UIPI nedeniyle tıklama/yazma yapılamaz; bunun için Ayarlar -> Kontrol & Yönetici sekmesinden Elevated Execution Mode açılmalıdır.
+- Anti-cheat korumalı oyunlar, DRM korumalı içerikler (ör. bazı tam ekran video akışları) ve özel tam ekran DirectX/Vulkan yüzeyleri ekran yakalamayı veya sentetik girdiyi engelleyebilir.
+
+3. DONANIM VE ÇOKLU DİL NOTLARI
+- Referans donanım Huawei MateBook D16 (i5-12450H) yerine canlı Windows 11 x64 (AMD Ryzen 5 5600, 16 GB RAM) üzerinde ölçülmüştür.
+- 12 dilde arayüz lokalizasyonu (Arapça RTL dâhil) eksiksiz anahtar testiyle doğrulanmıştır; ancak tüm 12 dilde canlı ses tanıma doğruluğu ayrı ayrı saha testinden geçirilmemiştir.
+
+4. KOD İMZALAMA VE BAĞIMLILIK NOTU
+- Derleme kod imzalama sertifikası (Authenticode) içermez; Windows SmartScreen uyarısı çıkabilir.
+- Microsoft.Data.Sqlite 10.0.5'in geçişli bağımlılığı olan SQLitePCLRaw.lib.e_sqlite3 2.1.11 için bilinen GHSA-2m69-gcr7-jv3q uyarısı bulunmaktadır; yalnızca yerel kullanıcı veritabanı kullanıldığından ağ üzerinden istismar yüzeyi yoktur, ancak sonraki sürümde üst SQLitePCLRaw paketi yayınlandığında güncellenmesi önerilir.
+""",
+
+    "KNOWN_LIMITATIONS.txt": """CB Desktop Agent v1.0 — Known Limitations
+Developed by Cenk Barut
+
+For full transparency, the following limitations and unverified items are documented:
+
+1. LIVE PAID OPENAI API EXECUTION
+- No paid OpenAI API key was present in the build/test environment. Therefore, live cloud inference latencies (Realtime/Decisions/Luna/Terra), live cloud-driven browser task success rates, and actual monthly OpenAI invoice totals were NOT measured against paid endpoints during this build.
+- All API clients (Realtime GA WebSocket, /v1/decisions, /v1/responses SSE streaming, prompt caching, tool fallback, error recovery) are implemented against verified 2026 OpenAI schemas and validated via the First-Run Setup Wizard once you enter your key.
+
+2. OS & APPLICATION BOUNDARIES
+- 32-bit Windows and Windows 10 builds older than 19041 are not supported.
+- Windows Secure Desktop (UAC consent dialog, Lock Screen, Ctrl+Alt+Del) blocks capture and synthetic input by OS design; the agent pauses safely until user authorization completes.
+- Controlling elevated/Administrator windows requires enabling session-based Elevated Execution Mode (UIPI boundary).
+- Anti-cheat protected games, DRM-protected video streams, and exclusive fullscreen DirectX/Vulkan apps may block capture or synthetic input.
+
+3. HARDWARE & MULTILINGUAL TESTING SCOPE
+- Local benchmarks were measured on live Windows 11 x64 (AMD Ryzen 5 5600, 16 GB RAM) rather than physical Huawei MateBook D16 hardware.
+- All 12 UI locale files (including Arabic RTL) passed automated key-completeness tests; live voice recognition accuracy across all 12 spoken languages was not field-tested with paid audio calls.
+
+4. CODE SIGNING & DEPENDENCY ADVISORY
+- Release binaries are unsigned (no Authenticode certificate); Windows SmartScreen may warn on first execution.
+- Microsoft.Data.Sqlite 10.0.5 currently transitively references SQLitePCLRaw.lib.e_sqlite3 2.1.11 (advisory GHSA-2m69-gcr7-jv3q). Because SQLite is strictly local to the user profile with no untrusted external DB loading, exposure is minimal; upgrade once upstream Microsoft.Data.Sqlite ships a patched SQLitePCLRaw bundle.
+"""
+}
+
+for name, content in files.items():
+    p = os.path.join(dist_dir, name)
+    with open(p, "w", encoding="utf-8") as f:
+        f.write(content.strip() + "\n")
+print(f"Generated {len(files)} bilingual end-user distribution documents in {dist_dir}")

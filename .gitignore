@@ -1,0 +1,69 @@
+# Build results
+bin/
+obj/
+out/
+dist/
+publish/
+[Dd]ebug/
+[Rr]elease/
+x64/
+x86/
+[Aa][Rr][Mm]/
+[Aa][Rr][Mm]64/
+bld/
+[Bb]in/
+[Oo]bj/
+[Ll]og/
+[Ll]ogs/
+
+# Visual Studio / IDE / Editor
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+*.DotSettings.user
+*.swp
+*.swo
+*~
+
+# Test results & coverage
+TestResults/
+*.trx
+*.coverage
+*.coveragexml
+
+# Secrets, keys, local databases & runtime logs (NEVER commit!)
+*.dpapi
+*.env
+.env.*
+*.key
+*.pem
+*.pfx
+*.p12
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+diagnostics.log
+settings.json
+
+# Installer / binary artifacts
+*.exe
+*.msi
+*.dll
+*.pdb
+*.nupkg
+*.snupkg
+*.zip
+*.7z
+
+# Windows / OS clutter
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+.DS_Store

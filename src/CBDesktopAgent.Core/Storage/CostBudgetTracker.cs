@@ -1,0 +1,270 @@
+using CBDesktopAgent.Core.Models;
+using CBDesktopAgent.Core.OpenAI;
+using Microsoft.Data.Sqlite;
+
+namespace CBDesktopAgent.Core.Storage;
+
+/// <summary>
+/// Tracks per-model API usage (input, output, reasoning, audio, image, cache read/write)
+/// and enforces user-configurable daily & monthly USD budget limits.
+/// </summary>
+public sealed class CostBudgetTracker : IDisposable
+{
+    private readonly string _dbPath;
+    private readonly AppSettings _settings;
+    private readonly object _lock = new();
+    private decimal _inFlightEstimatedUsd;
+
+    public event Action<BudgetSnapshot>? BudgetUpdated;
+    public event Action<string>? BudgetWarningRaised;
+
+    public CostBudgetTracker(AppSettings settings, string? rootDir = null)
+    {
+        _settings = settings;
+        var dir = rootDir ?? AppSettings.GetAppDataRoot();
+        Directory.CreateDirectory(dir);
+        _dbPath = Path.Combine(dir, "usage_budget.db");
+        InitializeDatabase();
+    }
+
+    private void InitializeDatabase()
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            CREATE TABLE IF NOT EXISTS api_usage (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp_utc TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                endpoint TEXT NOT NULL,
+                task_id TEXT NOT NULL,
+                input_tokens INTEGER NOT NULL,
+                cached_input_tokens INTEGER NOT NULL,
+                cache_write_tokens INTEGER NOT NULL,
+                output_tokens INTEGER NOT NULL,
+                reasoning_tokens INTEGER NOT NULL,
+                audio_input_tokens INTEGER NOT NULL,
+                audio_cached_tokens INTEGER NOT NULL,
+                image_input_tokens INTEGER NOT NULL,
+                estimated_cost_usd REAL NOT NULL,
+                latency_ms INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_usage_ts ON api_usage(timestamp_utc);
+            CREATE INDEX IF NOT EXISTS idx_usage_model ON api_usage(model_id);
+            """;
+        cmd.ExecuteNonQuery();
+    }
+
+    public bool CanSpend(decimal estimatedNewRequestUsd, out string? reason)
+    {
+        var snap = GetBudgetSnapshot();
+        if (!_settings.PausePaidTasksWhenBudgetExceeded)
+        {
+            reason = null;
+            return true;
+        }
+
+        decimal projectedMonth = snap.MonthCostUsd + _inFlightEstimatedUsd + estimatedNewRequestUsd;
+        decimal projectedDay = snap.TodayCostUsd + _inFlightEstimatedUsd + estimatedNewRequestUsd;
+
+        if (_settings.MonthlyBudgetUsd > 0 && projectedMonth > _settings.MonthlyBudgetUsd)
+        {
+            reason = $"Monthly budget limit (${_settings.MonthlyBudgetUsd:F2}) reached (current: ${snap.MonthCostUsd:F3}). Update budget in Settings to continue paid API tasks.";
+            return false;
+        }
+        if (_settings.DailyBudgetUsd > 0 && projectedDay > _settings.DailyBudgetUsd)
+        {
+            reason = $"Daily budget limit (${_settings.DailyBudgetUsd:F2}) reached (today: ${snap.TodayCostUsd:F3}). Update budget in Settings to continue paid API tasks.";
+            return false;
+        }
+
+        reason = null;
+        return true;
+    }
+
+    public IDisposable? TryReserve(decimal estimate, out string? reason)
+    {
+        lock (_lock)
+            return CanSpend(estimate, out reason) ? ReserveInFlight(estimate) : null;
+    }
+
+    private IDisposable ReserveInFlight(decimal estimatedUsd)
+    {
+        lock (_lock) _inFlightEstimatedUsd += Math.Max(0m, estimatedUsd);
+        return new ReleaseScope(() =>
+        {
+            lock (_lock) _inFlightEstimatedUsd = Math.Max(0m, _inFlightEstimatedUsd - Math.Max(0m, estimatedUsd));
+        });
+    }
+
+    public UsageRecord RecordUsage(UsageRecord record)
+    {
+        if (record.EstimatedCostUsd <= 0)
+            record.EstimatedCostUsd = OpenAiPricingCatalog.EstimateCostUsd(record);
+
+        lock (_lock)
+        {
+            using var conn = OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO api_usage (
+                    timestamp_utc, model_id, endpoint, task_id,
+                    input_tokens, cached_input_tokens, cache_write_tokens,
+                    output_tokens, reasoning_tokens, audio_input_tokens,
+                    audio_cached_tokens, image_input_tokens, estimated_cost_usd, latency_ms)
+                VALUES (
+                    $ts, $model, $ep, $task,
+                    $inTok, $cRead, $cWrite,
+                    $outTok, $reas, $audIn,
+                    $audCached, $imgIn, $cost, $lat);
+                SELECT last_insert_rowid();
+                """;
+            cmd.Parameters.AddWithValue("$ts", record.Timestamp.ToUniversalTime().ToString("O"));
+            cmd.Parameters.AddWithValue("$model", record.ModelId);
+            cmd.Parameters.AddWithValue("$ep", record.Endpoint);
+            cmd.Parameters.AddWithValue("$task", record.TaskId);
+            cmd.Parameters.AddWithValue("$inTok", record.InputTokens);
+            cmd.Parameters.AddWithValue("$cRead", record.CachedInputTokens);
+            cmd.Parameters.AddWithValue("$cWrite", record.CacheWriteTokens);
+            cmd.Parameters.AddWithValue("$outTok", record.OutputTokens);
+            cmd.Parameters.AddWithValue("$reas", record.ReasoningTokens);
+            cmd.Parameters.AddWithValue("$audIn", record.AudioInputTokens);
+            cmd.Parameters.AddWithValue("$audCached", record.AudioCachedTokens);
+            cmd.Parameters.AddWithValue("$imgIn", record.ImageInputTokens);
+            cmd.Parameters.AddWithValue("$cost", (double)record.EstimatedCostUsd);
+            cmd.Parameters.AddWithValue("$lat", record.LatencyMs);
+            record.Id = (long)(cmd.ExecuteScalar() ?? 0L);
+        }
+
+        var snap = GetBudgetSnapshot();
+        BudgetUpdated?.Invoke(snap);
+        if (snap.IsOverLimit)
+            BudgetWarningRaised?.Invoke($"API budget limit reached (${snap.MonthCostUsd:F3} / ${_settings.MonthlyBudgetUsd:F2}).");
+        else if (snap.IsNearLimit)
+            BudgetWarningRaised?.Invoke($"Approaching API budget limit (${snap.MonthCostUsd:F3} / ${_settings.MonthlyBudgetUsd:F2}).");
+
+        return record;
+    }
+
+    public BudgetSnapshot GetBudgetSnapshot()
+    {
+        var nowUtc = DateTimeOffset.UtcNow;
+        string dayStart = new DateTimeOffset(nowUtc.Year, nowUtc.Month, nowUtc.Day, 0, 0, 0, TimeSpan.Zero).ToString("O");
+        string monthStart = new DateTimeOffset(nowUtc.Year, nowUtc.Month, 1, 0, 0, 0, TimeSpan.Zero).ToString("O");
+
+        decimal todayCost = 0m;
+        decimal monthCost = 0m;
+        long totalIn = 0;
+        long totalCached = 0;
+        var costByModel = new Dictionary<string, decimal>(StringComparer.OrdinalIgnoreCase);
+        var reqByModel = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+
+        lock (_lock)
+        {
+            using var conn = OpenConnection();
+            using (var cmd = conn.CreateCommand())
+            {
+                cmd.CommandText = "SELECT COALESCE(SUM(estimated_cost_usd), 0) FROM api_usage WHERE timestamp_utc >= $day";
+                cmd.Parameters.AddWithValue("$day", dayStart);
+                todayCost = Convert.ToDecimal(cmd.ExecuteScalar() ?? 0.0);
+            }
+
+            using (var cmd = conn.CreateCommand())
+            {
+                cmd.CommandText = """
+                    SELECT model_id, COUNT(*), COALESCE(SUM(estimated_cost_usd), 0),
+                           COALESCE(SUM(input_tokens), 0), COALESCE(SUM(cached_input_tokens), 0)
+                    FROM api_usage
+                    WHERE timestamp_utc >= $month
+                    GROUP BY model_id
+                    """;
+                cmd.Parameters.AddWithValue("$month", monthStart);
+                using var reader = cmd.ExecuteReader();
+                while (reader.Read())
+                {
+                    var m = reader.GetString(0);
+                    var cnt = reader.GetInt64(1);
+                    var c = Convert.ToDecimal(reader.GetDouble(2));
+                    totalIn += reader.GetInt64(3);
+                    totalCached += reader.GetInt64(4);
+                    monthCost += c;
+                    costByModel[m] = c;
+                    reqByModel[m] = cnt;
+                }
+            }
+        }
+
+        double cacheRate = totalIn > 0 ? (double)totalCached / totalIn : 0.0;
+        bool nearMonthly = _settings.MonthlyBudgetUsd > 0 && monthCost >= _settings.MonthlyBudgetUsd * (decimal)_settings.BudgetWarningRatio;
+        bool nearDaily = _settings.DailyBudgetUsd > 0 && todayCost >= _settings.DailyBudgetUsd * (decimal)_settings.BudgetWarningRatio;
+        bool overMonthly = _settings.MonthlyBudgetUsd > 0 && monthCost >= _settings.MonthlyBudgetUsd;
+        bool overDaily = _settings.DailyBudgetUsd > 0 && todayCost >= _settings.DailyBudgetUsd;
+
+        return new BudgetSnapshot
+        {
+            TodayCostUsd = todayCost,
+            MonthCostUsd = monthCost,
+            DailyLimitUsd = _settings.DailyBudgetUsd,
+            MonthlyLimitUsd = _settings.MonthlyBudgetUsd,
+            IsNearLimit = nearMonthly || nearDaily,
+            IsOverLimit = overMonthly || overDaily,
+            CacheHitRate = Math.Round(cacheRate, 4),
+            CostByModelMonth = costByModel,
+            RequestsByModelMonth = reqByModel
+        };
+    }
+
+    public List<UsageRecord> GetRecentUsage(int limit = 100)
+    {
+        var list = new List<UsageRecord>();
+        lock (_lock)
+        {
+            using var conn = OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT * FROM api_usage ORDER BY id DESC LIMIT $lim";
+            cmd.Parameters.AddWithValue("$lim", limit);
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                list.Add(new UsageRecord
+                {
+                    Id = r.GetInt64(0),
+                    Timestamp = DateTimeOffset.Parse(r.GetString(1)),
+                    ModelId = r.GetString(2),
+                    Endpoint = r.GetString(3),
+                    TaskId = r.GetString(4),
+                    InputTokens = r.GetInt64(5),
+                    CachedInputTokens = r.GetInt64(6),
+                    CacheWriteTokens = r.GetInt64(7),
+                    OutputTokens = r.GetInt64(8),
+                    ReasoningTokens = r.GetInt64(9),
+                    AudioInputTokens = r.GetInt64(10),
+                    AudioCachedTokens = r.GetInt64(11),
+                    ImageInputTokens = r.GetInt64(12),
+                    EstimatedCostUsd = Convert.ToDecimal(r.GetDouble(13)),
+                    LatencyMs = r.GetInt64(14)
+                });
+            }
+        }
+        return list;
+    }
+
+    private SqliteConnection OpenConnection()
+    {
+        var conn = new SqliteConnection($"Data Source={_dbPath}");
+        conn.Open();
+        return conn;
+    }
+
+    public void Dispose() { }
+
+    private sealed class ReleaseScope(Action onDispose) : IDisposable
+    {
+        private int _done;
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _done, 1) == 0)
+                onDispose();
+        }
+    }
+}

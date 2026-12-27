@@ -1,0 +1,906 @@
+using System.Diagnostics;
+using System.Net.Http;
+using System.Net.Http.Headers;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using CBDesktopAgent.Core.Models;
+using CBDesktopAgent.Core.Security;
+using CBDesktopAgent.Core.Storage;
+
+namespace CBDesktopAgent.Core.OpenAI;
+
+public sealed record ToolCallOutputItem(string CallId, string Output, bool Native = false);
+
+public sealed class ResponsesTurnResult
+{
+    public bool Success { get; init; }
+    public string ResponseId { get; init; } = string.Empty;
+    public string AssistantText { get; init; } = string.Empty;
+    public List<DesktopAction> PlannedActions { get; init; } = new();
+    public List<string> ToolCallIds { get; init; } = new();
+    public bool TaskCompleted { get; init; }
+    public string? CompletionSummary { get; init; }
+    public HashSet<string> NativeIds { get; init; } = new();
+    public bool RequestEscalationToTerra { get; init; }
+    public string? EscalationReason { get; init; }
+    public (int X, int Y, int W, int H)? RequestedCropRegion { get; init; }
+    public List<(string Topic, string Content, string Keywords)> MemorySaves { get; init; } = new();
+    public UsageRecord? Usage { get; init; }
+    public long FirstTokenMs { get; init; }
+    public long TotalLatencyMs { get; init; }
+    public string? ErrorMessage { get; init; }
+    public int HttpStatusCode { get; init; }
+}
+
+/// <summary>
+/// Streaming OpenAI Responses API (/v1/responses) client for GPT-6 Luna (medium) and GPT-6.1 Terra (medium).
+/// - Properly pairs function_call_output items for every prior call_id when chaining with previous_response_id!
+/// - Enforces reasoning: { effort: "medium" } per product doctrine.
+/// - Prompt-cache friendly static instructions + prompt_cache_key.
+/// - Parses nested SSE error messages accurately (never masks real errors).
+/// </summary>
+public sealed class ResponsesClient
+{
+    private readonly HttpClient _http;
+    private readonly AppSettings _settings;
+    private readonly DpapiSecretStore _secrets;
+    private readonly CostBudgetTracker _budget;
+
+    private static readonly JsonSerializerOptions JsonOpts = new()
+    {
+        PropertyNameCaseInsensitive = true,
+        NumberHandling = System.Text.Json.Serialization.JsonNumberHandling.AllowReadingFromString,
+        Converters = { new RoundingNullableIntConverter() }
+    };
+
+    /// <summary>
+    /// Safely rounds floating-point coordinates/timings (e.g. 953.5 or 500.0 emitted in low-reasoning Turbo mode)
+    /// into int? instead of crashing with JsonException ("Invalid tool response.").
+    /// </summary>
+    private sealed class RoundingNullableIntConverter : System.Text.Json.Serialization.JsonConverter<int?>
+    {
+        public override int? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+        {
+            if (reader.TokenType == JsonTokenType.Null) return null;
+            if (reader.TokenType == JsonTokenType.Number)
+            {
+                if (reader.TryGetInt32(out int i)) return i;
+                if (reader.TryGetDouble(out double d) && !double.IsNaN(d) && !double.IsInfinity(d))
+                    return (int)Math.Round(d);
+            }
+            if (reader.TokenType == JsonTokenType.String)
+            {
+                var s = reader.GetString()?.Trim();
+                if (string.IsNullOrEmpty(s)) return null;
+                if (double.TryParse(s, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double d))
+                    return (int)Math.Round(d);
+            }
+            throw new JsonException($"Invalid integer token: {reader.TokenType}");
+        }
+
+        public override void Write(Utf8JsonWriter writer, int? value, JsonSerializerOptions options)
+        {
+            if (value.HasValue) writer.WriteNumberValue(value.Value);
+            else writer.WriteNullValue();
+        }
+    }
+
+    public ResponsesClient(HttpClient http, AppSettings settings, DpapiSecretStore secrets, CostBudgetTracker budget)
+    {
+        _http = http;
+        _settings = settings;
+        _secrets = secrets;
+        _budget = budget;
+    }
+
+    public async Task<ResponsesTurnResult> RunTurnAsync(
+        string modelId,
+        string systemInstructions,
+        string userContextMessage,
+        ScreenSnapshot? screenshot,
+        bool includeComputerTools,
+        string taskId,
+        string? previousResponseId,
+        IReadOnlyList<ToolCallOutputItem>? priorToolOutputs,
+        Action<string>? onTextDelta,
+        CancellationToken ct,
+        string? reasoningEffortOverride = null,
+        int maxActionsPerTurn = 6,
+        string? imageDetailOverride = null)
+    {
+        var apiKey = _secrets.LoadApiKey();
+        if (string.IsNullOrWhiteSpace(apiKey))
+            return new ResponsesTurnResult { Success = false, ErrorMessage = "OpenAI API key is not configured." };
+
+        decimal estimatedReserve = modelId.Contains("terra", StringComparison.OrdinalIgnoreCase) ? 0.015m : 0.002m;
+        using var reservation = _budget.TryReserve(estimatedReserve, out var budgetErr);
+        if (reservation == null)
+            return new ResponsesTurnResult { Success = false, ErrorMessage = budgetErr };
+
+
+        if (!_settings.ScreenTrackingEnabled) screenshot = null;
+        bool tryNative = includeComputerTools && _settings.PreferNativeComputerTool &&
+                         modelId.Contains("terra", StringComparison.OrdinalIgnoreCase);
+
+        var result = await ExecuteStreamingRequestAsync(
+            apiKey, modelId, systemInstructions, userContextMessage, screenshot,
+            includeComputerTools, tryNative, taskId, previousResponseId, priorToolOutputs, onTextDelta, ct,
+            reasoningEffortOverride, maxActionsPerTurn, imageDetailOverride).ConfigureAwait(false);
+
+        // Automatic fallback if native computer_use_preview tool is rejected
+        if (!result.Success && includeComputerTools && tryNative && result.HttpStatusCode is 400 or 404 &&
+            (result.ErrorMessage?.Contains("computer", StringComparison.OrdinalIgnoreCase) ?? false))
+        {
+            result = await ExecuteStreamingRequestAsync(
+                apiKey, modelId, systemInstructions, userContextMessage, screenshot,
+                includeComputerTools, tryNativeComputerTool: false, taskId, previousResponseId, priorToolOutputs, onTextDelta, ct,
+                reasoningEffortOverride, maxActionsPerTurn, imageDetailOverride).ConfigureAwait(false);
+        }
+
+        return result;
+    }
+
+    private async Task<ResponsesTurnResult> ExecuteStreamingRequestAsync(
+        string apiKey,
+        string modelId,
+        string systemInstructions,
+        string userContextMessage,
+        ScreenSnapshot? screenshot,
+        bool includeComputerTools,
+        bool tryNativeComputerTool,
+        string taskId,
+        string? previousResponseId,
+        IReadOnlyList<ToolCallOutputItem>? priorToolOutputs,
+        Action<string>? onTextDelta,
+        CancellationToken ct,
+        string? reasoningEffortOverride = null,
+        int maxActionsPerTurn = 6,
+        string? imageDetailOverride = null)
+    {
+        var sw = Stopwatch.StartNew();
+        long firstTokenMs = 0;
+
+        var inputArr = new JsonArray();
+
+        // CRITICAL: When chaining previous_response_id after function_call(s), MUST supply function_call_output for every call_id!
+        if (!string.IsNullOrWhiteSpace(previousResponseId) && priorToolOutputs != null && priorToolOutputs.Count > 0)
+        {
+            foreach (var to in priorToolOutputs)
+            {
+                if (string.IsNullOrWhiteSpace(to.CallId)) continue;
+                if (to.Native)
+                {
+                    if (screenshot == null) return new() { ErrorMessage = "Missing computer output image." };
+                    inputArr.Add(new JsonObject
+                    {
+                        ["type"] = "computer_call_output", ["call_id"] = to.CallId,
+                        ["output"] = new JsonObject { ["type"] = "computer_screenshot",
+                            ["image_url"] = $"data:image/jpeg;base64,{Convert.ToBase64String(screenshot.JpegBytes)}" }
+                    });
+                }
+                else inputArr.Add(new JsonObject
+                {
+                    ["type"] = "function_call_output", ["call_id"] = to.CallId, ["output"] = to.Output
+                });
+            }
+        }
+
+        var contentArr = new JsonArray
+        {
+            new JsonObject { ["type"] = "input_text", ["text"] = userContextMessage }
+        };
+
+        if (screenshot != null && screenshot.JpegBytes.Length > 0 && priorToolOutputs?.Any(t => t.Native) != true)
+        {
+            var detail = !string.IsNullOrWhiteSpace(imageDetailOverride)
+                ? imageDetailOverride
+                : (includeComputerTools ? "high" : "auto");
+            contentArr.Add(new JsonObject
+            {
+                ["type"] = "input_image",
+                ["detail"] = detail,
+                ["image_url"] = $"data:image/jpeg;base64,{Convert.ToBase64String(screenshot.JpegBytes)}"
+            });
+        }
+
+        inputArr.Add(new JsonObject
+        {
+            ["role"] = "user",
+            ["content"] = contentArr
+        });
+
+        var effort = string.IsNullOrWhiteSpace(reasoningEffortOverride) ? _settings.ReasoningEffort : reasoningEffortOverride;
+        var payload = new JsonObject
+        {
+            ["model"] = modelId,
+            ["instructions"] = systemInstructions,
+            ["reasoning"] = new JsonObject { ["effort"] = effort },
+            ["stream"] = true,
+            ["prompt_cache_key"] = $"cb-desktop-agent-v1-{modelId}",
+            ["input"] = inputArr
+        };
+
+        if (!string.IsNullOrWhiteSpace(previousResponseId))
+            payload["previous_response_id"] = previousResponseId;
+
+        if (includeComputerTools)
+            payload["tools"] = BuildToolsSchema(screenshot, tryNativeComputerTool, maxActionsPerTurn);
+
+        int maxRetries = 2;
+        for (int attempt = 0; attempt <= maxRetries; attempt++)
+        {
+            try
+            {
+                using var req = new HttpRequestMessage(HttpMethod.Post, $"{_settings.OpenAiBaseUrl.TrimEnd('/')}/responses");
+                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
+                req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
+                req.Content = new StringContent(payload.ToJsonString(), Encoding.UTF8, "application/json");
+
+                using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+                if (!resp.IsSuccessStatusCode)
+                {
+                    var errBody = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+                    int code = (int)resp.StatusCode;
+
+                    if ((code == 429 || code >= 500) && attempt < maxRetries)
+                    {
+                        await Task.Delay(750 * (attempt + 1), ct).ConfigureAwait(false);
+                        continue;
+                    }
+
+                    sw.Stop();
+                    return new ResponsesTurnResult
+                    {
+                        Success = false,
+                        HttpStatusCode = code,
+                        TotalLatencyMs = sw.ElapsedMilliseconds,
+                        ErrorMessage = FormatFriendlyApiError(code, errBody)
+                    };
+                }
+
+                var textBuilder = new StringBuilder();
+                var actions = new List<DesktopAction>();
+                var toolCallIds = new List<string>();
+                var memorySaves = new List<(string Topic, string Content, string Keywords)>();
+                bool taskCompleted = false;
+                string? summary = null;
+                var nativeIds = new HashSet<string>();
+                var items = new Dictionary<string, JsonNode>();
+                bool escalateToTerra = false;
+                string? escalationReason = null;
+                (int X, int Y, int W, int H)? cropReq = null;
+                string responseId = string.Empty;
+                UsageRecord? usageRecord = null;
+
+                await using var stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+                using var reader = new StreamReader(stream, Encoding.UTF8);
+
+                string? line;
+                while ((line = await reader.ReadLineAsync(ct).ConfigureAwait(false)) != null)
+                {
+                    if (!line.StartsWith("data:", StringComparison.Ordinal))
+                        continue;
+
+                    var data = line["data:".Length..].Trim();
+                    if (string.IsNullOrEmpty(data) || data == "[DONE]")
+                        continue;
+
+                    JsonNode? evt;
+                    try { evt = JsonNode.Parse(data); } catch { continue; }
+                    if (evt == null) continue;
+
+                    string evtType = evt["type"]?.GetValue<string>() ?? string.Empty;
+
+                    if (evtType == "response.output_text.delta")
+                    {
+                        var delta = evt["delta"]?.GetValue<string>();
+                        if (!string.IsNullOrEmpty(delta))
+                        {
+                            if (firstTokenMs == 0) firstTokenMs = sw.ElapsedMilliseconds;
+                            textBuilder.Append(delta);
+                            onTextDelta?.Invoke(delta);
+                        }
+                    }
+                    else if (evtType == "response.output_item.done")
+                    {
+                        var item = evt["item"];
+                        if (item?["call_id"]?.GetValue<string>() is string id) items[id] = item;
+                    }
+                    else if (evtType == "response.completed")
+                    {
+                        var respNode = evt["response"];
+                        responseId = respNode?["id"]?.GetValue<string>() ?? responseId;
+
+                        if (respNode?["output"] is JsonArray outArr)
+                            foreach (var item in outArr)
+                                if (item?["call_id"]?.GetValue<string>() is string id) items[id] = item;
+
+                        if (respNode?["usage"] is JsonObject u)
+                        {
+                            usageRecord = _budget.RecordUsage(new UsageRecord
+                            {
+                                ModelId = modelId,
+                                Endpoint = "/v1/responses",
+                                TaskId = taskId,
+                                InputTokens = u["input_tokens"]?.GetValue<long>() ?? 0,
+                                CachedInputTokens = u["input_tokens_details"]?["cached_tokens"]?.GetValue<long>() ?? 0,
+                                CacheWriteTokens = u["input_tokens_details"]?["cache_write_tokens"]?.GetValue<long>() ?? 0,
+                                OutputTokens = u["output_tokens"]?.GetValue<long>() ?? 0,
+                                ReasoningTokens = u["output_tokens_details"]?["reasoning_tokens"]?.GetValue<long>() ?? 0,
+                                LatencyMs = sw.ElapsedMilliseconds
+                            });
+                        }
+                    }
+                    else if (evtType is "error" or "response.failed" or "response.incomplete")
+                    {
+                        var errMsg = evt["error"]?["message"]?.GetValue<string>()
+                                     ?? evt["response"]?["error"]?["message"]?.GetValue<string>()
+                                     ?? evt["message"]?.GetValue<string>()
+                                     ?? data;
+                        sw.Stop();
+                        return new ResponsesTurnResult
+                        {
+                            Success = false,
+                            TotalLatencyMs = sw.ElapsedMilliseconds,
+                            ErrorMessage = DpapiSecretStore.RedactSecrets(Truncate(errMsg, 320))
+                        };
+                    }
+                }
+
+                sw.Stop();
+                if (responseId.Length == 0) return new() { ErrorMessage = "Incomplete Responses stream." };
+                try
+                {
+                    foreach (var (id, item) in items)
+                    {
+                        if (item["type"]?.GetValue<string>() == "computer_call")
+                        {
+                            if (item["pending_safety_checks"] is JsonArray { Count: > 0 })
+                                return new() { ErrorMessage = "Computer safety check requires user review." };
+                            nativeIds.Add(id);
+                        }
+                        if (item["name"]?.GetValue<string>() == "mark_task_complete")
+                            summary = ParseJsonLenient(item["arguments"]!.GetValue<string>())?["summary"]?.GetValue<string>();
+                        ParseCompletedOutputItem(item, screenshot, actions, toolCallIds, memorySaves,
+                            ref taskCompleted, ref escalateToTerra, ref escalationReason, ref cropReq, maxActionsPerTurn);
+                    }
+                }
+                catch (Exception ex) when (ex is JsonException or InvalidOperationException or FormatException or ArgumentException)
+                {
+                    return new() { ErrorMessage = $"Invalid tool response ({Truncate(ex.Message, 140)})." };
+                }
+                // Resolve benign multi-tool combinations cleanly instead of failing the whole task:
+                // e.g. if model emits execute_desktop_actions + mark_task_complete in one turn, run actions first and verify on next turn!
+                if (actions.Count > 0)
+                {
+                    taskCompleted = false;
+                    summary = null;
+                    cropReq = null;
+                    escalateToTerra = false;
+                }
+                // In live multi-action mode (maxActionsPerTurn > 6), salvage all valid actions cleanly instead of crashing the turn
+                // over a single stray malformed sub-action; keep strict all-or-nothing validation when maxActionsPerTurn <= 6.
+                if (maxActionsPerTurn > 6 && actions.Count > 1 && actions.Any(a => !ValidAction(a)))
+                {
+                    var validOnly = actions.Where(ValidAction).Take(maxActionsPerTurn).ToList();
+                    if (validOnly.Count > 0)
+                    {
+                        actions.Clear();
+                        actions.AddRange(validOnly);
+                    }
+                }
+                if (actions.Count > maxActionsPerTurn || (!includeComputerTools && items.Count != 0) ||
+                    (actions.Count == 0 && items.Count > 1 && escalateToTerra && cropReq != null) ||
+                    actions.Any(a => !ValidAction(a)))
+                    return new() { ErrorMessage = "Conflicting or invalid tool calls." };
+                return new ResponsesTurnResult
+                {
+                    Success = true,
+                    ResponseId = responseId,
+                    AssistantText = textBuilder.ToString().Trim(),
+                    PlannedActions = actions,
+                    ToolCallIds = toolCallIds.Distinct().ToList(),
+                    TaskCompleted = taskCompleted && !string.IsNullOrWhiteSpace(summary),
+                    CompletionSummary = summary,
+                    NativeIds = nativeIds,
+                    RequestEscalationToTerra = escalateToTerra,
+                    EscalationReason = escalationReason,
+                    RequestedCropRegion = cropReq,
+                    MemorySaves = memorySaves,
+                    Usage = usageRecord,
+                    FirstTokenMs = firstTokenMs,
+                    TotalLatencyMs = sw.ElapsedMilliseconds,
+                    HttpStatusCode = 200
+                };
+            }
+            catch (OperationCanceledException)
+            {
+                sw.Stop();
+                return new ResponsesTurnResult { Success = false, TotalLatencyMs = sw.ElapsedMilliseconds, ErrorMessage = "Request cancelled." };
+            }
+            catch (Exception ex) when (ex is HttpRequestException or IOException && attempt < maxRetries)
+            {
+                await Task.Delay(600 * (attempt + 1), ct).ConfigureAwait(false);
+                if (attempt == maxRetries - 1)
+                {
+                    sw.Stop();
+                    return new ResponsesTurnResult
+                    {
+                        Success = false,
+                        TotalLatencyMs = sw.ElapsedMilliseconds,
+                        ErrorMessage = DpapiSecretStore.RedactSecrets(ex.Message)
+                    };
+                }
+            }
+        }
+
+        sw.Stop();
+        return new ResponsesTurnResult { Success = false, TotalLatencyMs = sw.ElapsedMilliseconds, ErrorMessage = "Failed after retries." };
+    }
+
+    internal static void ParseCompletedOutputItem(
+        JsonNode item,
+        ScreenSnapshot? screenshot,
+        List<DesktopAction> actions,
+        List<string> toolCallIds,
+        List<(string Topic, string Content, string Keywords)> memorySaves,
+        ref bool taskCompleted,
+        ref bool escalateToTerra,
+        ref string? escalationReason,
+        ref (int X, int Y, int W, int H)? cropReq,
+        int maxActionsPerTurn = 6)
+    {
+        var itemType = item["type"]?.GetValue<string>() ?? string.Empty;
+        var callId = item["call_id"]?.GetValue<string>();
+
+        if (itemType == "computer_call")
+        {
+            if (!string.IsNullOrWhiteSpace(callId)) toolCallIds.Add(callId);
+            var act = item["action"] ?? throw new JsonException();
+            if (act != null)
+            {
+                var mapped = MapNativeComputerAction(act, screenshot, callId) ?? throw new JsonException();
+                actions.Add(mapped);
+            }
+            return;
+        }
+
+        if (itemType != "function_call")
+            return;
+
+        if (!string.IsNullOrWhiteSpace(callId)) toolCallIds.Add(callId);
+
+        string fnName = item["name"]?.GetValue<string>() ?? string.Empty;
+        string argsJson = item["arguments"]?.GetValue<string>() ?? "{}";
+        {
+            var args = ParseJsonLenient(argsJson);
+            if (args == null) throw new JsonException();
+
+            if (fnName == "execute_desktop_actions" && args["actions"] is JsonArray arr)
+            {
+                if (arr.Count < 1) throw new JsonException("Empty actions array.");
+                // Strict cap for standard 6-action mode (preserves exact validation tests);
+                // in Turbo/Continuous mode (maxActionsPerTurn > 6), gracefully execute up to maxActionsPerTurn instead of crashing mid-game!
+                if (maxActionsPerTurn <= 6 && arr.Count > maxActionsPerTurn)
+                    throw new JsonException($"Too many actions ({arr.Count} > {maxActionsPerTurn}).");
+
+                int takeLimit = Math.Min(arr.Count, maxActionsPerTurn);
+                for (int idx = 0; idx < takeLimit; idx++)
+                {
+                    var aNode = arr[idx];
+                    if (aNode == null) continue;
+                    var a = JsonSerializer.Deserialize<DesktopAction>(aNode.ToJsonString(), JsonOpts);
+                    if (a != null)
+                    {
+                        // Support singular "key" property if LLM emitted {"type":"hotkey","key":"LEFT"} instead of "keys":["LEFT"]
+                        if ((a.Keys == null || a.Keys.Count == 0) && aNode["key"] != null)
+                        {
+                            var singleKeyStr = aNode["key"]?.ToString();
+                            if (!string.IsNullOrWhiteSpace(singleKeyStr))
+                                a.Keys = new List<string> { singleKeyStr.Trim() };
+                        }
+                        NormalizeActionFields(a);
+                        // UIA and keyboard actions must never inherit incidental visual coordinates.
+                        if (a.Type is not ("click" or "double_click" or "right_click" or "move" or "drag" or "scroll" or
+                            "continuous_scroll" or "window_move" or "window_resize"))
+                            a.X = a.Y = null;
+                        if (string.IsNullOrWhiteSpace(a.TargetAutomationId)) a.TargetAutomationId = null;
+                        if (string.IsNullOrWhiteSpace(a.TargetControlType)) a.TargetControlType = null;
+                        if (string.IsNullOrWhiteSpace(a.TargetName)) a.TargetName = null;
+                        a.CallId = callId;
+                        a.SourceImageWidth = screenshot?.Width;
+                        a.SourceImageHeight = screenshot?.Height;
+
+                        // If model put a sequence of non-modifier keys into one hotkey (e.g. ["LEFT","UP","LEFT","UP","LEFT","UP"] in Turbo game mode),
+                        // expand cleanly into sequential single-key actions instead of failing ValidAction!
+                        if (a.Type == "hotkey" && a.Keys is { Count: > 1 } seqKeys && !seqKeys.Any(IsModifierKeyName))
+                        {
+                            foreach (var singleKey in seqKeys)
+                            {
+                                if (actions.Count >= maxActionsPerTurn) break;
+                                actions.Add(new DesktopAction
+                                {
+                                    Type = "hotkey",
+                                    Keys = new List<string> { singleKey },
+                                    CallId = callId,
+                                    Description = a.Description
+                                });
+                            }
+                        }
+                        else if (actions.Count < maxActionsPerTurn)
+                        {
+                            actions.Add(a);
+                        }
+                    }
+                }
+            }
+            else if (fnName == "request_regional_zoom")
+            {
+                int ReadRoundedInt(JsonNode? n, int fallback)
+                {
+                    if (n == null) return fallback;
+                    try { return (int)Math.Round(n.GetValue<double>()); }
+                    catch
+                    {
+                        return double.TryParse(n.ToString(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double d)
+                            ? (int)Math.Round(d) : fallback;
+                    }
+                }
+                int x = ReadRoundedInt(args["x"], 0);
+                int y = ReadRoundedInt(args["y"], 0);
+                int w = ReadRoundedInt(args["width"], 640);
+                int h = ReadRoundedInt(args["height"], 400);
+                cropReq = (x, y, w, h);
+            }
+            else if (fnName == "escalate_to_terra")
+            {
+                escalateToTerra = true;
+                escalationReason = args["reason"]?.GetValue<string>() ?? "Complex interface requires Terra Medium.";
+            }
+            else if (fnName == "mark_task_complete")
+            {
+                taskCompleted = true;
+            }
+            else if (fnName == "save_memory")
+            {
+                var topic = args["topic"]?.GetValue<string>() ?? "Preference";
+                var content = args["content"]?.GetValue<string>() ?? "";
+                var kw = args["keywords"]?.GetValue<string>() ?? topic;
+                if (!string.IsNullOrWhiteSpace(content))
+                    memorySaves.Add((topic, content, kw));
+            }
+            else throw new JsonException();
+        }
+
+    }
+
+    /// <summary>
+    /// Parses LLM tool-call JSON leniently: tolerates duplicate keys (e.g. {"x":10,"y":20,"y":25} emitted during fast Paint drags)
+    /// via last-key-wins instead of throwing ArgumentException ("An item with the same key has already been added").
+    /// </summary>
+    internal static JsonNode? ParseJsonLenient(string json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return null;
+        using var doc = JsonDocument.Parse(json, new JsonDocumentOptions { AllowTrailingCommas = true, CommentHandling = JsonCommentHandling.Skip });
+        return ConvertElementToNode(doc.RootElement);
+    }
+
+    private static JsonNode? ConvertElementToNode(JsonElement el) => el.ValueKind switch
+    {
+        JsonValueKind.Object => BuildLenientObject(el),
+        JsonValueKind.Array => BuildLenientArray(el),
+        JsonValueKind.String => JsonValue.Create(el.GetString()),
+        JsonValueKind.Number => el.TryGetInt32(out int i) ? JsonValue.Create(i)
+            : (el.TryGetInt64(out long l) ? JsonValue.Create(l) : JsonValue.Create(el.GetDouble())),
+        JsonValueKind.True => JsonValue.Create(true),
+        JsonValueKind.False => JsonValue.Create(false),
+        _ => null
+    };
+
+    private static JsonObject BuildLenientObject(JsonElement el)
+    {
+        var obj = new JsonObject();
+        foreach (var prop in el.EnumerateObject())
+            obj[prop.Name] = ConvertElementToNode(prop.Value);
+        return obj;
+    }
+
+    private static JsonArray BuildLenientArray(JsonElement el)
+    {
+        var arr = new JsonArray();
+        foreach (var item in el.EnumerateArray())
+            arr.Add(ConvertElementToNode(item));
+        return arr;
+    }
+
+    private static int? ReadRoundedNullableInt(JsonNode? n)
+    {
+        if (n == null) return null;
+        try { return (int)Math.Round(n.GetValue<double>()); }
+        catch
+        {
+            return double.TryParse(n.ToString(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double d)
+                ? (int)Math.Round(d) : null;
+        }
+    }
+
+    private static DesktopAction? MapNativeComputerAction(JsonNode act, ScreenSnapshot? screenshot, string? callId)
+    {
+        string type = act["type"]?.GetValue<string>() ?? string.Empty;
+        return type switch
+        {
+            "click" => new DesktopAction
+            {
+                Type = act["button"]?.GetValue<string>() == "right" ? "right_click" : "click",
+                X = ReadRoundedNullableInt(act["x"]),
+                Y = ReadRoundedNullableInt(act["y"]),
+                SourceImageWidth = screenshot?.Width,
+                SourceImageHeight = screenshot?.Height,
+                CallId = callId
+            },
+            "double_click" => new DesktopAction
+            {
+                Type = "double_click",
+                X = ReadRoundedNullableInt(act["x"]),
+                Y = ReadRoundedNullableInt(act["y"]),
+                SourceImageWidth = screenshot?.Width,
+                SourceImageHeight = screenshot?.Height,
+                CallId = callId
+            },
+            "move" => new DesktopAction
+            {
+                Type = "move",
+                X = ReadRoundedNullableInt(act["x"]),
+                Y = ReadRoundedNullableInt(act["y"]),
+                SourceImageWidth = screenshot?.Width,
+                SourceImageHeight = screenshot?.Height,
+                CallId = callId
+            },
+            "scroll" => new DesktopAction
+            {
+                Type = "scroll",
+                X = ReadRoundedNullableInt(act["x"]),
+                Y = ReadRoundedNullableInt(act["y"]),
+                DeltaX = ReadRoundedNullableInt(act["scroll_x"]) ?? 0,
+                DeltaY = ReadRoundedNullableInt(act["scroll_y"]) ?? 300,
+                SourceImageWidth = screenshot?.Width,
+                SourceImageHeight = screenshot?.Height,
+                CallId = callId
+            },
+            "type" => new DesktopAction { Type = "type_text", Text = act["text"]?.GetValue<string>(), CallId = callId },
+            "keypress" => new DesktopAction
+            {
+                Type = "hotkey",
+                Keys = act["keys"] is JsonArray ka ? ka.Select(k => k?.GetValue<string>() ?? "").Where(s => s.Length > 0).ToList() : new List<string>(),
+                CallId = callId
+            },
+            "wait" => new DesktopAction { Type = "wait", WaitMs = 800, CallId = callId },
+            _ => null
+        };
+    }
+
+    private static bool IsModifierKeyName(string? key)
+    {
+        var k = (key ?? string.Empty).Trim().ToLowerInvariant().Replace("_", "").Replace("-", "");
+        return k is "ctrl" or "control" or "lctrl" or "rctrl" or "alt" or "menu" or "lalt" or "ralt" or "shift" or "lshift" or "rshift" or "win" or "windows" or "super" or "meta" or "lwin" or "rwin";
+    }
+
+    internal static void NormalizeActionFields(DesktopAction a)
+    {
+        a.Type = (a.Type ?? string.Empty).Trim().ToLowerInvariant();
+
+        // Normalize common LLM action aliases cleanly
+        if (a.Type == "type") a.Type = "type_text";
+        else if (a.Type is "keypress" or "key_press" or "press_key" or "press") a.Type = "hotkey";
+
+        // Normalize pure target_name click (no coordinates) -> ui_invoke
+        if (a.Type == "click" && a.X == null && a.Y == null &&
+            (!string.IsNullOrWhiteSpace(a.TargetName) || !string.IsNullOrWhiteSpace(a.TargetAutomationId)))
+            a.Type = "ui_invoke";
+
+        // Normalize combined hotkey strings like ["Alt+H"] or text: "Ctrl+W" -> ["Alt", "H"]
+        if (a.Type == "hotkey")
+        {
+            var rawKeys = (a.Keys != null && a.Keys.Count > 0)
+                ? a.Keys
+                : (!string.IsNullOrWhiteSpace(a.Text) ? new List<string> { a.Text } : new List<string>());
+            a.Keys = rawKeys
+                .SelectMany(k => (k ?? string.Empty).Split('+', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                .Where(k => k.Length > 0)
+                .ToList();
+        }
+
+        // Normalize text -> target_name fallback for window commands
+        if (a.Type is "focus_window" or "close_all_windows" && string.IsNullOrWhiteSpace(a.TargetName) && !string.IsNullOrWhiteSpace(a.Text))
+            a.TargetName = a.Text.Trim();
+
+        // Normalize text -> app_or_path fallback for open_app
+        if (a.Type == "open_app" && string.IsNullOrWhiteSpace(a.AppOrPath) && !string.IsNullOrWhiteSpace(a.Text))
+            a.AppOrPath = a.Text.Trim();
+
+        // Normalize set_volume from text ("50%") if delta_y omitted
+        if (a.Type == "set_volume" && !a.DeltaY.HasValue && !string.IsNullOrWhiteSpace(a.Text))
+        {
+            var digits = a.Text.Replace("%", "").Trim();
+            if (int.TryParse(digits, out int pct))
+                a.DeltaY = Math.Clamp(pct, 0, 100);
+        }
+    }
+
+    internal static bool ValidAction(DesktopAction a) => a.Type switch
+    {
+        "click" or "double_click" or "right_click" or "move" => a.X >= 0 && a.Y >= 0,
+        "drag" => a.X >= 0 && a.Y >= 0 && a.EndX >= 0 && a.EndY >= 0,
+        "ui_invoke" or "ui_set_value" => (!string.IsNullOrWhiteSpace(a.TargetName) ||
+            !string.IsNullOrWhiteSpace(a.TargetAutomationId)) && (a.Type != "ui_set_value" || a.Text != null),
+        "focus_window" or "close_all_windows" => !string.IsNullOrWhiteSpace(a.TargetName),
+        "type_text" => !string.IsNullOrEmpty(a.Text),
+        "hotkey" => a.Keys is { Count: > 0 and <= 5 } && a.Keys.All(k => Automation.NativeInputEngine.TryMapVirtualKey(k, out _)),
+        "open_app" => !string.IsNullOrWhiteSpace(a.AppOrPath),
+        "window_resize" => a.Width > 0 || a.Height > 0,
+        "window_move" => a.X.HasValue && a.Y.HasValue,
+        "set_volume" => a.DeltaY is >= 0 and <= 100,
+        "copy_latest_download" => true,
+        "scroll" or "continuous_scroll" or "select_all" or "copy" or "paste" or "delete_selection" or
+        "wait" or "wait_for_screen_change" or "volume_up" or "volume_down" or "volume_mute" or "close_window" or "maximize_window" => true,
+        _ => false
+    };
+    private static JsonArray BuildToolsSchema(ScreenSnapshot? screenshot, bool includeNativeComputerTool, int maxActionsPerTurn = 6)
+    {
+        var tools = new JsonArray();
+
+        if (includeNativeComputerTool && screenshot != null)
+        {
+            tools.Add(new JsonObject
+            {
+                ["type"] = "computer_use_preview",
+                ["display_width"] = screenshot.Width,
+                ["display_height"] = screenshot.Height,
+                ["environment"] = "windows"
+            });
+        }
+
+        tools.Add(new JsonObject
+        {
+            ["type"] = "function",
+            ["name"] = "execute_desktop_actions",
+            ["strict"] = false,
+            ["description"] = $"Execute 1-{maxActionsPerTurn} actions on a stable target. Omit unused fields. Provide target_name for UIA, keys for hotkey, app_or_path for launch, delta_y for volume percent or wheel magnitude.",
+            ["parameters"] = new JsonObject
+            {
+                ["type"] = "object",
+                ["properties"] = new JsonObject
+                {
+                    ["actions"] = new JsonObject
+                    {
+                        ["type"] = "array", ["minItems"] = 1, ["maxItems"] = maxActionsPerTurn,
+                        ["items"] = new JsonObject
+                        {
+                            ["type"] = "object", ["additionalProperties"] = false,
+                            ["properties"] = new JsonObject
+                            {
+                                ["type"] = new JsonObject
+                                {
+                                    ["type"] = "string",
+                                    ["enum"] = new JsonArray(
+                                        "ui_invoke", "ui_set_value", "click", "double_click", "right_click",
+                                        "move", "drag", "scroll", "continuous_scroll", "type_text", "hotkey", "select_all",
+                                        "copy", "paste", "delete_selection", "open_app", "copy_latest_download", "focus_window", "maximize_window",
+                                        "window_move", "window_resize", "close_window", "close_all_windows", "wait", "wait_for_screen_change",
+                                        "volume_up", "volume_down", "volume_mute", "set_volume")
+                                },
+                                ["x"] = new JsonObject { ["type"] = "integer" },
+                                ["y"] = new JsonObject { ["type"] = "integer" },
+                                ["end_x"] = new JsonObject { ["type"] = "integer" },
+                                ["end_y"] = new JsonObject { ["type"] = "integer" },
+                                ["target_control_type"] = new JsonObject { ["type"] = "string" },
+                                ["width"] = new JsonObject { ["type"] = "integer" },
+                                ["height"] = new JsonObject { ["type"] = "integer" },
+                                ["interval_ms"] = new JsonObject { ["type"] = "integer" },
+                                ["delta_x"] = new JsonObject { ["type"] = "integer" },
+                                ["expected_effect"] = new JsonObject { ["type"] = "string" },
+                                ["delta_y"] = new JsonObject { ["type"] = "integer", ["description"] = "Positive pixel/wheel magnitude (e.g. 600); combine with direction='down' or 'up'." },
+                                ["direction"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("down", "up", "left", "right") },
+                                ["speed"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("slow", "medium", "fast") },
+                                ["text"] = new JsonObject { ["type"] = "string" },
+                                ["keys"] = new JsonObject { ["type"] = "array", ["items"] = new JsonObject { ["type"] = "string" } },
+                                ["target_name"] = new JsonObject { ["type"] = "string" },
+                                ["target_automation_id"] = new JsonObject { ["type"] = "string" },
+                                ["app_or_path"] = new JsonObject { ["type"] = "string" },
+                                ["arguments"] = new JsonObject { ["type"] = "string" },
+                                ["wait_ms"] = new JsonObject { ["type"] = "integer" },
+                                ["timeout_ms"] = new JsonObject { ["type"] = "integer", ["description"] = "Max wait ms for wait_for_screen_change (default 12000; wakes immediately on visual change at $0 cost)." },
+                                ["description"] = new JsonObject { ["type"] = "string" }
+                            },
+                            ["required"] = new JsonArray("type")
+                        }
+                    }
+                },
+                ["required"] = new JsonArray("actions")
+            }
+        });
+
+        tools.Add(new JsonObject
+        {
+            ["type"] = "function",
+            ["name"] = "request_regional_zoom",
+            ["description"] = "Request a high-resolution crop around (x, y) to inspect tiny text or controls clearly before clicking.",
+            ["parameters"] = new JsonObject
+            {
+                ["type"] = "object",
+                ["properties"] = new JsonObject
+                {
+                    ["x"] = new JsonObject { ["type"] = "integer" },
+                    ["y"] = new JsonObject { ["type"] = "integer" },
+                    ["width"] = new JsonObject { ["type"] = "integer" },
+                    ["height"] = new JsonObject { ["type"] = "integer" }
+                },
+                ["required"] = new JsonArray("x", "y")
+            }
+        });
+
+        tools.Add(new JsonObject
+        {
+            ["type"] = "function",
+            ["name"] = "escalate_to_terra",
+            ["description"] = "Escalate only after different methods failed to resolve a genuine obstacle.",
+            ["parameters"] = new JsonObject
+            {
+                ["type"] = "object",
+                ["properties"] = new JsonObject { ["reason"] = new JsonObject { ["type"] = "string" } },
+                ["required"] = new JsonArray("reason")
+            }
+        });
+
+        tools.Add(new JsonObject
+        {
+            ["type"] = "function",
+            ["name"] = "mark_task_complete",
+            ["description"] = "Call only after verifying on the current screen that the user's goal has actually been achieved.",
+            ["parameters"] = new JsonObject
+            {
+                ["type"] = "object",
+                ["properties"] = new JsonObject { ["summary"] = new JsonObject { ["type"] = "string" } },
+                ["required"] = new JsonArray("summary")
+            }
+        });
+
+        tools.Add(new JsonObject
+        {
+            ["type"] = "function",
+            ["name"] = "save_memory",
+            ["description"] = "Save a lasting user preference, fact, or helpful note into persistent local memory.",
+            ["parameters"] = new JsonObject
+            {
+                ["type"] = "object",
+                ["properties"] = new JsonObject
+                {
+                    ["topic"] = new JsonObject { ["type"] = "string" },
+                    ["content"] = new JsonObject { ["type"] = "string" },
+                    ["keywords"] = new JsonObject { ["type"] = "string" }
+                },
+                ["required"] = new JsonArray("topic", "content")
+            }
+        });
+
+        return tools;
+    }
+
+    private static string FormatFriendlyApiError(int code, string body)
+    {
+        var safe = DpapiSecretStore.RedactSecrets(body);
+        return code switch
+        {
+            401 => "Invalid OpenAI API key (HTTP 401). Please update your key in Settings.",
+            402 => "Insufficient OpenAI API balance/billing (HTTP 402).",
+            403 => $"Model or endpoint access denied (HTTP 403): {Truncate(safe, 240)}",
+            404 => $"Requested OpenAI model/endpoint not found (HTTP 404): {Truncate(safe, 240)}",
+            429 => "OpenAI rate limit reached (HTTP 429). Retrying briefly.",
+            >= 500 => $"OpenAI server error (HTTP {code}).",
+            _ => $"OpenAI API error (HTTP {code}): {Truncate(safe, 240)}"
+        };
+    }
+
+    private static string Truncate(string s, int max) => s.Length <= max ? s : s[..max] + "...";
+}

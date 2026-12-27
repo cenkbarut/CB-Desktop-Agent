@@ -1,0 +1,355 @@
+using System.Text.RegularExpressions;
+using CBDesktopAgent.Core.Models;
+using CBDesktopAgent.Core.OpenAI;
+using CBDesktopAgent.Core.Storage;
+
+namespace CBDesktopAgent.Core.Orchestration;
+
+public enum MidTaskSpeechAction
+{
+    IgnoreNoise,
+    SteerActiveTask,
+    ParallelChat,
+    ReplaceNewTask,
+    Clarify
+}
+
+/// <summary>
+/// Adaptive Model Router implementing Paths A-F + Decisions API Multitasking & Low-Confidence Noise Gates.
+/// - Uses Decisions API (/v1/decisions, gpt-6-luna) where judgment truly matters:
+///   1. Filtering accidental noise / low-confidence mumbling (never acts unless clearly commanded!).
+///   2. Active-task multitasking classification (steer vs parallel chat vs replace vs ignore).
+///   3. Ambiguous command routing (Path E).
+/// </summary>
+public sealed class AdaptiveModelRouter
+{
+    private readonly AppSettings _settings;
+    private readonly LocalFastPathExecutor _localFast;
+    private readonly DecisionsClient _decisions;
+    private readonly MemoryStore _memory;
+
+    private static readonly Regex ComplexIndicators = new(
+        @"\b(kurulum sihirbazı|installer|wizard|excel.*makro|birden fazla|adım adım|compare|karşılaştır|scrape|tablo doldur|form doldur|otomasyon|workflow|troubleshoot|hata ayıkla|debug|karmaşık|complex|multi-step|all files|tüm dosyaları)\b",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex ChatOnlyIndicators = new(
+        @"(^(alo|merhaba|selam|selamün\s*aleyküm|selamın\s*aleyküm|günaydın|iyi akşamlar|nasılsın|iyi misin|nasıl gidiyor|teşekkür|sağ ol|hello|hi|hey|thanks|thank you|dinliyor musun|oradasın mı|burada mısın|beni duyuyor musun|cevap ver|ne görüyorsun|şu an ne görüyorsun|ekranda ne var|ekranda ne görüyorsun|what do you see|explain|açıkla|nedir|neden|kimdir|özetle|summarize|translate|çevir|e hadi)\b|\b(hafızanda|neleri hatırlıyorsun|beni hatırlıyor musun|hafızan var mı|dinliyor musun|burada mısın|cevap verecek misin)\b)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex RoutineDesktopIndicators = new(
+        @"\b(tıkla|tıklıyor\s*musun|click|yaz|yazar\s*mısın|yazıyor\s*musun|yazsana|type|çiz|çizer\s*misin|çizgi|çizim|ekle|ekler\s*misin|işaretle|işaretler\s*misin|belirt|belirtir\s*misin|draw|mark|sil|siler\s*misin|delete|seç|select|kaydet|save|klasör|folder|dosya|file|not defteri|notepad|tarayıcı|browser|sekme|tab|ara|arat|aratır\s*mısın|search|scroll|kaydır|kaydırır\s*mısın|aşağı\s+in|iner\s*misin|indir|indirir\s*misin|yukarı\s+çık|çıkar\s*mısın|yorumlar|yorumlara|pencere|window|büyüt|büyütür\s*müsün|küçült|kopyala|copy|yapıştır|paste|aç|açar\s*mısın|açıyor\s*musun|open|kapat|kapatır\s*mısın|kapatıyor\s*musun|close|gönder|send|mail|e-posta|mesaj|message|beğen|profil|chrome|youtube|chess|tradingview|gocharting|gir|girer\s*misin|geç|geçer\s*misin|gel|gelir\s*misin|sürükle|taşı|taşır\s*mısın|doldur|bas|basar\s*mısın|oluştur|kur|devam\s+et|devam\s+eder\s*misin|tamamla|bitir|tekrar\s+dene|oyna|oynar\s*mısın|oynuyor\s*musun|oyunu\s+kazan|kazan|hamle|daha\s+hızlı|hızlan|play|win|continue|create|move|finish)\b",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex LiveWebLookupIndicators = new(
+        @"\b(dolar\s+kaç|euro\s+kaç|altın\s+kaç|bitcoin\s+kaç|kur\s+kaç|hava\s+durumu|kaç\s+derece|maç\s+skoru|son\s+dakika|güncel\s+fiyat|bugün\s+.*\s+kaç)\b",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    public AdaptiveModelRouter(
+        AppSettings settings,
+        LocalFastPathExecutor localFast,
+        DecisionsClient decisions,
+        MemoryStore memory)
+    {
+        _settings = settings;
+        _localFast = localFast;
+        _decisions = decisions;
+        _memory = memory;
+    }
+
+    private static readonly Regex InstantMidTaskSwitchRegex = new(
+        @"\b(boş\s*ver|boşver|bunu\s+bırak|neyse\s+çık|çık\s+oradan|oradan\s+çık|buradan\s+çık|kapat\s+orayı|bunu\s+kapat|zip'?i\s+kapat|winrar'?ı\s+kapat|vazgeç\s+.*(aç|kapat|çık|git)|forget\s+it|never\s*mind|close\s+that)\b|^neyse[, ]+\S+|^(?:tam\s+ekran(?:a|a\s+al|\s+yap)?|ekranı\s+büyüt(?:ür\s+müsün)?|pencereyi\s+büyüt|büyüt)[.!? ]*$",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    /// <summary>
+    /// Classifies new speech arriving WHILE a desktop task is actively executing (Lossless True Multitasking Gate).
+    /// Uses 2 separate Decisions signals (is_garbled_noise + mid_task_action) so real user commands are NEVER dropped
+    /// as noise merely because steer vs replace confidence split!
+    /// </summary>
+    public async Task<(MidTaskSpeechAction Action, string Rationale)> ClassifyMidTaskSpeechAsync(
+        string newUtterance,
+        string activeGoal,
+        string taskId,
+        string? recentConversation = null,
+        CancellationToken ct = default)
+    {
+        var lower = (newUtterance ?? string.Empty).Trim().ToLowerInvariant();
+        var alphaNum = new string(lower.Where(char.IsLetterOrDigit).ToArray());
+        if (alphaNum.Length == 0)
+            return (MidTaskSpeechAction.IgnoreNoise, "Empty utterance; ignored.");
+
+        // 1. Instant <1ms fast-check for unmistakable abandon/exit/switch commands -> cancel old task & run new one immediately!
+        if (InstantMidTaskSwitchRegex.IsMatch(lower))
+            return (MidTaskSpeechAction.ReplaceNewTask, "Immediate mid-task exit/switch command detected -> replacing active task.");
+
+        // 2. Instant <1ms fast-check for unmistakable parallel chat/questions (never interrupts desktop task!)
+        if (ChatOnlyIndicators.IsMatch(lower) && !RoutineDesktopIndicators.IsMatch(lower) && !LiveWebLookupIndicators.IsMatch(lower))
+            return (MidTaskSpeechAction.ParallelChat, "Unmistakable parallel chat/question while task runs.");
+
+        // 3. Use Decisions API (~200ms, $0.00003) with full recent conversation + dedicated noise predicate!
+        var evidence =
+            $"CURRENTLY RUNNING DESKTOP TASK: \"{activeGoal}\"\n" +
+            (string.IsNullOrWhiteSpace(recentConversation) ? "" : $"RECENT CONVERSATION:\n{recentConversation}\n") +
+            $"NEW SPEECH HEARD FROM USER WHILE TASK IS RUNNING: \"{newUtterance}\"";
+
+        var questions = new List<DecisionQuestion>
+        {
+            new("predicate", "is_garbled_noise",
+                "Is this utterance ONLY meaningless accidental background static, mic check noise ('Test test'), or garbled non-words (like 'Tam kroma.') rather than a real user command, exit request, correction, or question?"),
+            new("choice", "mid_task_action",
+                "While the desktop task is actively running, classify the user's new utterance accurately. CRITICAL: If the user asks for a DIFFERENT task, target, video, page, or app (e.g. while liking comments -> 'yeni video aç', 'başka videoya tıkla', 'oyunu oyna', 'Chrome'a geç', 'bunu kapat'), ALWAYS choose replace_new_task so the old task stops cleanly and NEVER leaks into the new task! Choose steer_active_task ONLY when refining, correcting, or speeding up the EXACT SAME ongoing task (e.g. 'daha hızlı', 'sağdaki değil soldaki', 'alt alta yaz', 'B2 değil C3').",
+                Choices: new()
+                {
+                    ("steer_active_task", "Refining, correcting, or accelerating the EXACT SAME active task without changing its core goal (e.g., 'daha hızlı', 'hızlan', 'sağdaki değil soldaki', 'B2 değil C3', 'alt alta yaz', 'yukarı', 'aşağı')."),
+                    ("parallel_chat", "Conversational/status/time/memory question without stopping or changing the running desktop task (e.g., 'dinliyor musun', 'saat kaç', 'hafızanda ne var')."),
+                    ("replace_new_task", "ANY new distinct task, target, video, page, app, or exit/close command (e.g., 'yeni video aç', 'başka videoya gir', 'yorumlara gir', 'tamam neyse çık oradan', 'zipi kapat', 'hesap makinesini aç')."),
+                    ("ignore_noise", "ONLY accidental background noise, mic test ('Test test'), single filler ('Tamam'), or garbled gibberish.")
+                })
+        };
+
+        var dec = await _decisions.EvaluateAsync(evidence, questions, taskId, ct: ct).ConfigureAwait(false);
+        if (dec.Success && dec.Answers.TryGetValue("mid_task_action", out var ans))
+        {
+            double noiseProb = dec.Answers.TryGetValue("is_garbled_noise", out var nAns)
+                ? (nAns.Probability ?? 0.0)
+                : 0.0;
+            double conf = ans.Confidence ?? 0.0;
+            var chosen = ans.Choice ?? "steer_active_task";
+
+            // ONLY drop genuine noise/filler — NEVER interrupt with canned robotic "Clarify" text when user gave real speech!
+            if (noiseProb >= 0.72 || chosen == "ignore_noise")
+                return (MidTaskSpeechAction.IgnoreNoise, $"Decisions mid-task noise={noiseProb:F2}, conf={conf:F2}, choice={chosen}.");
+
+            return chosen switch
+            {
+                "replace_new_task" => (MidTaskSpeechAction.ReplaceNewTask, $"Decisions ({dec.LatencyMs}ms, conf={conf:F2}) -> replace_new_task."),
+                "parallel_chat" => (MidTaskSpeechAction.ParallelChat, $"Decisions ({dec.LatencyMs}ms, conf={conf:F2}) -> parallel_chat."),
+                _ => (MidTaskSpeechAction.SteerActiveTask, $"Decisions ({dec.LatencyMs}ms, conf={conf:F2}) -> steer_active_task.")
+            };
+        }
+
+        // Safe fallback when Decisions unavailable: never emit canned Clarify spam; steer short hints or replace on long new commands
+        return lower.Length <= 55
+            ? (MidTaskSpeechAction.SteerActiveTask, "Fallback short mid-task steering.")
+            : (MidTaskSpeechAction.ReplaceNewTask, "Fallback new task override.");
+    }
+
+    public async Task<RoutingDecision> RouteAsync(
+        string userCommand,
+        InputOrigin origin,
+        ScreenSnapshot? currentScreen,
+        int priorFailureCount,
+        string taskId,
+        CancellationToken ct = default)
+    {
+        if (priorFailureCount >= 2)
+        {
+            return new RoutingDecision
+            {
+                AllowDesktopActions = true,
+                Path = RoutingPath.PathD_ComplexTerra,
+                PrimaryModel = ModelTier.TerraMedium,
+                UsedDecisionsApi = false,
+                EstimatedComplexity = 0.85,
+                EstimatedSuccessProbability = 0.88,
+                EstimatedCostUsd = 0.012m,
+                EstimatedLatencyMs = 2400,
+                Rationale = $"Escalated directly to Terra Medium after {priorFailureCount} prior failure(s)."
+            };
+        }
+
+        // Path A: Unambiguous local fast-path command -> zero API calls
+        var fast = _localFast.TryMatch(userCommand);
+        if (fast.Matched)
+        {
+            return new RoutingDecision
+            {
+                AllowDesktopActions = true,
+                Path = RoutingPath.PathA_LocalFast,
+                PrimaryModel = ModelTier.LocalFastPath,
+                UsedDecisionsApi = false,
+                EstimatedComplexity = 0.1,
+                EstimatedSuccessProbability = 0.98,
+                EstimatedCostUsd = 0m,
+                EstimatedLatencyMs = 80,
+                Rationale = $"Matched local fast-path: {fast.Description}"
+            };
+        }
+
+        bool isText = origin == InputOrigin.Text;
+        bool hasComplexSignal = ComplexIndicators.Matches(userCommand).Select(m => m.Value).Distinct().Count() >= 2;
+        bool hasLiveLookupSignal = LiveWebLookupIndicators.IsMatch(userCommand);
+        bool hasRoutineSignal = RoutineDesktopIndicators.IsMatch(userCommand) || hasLiveLookupSignal;
+        bool hasChatSignal = ChatOnlyIndicators.IsMatch(userCommand) && !hasRoutineSignal;
+        if (Regex.IsMatch(userCommand, @"(?i)\b(şimdi buraya ne yazmak istersin|ne düşünüyorsun|ne görüyorsun|what do you see|ne yazmamı önerirsin)\b") &&
+            !Regex.IsMatch(userCommand, @"(?i)\b(sonra|ardından|then|ve|and)\b"))
+            hasChatSignal = true;
+
+        // Path D: Genuine complex task -> Terra Medium directly
+        if (hasComplexSignal && !hasChatSignal)
+        {
+            return new RoutingDecision
+            {
+                AllowDesktopActions = true,
+                Path = RoutingPath.PathD_ComplexTerra,
+                PrimaryModel = ModelTier.TerraMedium,
+                UsedDecisionsApi = false,
+                EstimatedComplexity = 0.85,
+                EstimatedSuccessProbability = 0.90,
+                EstimatedCostUsd = 0.014m,
+                EstimatedLatencyMs = 2600,
+                Rationale = "High complexity or multi-step/specialized UI detected; routed directly to Terra Medium."
+            };
+        }
+
+        // Path B / F: Unmistakable chat or screen/memory Q&A (skips Decisions API for instant response!)
+        if (hasChatSignal)
+        {
+            return new RoutingDecision
+            {
+                Path = isText ? RoutingPath.PathF_TextDirect : RoutingPath.PathB_ChatOrScreenQa,
+                PrimaryModel = ModelTier.LunaMedium,
+                UsedDecisionsApi = false,
+                EstimatedComplexity = 0.25,
+                EstimatedSuccessProbability = 0.95,
+                EstimatedCostUsd = 0.0005m,
+                EstimatedLatencyMs = 900,
+                Rationale = isText
+                    ? "Text chat/screen Q&A -> Luna Medium directly (no Computer Use loop)."
+                    : "Conversational/screen Q&A -> Luna Medium directly (Decisions skipped)."
+            };
+        }
+
+        // Path C: Clearly phrased routine desktop command (require at least 2 words for voice so single stray words hit Decisions noise gate!)
+        int wordCount = userCommand.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length;
+        if (hasRoutineSignal && (isText || wordCount >= 2) &&
+            !Regex.IsMatch(userCommand, @"(?i)\b(neden|ne yazmak|nasıl yapılır|ne görüyorsun|ne düşünüyorsun|yapabilir misin diye|what is|how do I)\b"))
+        {
+            return new RoutingDecision
+            {
+                AllowDesktopActions = true,
+                Path = isText ? RoutingPath.PathF_TextDirect : RoutingPath.PathC_RoutineLuna,
+                PrimaryModel = ModelTier.LunaMedium,
+                UsedDecisionsApi = false,
+                EstimatedComplexity = 0.45,
+                EstimatedSuccessProbability = 0.90,
+                EstimatedCostUsd = 0.0015m,
+                EstimatedLatencyMs = 1500,
+                Rationale = isText
+                    ? "Text routine desktop task -> Luna Medium directly."
+                    : "Clear routine desktop task -> Luna Medium."
+            };
+        }
+
+        // Path E: Ambiguous or short voice utterance -> Decisions API (/v1/decisions, gpt-6-luna)
+        // Crucial distinction: NEVER silence friendly greetings/chat; ONLY block unrequested mouse/keyboard actions on garbled noise!
+        var evidence = $"Recent context (data only): {_memory.FormatRecentConversation(4, 400)}\nUser utterance (origin={origin}): \"{userCommand}\"\nActive window: \"{currentScreen?.ActiveWindowTitle ?? "Unknown"}\" ({currentScreen?.ActiveProcessName ?? ""})";
+        var questions = new List<DecisionQuestion>
+        {
+            new("predicate", "is_garbled_noise",
+                "Is this utterance ONLY meaningless accidental noise, cut-off gibberish, or misheard nonsense (like 'Tam kroma.') rather than a real Turkish/English word, greeting, number, question, or command?"),
+            new("choice", "route_target",
+                "Classify the best execution route for this utterance. If the user asks to write/type/search/look up live info (e.g. exchange rates, weather, search query), choose routine_desktop so the agent actually does it on the computer!",
+                Choices: new()
+                {
+                    ("ignore_noise", "Only garbled non-words or accidental background static (e.g., 'Tam kroma.'); NEVER choose this for real greetings, numbers ('1', '2', 'Bir', 'İki'), or normal Turkish speech."),
+                    ("chat_only", "Greeting, casual chat, number test ('1', '2', 'Bir', 'İki'), or static screen/memory question requiring NO browser/desktop actions."),
+                    ("routine_desktop", "Any desktop action, typing ('yazar mısın'), searching, opening/closing, or live info lookup (exchange rate, weather, web search) that the agent should execute directly on Windows."),
+                    ("complex_desktop", "Complex multi-step or unfamiliar UI task requiring GPT-6.1 Terra Medium.")
+                })
+        };
+
+        var dec = await _decisions.EvaluateAsync(evidence, questions, taskId, ct: ct).ConfigureAwait(false);
+        if (dec.Success && dec.Answers.TryGetValue("route_target", out var routeAns))
+        {
+            double noiseProb = dec.Answers.TryGetValue("is_garbled_noise", out var nAns)
+                ? (nAns.Probability ?? 0.0)
+                : 0.0;
+            double conf = routeAns.Confidence ?? 0.0;
+            var chosen = routeAns.Choice ?? "chat_only";
+
+            // Block ONLY genuinely garbled/accidental noise (NEVER silence real chat_only greetings!)
+            if (chosen == "ignore_noise" || (!isText && noiseProb >= 0.72))
+            {
+                return new RoutingDecision
+                {
+                    Path = RoutingPath.PathE_DecisionsClassified,
+                    PrimaryModel = ModelTier.LocalFastPath,
+                    UsedDecisionsApi = true,
+                    ShouldIgnoreAsNoise = true,
+                    EstimatedComplexity = 0.0,
+                    EstimatedSuccessProbability = 1.0 - noiseProb,
+                    Rationale = $"Decisions Noise Gate ({dec.LatencyMs}ms, noise={noiseProb:F2}, conf={conf:F2}, choice={chosen}) -> ignored safely."
+                };
+            }
+
+            // If desktop action confidence is genuinely too low (< 0.45), answer conversationally instead of making rogue clicks;
+            // real action commands (conf >= 0.45 like "Çizer misin?" / "TradingView") MUST retain full desktop tools!
+            if (chosen is "routine_desktop" or "complex_desktop" && conf < 0.45)
+            {
+                return new RoutingDecision
+                {
+                    Path = RoutingPath.PathE_DecisionsClassified,
+                    PrimaryModel = ModelTier.LunaMedium,
+                    UsedDecisionsApi = true,
+                    EstimatedComplexity = 0.25,
+                    EstimatedSuccessProbability = conf,
+                    EstimatedCostUsd = 0.0005m,
+                    EstimatedLatencyMs = (int)dec.LatencyMs + 800,
+                    Rationale = $"Decisions API ({dec.LatencyMs}ms, low desktop conf={conf:F2}) -> chat_only (ask/respond cleanly without rogue clicks)."
+                };
+            }
+
+            return chosen switch
+            {
+                "chat_only" => new RoutingDecision
+                {
+                    Path = RoutingPath.PathE_DecisionsClassified,
+                    PrimaryModel = ModelTier.LunaMedium,
+                    UsedDecisionsApi = true,
+                    EstimatedComplexity = 0.25,
+                    EstimatedSuccessProbability = conf,
+                    EstimatedCostUsd = 0.0008m,
+                    EstimatedLatencyMs = (int)dec.LatencyMs + 900,
+                    Rationale = $"Decisions API ({dec.LatencyMs}ms, conf={conf:F2}) -> chat_only (Luna Medium)."
+                },
+                "complex_desktop" => new RoutingDecision
+                {
+                    Path = RoutingPath.PathE_DecisionsClassified,
+                    AllowDesktopActions = chosen == "complex_desktop",
+                    PrimaryModel = conf >= 0.90 ? ModelTier.TerraMedium : ModelTier.LunaMedium,
+                    UsedDecisionsApi = true,
+                    EstimatedComplexity = 0.85,
+                    EstimatedSuccessProbability = conf,
+                    EstimatedCostUsd = 0.014m,
+                    EstimatedLatencyMs = (int)dec.LatencyMs + 2400,
+                    Rationale = $"Decisions API ({dec.LatencyMs}ms, conf={conf:F2}) -> complex_desktop."
+                },
+                _ => new RoutingDecision
+                {
+                    Path = RoutingPath.PathE_DecisionsClassified,
+                    PrimaryModel = ModelTier.LunaMedium,
+                    UsedDecisionsApi = true,
+                    AllowDesktopActions = chosen == "routine_desktop",
+                    EstimatedComplexity = 0.45,
+                    EstimatedSuccessProbability = conf,
+                    EstimatedCostUsd = 0.0018m,
+                    EstimatedLatencyMs = (int)dec.LatencyMs + 1500,
+                    Rationale = $"Decisions API ({dec.LatencyMs}ms, conf={conf:F2}) -> routine_desktop (Luna Medium)."
+                }
+            };
+        }
+
+        // A failed classification never confers permission to act.
+        return new RoutingDecision
+        {
+            Path = RoutingPath.PathB_ChatOrScreenQa,
+            PrimaryModel = ModelTier.LunaMedium,
+            UsedDecisionsApi = false,
+            EstimatedComplexity = 0.45,
+            EstimatedSuccessProbability = 0.85,
+            EstimatedCostUsd = 0.0018m,
+            EstimatedLatencyMs = 1600,
+            Rationale = $"Read-only Luna (Decisions fallback: {dec.ErrorMessage ?? "ok"})."
+        };
+    }
+}

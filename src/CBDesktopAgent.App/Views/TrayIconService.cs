@@ -1,0 +1,78 @@
+using System.Drawing;
+using System.Windows.Forms;
+using CBDesktopAgent.Core.Localization;
+
+namespace CBDesktopAgent.App.Views;
+
+public sealed class TrayIconService : IDisposable
+{
+    private readonly NotifyIcon _notifyIcon;
+    private readonly LocalizationService _loc;
+    private readonly ToolStripMenuItem _mShow;
+    private readonly ToolStripMenuItem _mSettings;
+    private readonly ToolStripMenuItem _mHistory;
+    private readonly ToolStripMenuItem _mStop;
+    private readonly ToolStripMenuItem _mExit;
+
+    public TrayIconService(
+        LocalizationService loc,
+        Action onToggleOverlay,
+        Action onOpenSettings,
+        Action onOpenHistory,
+        Action onEmergencyStop,
+        Action onExit)
+    {
+        _loc = loc;
+        Icon? appIcon = null;
+        try
+        {
+            var exePath = Environment.ProcessPath;
+            if (!string.IsNullOrEmpty(exePath) && File.Exists(exePath))
+                appIcon = Icon.ExtractAssociatedIcon(exePath);
+        }
+        catch { }
+
+        static void SafeRun(Action act) { try { act(); } catch { } }
+
+        var menu = new ContextMenuStrip();
+        _mShow = new ToolStripMenuItem("", null, (_, _) => SafeRun(onToggleOverlay));
+        _mSettings = new ToolStripMenuItem("", null, (_, _) => SafeRun(onOpenSettings));
+        _mHistory = new ToolStripMenuItem("", null, (_, _) => SafeRun(onOpenHistory));
+        _mStop = new ToolStripMenuItem("", null, (_, _) => SafeRun(onEmergencyStop));
+        _mExit = new ToolStripMenuItem("", null, (_, _) => SafeRun(onExit));
+
+        menu.Items.Add(_mShow);
+        menu.Items.Add(_mSettings);
+        menu.Items.Add(_mHistory);
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add(_mStop);
+        menu.Items.Add(_mExit);
+
+        _notifyIcon = new NotifyIcon
+        {
+            Icon = appIcon ?? SystemIcons.Application,
+            Text = "CB Desktop Agent v1.0",
+            Visible = true,
+            ContextMenuStrip = menu
+        };
+        _notifyIcon.DoubleClick += (_, _) => SafeRun(onToggleOverlay);
+
+        RefreshLabels();
+        _loc.LanguageChanged += _ => RefreshLabels();
+    }
+
+    private void RefreshLabels()
+    {
+        _mShow.Text = _loc["tray_show"];
+        _mSettings.Text = _loc["tray_settings"];
+        _mHistory.Text = _loc["tray_history"];
+        _mStop.Text = _loc["tray_stop"];
+        _mExit.Text = _loc["tray_exit"];
+    }
+
+    public void Dispose()
+    {
+        _notifyIcon.Visible = false;
+        _notifyIcon.Dispose();
+    }
+}

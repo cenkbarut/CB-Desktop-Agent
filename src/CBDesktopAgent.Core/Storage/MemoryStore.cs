@@ -1,0 +1,514 @@
+using System.Text;
+using System.Text.Json;
+using CBDesktopAgent.Core.Models;
+using CBDesktopAgent.Core.Security;
+using Microsoft.Data.Sqlite;
+
+namespace CBDesktopAgent.Core.Storage;
+
+/// <summary>
+/// Persistent, local, economical structured memory backed by SQLite + FTS5
+/// with resilient human-readable file mirrors under memory/.
+/// Gracefully recovers if any or all files are missing or deleted.
+/// Never writes API keys or secrets into memory files.
+/// </summary>
+public sealed class MemoryStore : IDisposable
+{
+    private readonly string _memoryDir;
+    private readonly string _dbPath;
+    private readonly object _lock = new();
+    private readonly List<string> _currentSessionTurns = new();
+    private string _lastAssistantDraft = string.Empty;
+    private DateTimeOffset _lastAssistantDraftAtUtc = DateTimeOffset.MinValue;
+
+    public string MemoryDirectory => _memoryDir;
+
+    /// <summary>
+    /// Returns the most recent substantial assistant draft/prompt/text (within the last 15 minutes)
+    /// so follow-up commands like "oraya yaz", "bunu yapıştır", "evet" NEVER lose the drafted text!
+    /// </summary>
+    public string GetLastAssistantDraft()
+    {
+        lock (_lock)
+        {
+            if (string.IsNullOrWhiteSpace(_lastAssistantDraft)) return string.Empty;
+            if ((DateTimeOffset.UtcNow - _lastAssistantDraftAtUtc).TotalMinutes > 15) return string.Empty;
+            return _lastAssistantDraft;
+        }
+    }
+
+    public MemoryStore(string? rootDir = null)
+    {
+        var baseDir = rootDir ?? AppSettings.GetAppDataRoot();
+        _memoryDir = Path.Combine(baseDir, "memory");
+        Directory.CreateDirectory(_memoryDir);
+        _dbPath = Path.Combine(_memoryDir, "memory.db");
+        InitializeDatabase();
+        EnsureResilientMirrors();
+    }
+
+    private void InitializeDatabase()
+    {
+        using var conn = OpenConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            CREATE TABLE IF NOT EXISTS memories (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                category TEXT NOT NULL,
+                topic TEXT NOT NULL,
+                keywords TEXT NOT NULL,
+                content TEXT NOT NULL,
+                source TEXT NOT NULL,
+                importance INTEGER NOT NULL DEFAULT 3,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+                topic, keywords, content, content='memories', content_rowid='id'
+            );
+
+            CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
+                INSERT INTO memories_fts(rowid, topic, keywords, content)
+                VALUES (new.id, new.topic, new.keywords, new.content);
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN
+                INSERT INTO memories_fts(memories_fts, rowid, topic, keywords, content)
+                VALUES('delete', old.id, old.topic, old.keywords, old.content);
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE ON memories BEGIN
+                INSERT INTO memories_fts(memories_fts, rowid, topic, keywords, content)
+                VALUES('delete', old.id, old.topic, old.keywords, old.content);
+                INSERT INTO memories_fts(rowid, topic, keywords, content)
+                VALUES (new.id, new.topic, new.keywords, new.content);
+            END;
+
+            CREATE TABLE IF NOT EXISTS task_history (
+                task_id TEXT PRIMARY KEY,
+                user_command TEXT NOT NULL,
+                origin TEXT NOT NULL,
+                routing_path TEXT NOT NULL,
+                model_used TEXT NOT NULL,
+                routing_rationale TEXT NOT NULL,
+                succeeded INTEGER NOT NULL,
+                status_summary TEXT NOT NULL,
+                steps_json TEXT NOT NULL,
+                model_call_count INTEGER NOT NULL,
+                estimated_cost_usd REAL NOT NULL,
+                first_response_ms INTEGER NOT NULL,
+                first_action_ms INTEGER NOT NULL,
+                total_duration_ms INTEGER NOT NULL,
+                started_at TEXT NOT NULL,
+                completed_at TEXT
+            );
+            """;
+        cmd.ExecuteNonQuery();
+    }
+
+    private void EnsureResilientMirrors()
+    {
+        try
+        {
+            Directory.CreateDirectory(_memoryDir);
+            WriteIfMissing("profile.json", "{\n  \"userPreferences\": [],\n  \"language\": \"auto\"\n}\n");
+            WriteIfMissing("general.md", "# CB Desktop Agent — General Memory\n\n");
+            WriteIfMissing("session.json", "{\n  \"recentTurns\": []\n}\n");
+            WriteIfMissing("keywords.json", "[]\n");
+            WriteIfMissing("tasks.json", "[]\n");
+            WriteIfMissing("summary.md", "# Session & Task Summary\n\n");
+        }
+        catch { }
+    }
+
+    private void WriteIfMissing(string fileName, string defaultContent)
+    {
+        var full = Path.Combine(_memoryDir, fileName);
+        if (!File.Exists(full))
+            File.WriteAllText(full, defaultContent, Encoding.UTF8);
+    }
+
+    public MemoryEntry UpsertMemory(MemoryEntry entry)
+    {
+        entry.Content = DpapiSecretStore.RedactSecrets(entry.Content ?? string.Empty);
+        entry.Topic = DpapiSecretStore.RedactSecrets(entry.Topic ?? string.Empty);
+        entry.Keywords = DpapiSecretStore.RedactSecrets(entry.Keywords ?? string.Empty);
+        entry.UpdatedAt = DateTimeOffset.UtcNow;
+
+        lock (_lock)
+        {
+            using var conn = OpenConnection();
+            if (entry.Id > 0)
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = """
+                    UPDATE memories
+                    SET category=$cat, topic=$topic, keywords=$kw, content=$content,
+                        source=$src, importance=$imp, updated_at=$upd
+                    WHERE id=$id
+                    """;
+                cmd.Parameters.AddWithValue("$id", entry.Id);
+                cmd.Parameters.AddWithValue("$cat", entry.Category);
+                cmd.Parameters.AddWithValue("$topic", entry.Topic);
+                cmd.Parameters.AddWithValue("$kw", entry.Keywords);
+                cmd.Parameters.AddWithValue("$content", entry.Content);
+                cmd.Parameters.AddWithValue("$src", entry.Source);
+                cmd.Parameters.AddWithValue("$imp", Math.Clamp(entry.Importance, 1, 5));
+                cmd.Parameters.AddWithValue("$upd", entry.UpdatedAt.ToString("O"));
+                cmd.ExecuteNonQuery();
+            }
+            else
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = """
+                    INSERT INTO memories (category, topic, keywords, content, source, importance, created_at, updated_at)
+                    VALUES ($cat, $topic, $kw, $content, $src, $imp, $crt, $upd);
+                    SELECT last_insert_rowid();
+                    """;
+                cmd.Parameters.AddWithValue("$cat", entry.Category);
+                cmd.Parameters.AddWithValue("$topic", entry.Topic);
+                cmd.Parameters.AddWithValue("$kw", entry.Keywords);
+                cmd.Parameters.AddWithValue("$content", entry.Content);
+                cmd.Parameters.AddWithValue("$src", entry.Source);
+                cmd.Parameters.AddWithValue("$imp", Math.Clamp(entry.Importance, 1, 5));
+                cmd.Parameters.AddWithValue("$crt", entry.CreatedAt.ToString("O"));
+                cmd.Parameters.AddWithValue("$upd", entry.UpdatedAt.ToString("O"));
+                entry.Id = (long)(cmd.ExecuteScalar() ?? 0L);
+            }
+
+            SyncMirrorFilesSafe();
+        }
+        return entry;
+    }
+
+    public bool DeleteMemory(long id)
+    {
+        lock (_lock)
+        {
+            using var conn = OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "DELETE FROM memories WHERE id = $id";
+            cmd.Parameters.AddWithValue("$id", id);
+            bool deleted = cmd.ExecuteNonQuery() > 0;
+            if (deleted) SyncMirrorFilesSafe();
+            return deleted;
+        }
+    }
+
+    public List<MemoryEntry> GetAllMemories(int limit = 200)
+    {
+        var list = new List<MemoryEntry>();
+        lock (_lock)
+        {
+            using var conn = OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT id, category, topic, keywords, content, source, importance, created_at, updated_at FROM memories ORDER BY importance DESC, updated_at DESC LIMIT $lim";
+            cmd.Parameters.AddWithValue("$lim", limit);
+            using var r = cmd.ExecuteReader();
+            while (r.Read()) list.Add(ReadEntry(r));
+        }
+        return list;
+    }
+
+    /// <summary>
+    /// Fast FTS5 + keyword retrieval that selects ONLY relevant memories for the current query.
+    /// Keeps prompt token overhead minimal and cache-friendly.
+    /// </summary>
+    public List<MemoryEntry> SearchRelevant(string query, int maxResults = 6)
+    {
+        if (string.IsNullOrWhiteSpace(query))
+            return GetAllMemories(Math.Min(maxResults, 4));
+
+        var tokens = query
+            .Split(new[] { ' ', '\t', '\r', '\n', ',', '.', '?', '!', ':', ';', '/', '\\', '"', '\'' }, StringSplitOptions.RemoveEmptyEntries)
+            .Where(t => t.Length >= 2)
+            .Select(t => new string(t.Where(char.IsLetterOrDigit).ToArray()))
+            .Where(t => t.Length >= 2)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Take(8)
+            .ToList();
+
+        if (tokens.Count == 0)
+            return new List<MemoryEntry>();
+
+        string ftsQuery = string.Join(" OR ", tokens.Select(t => $"\"{t}\"*"));
+        var list = new List<MemoryEntry>();
+
+        lock (_lock)
+        {
+            try
+            {
+                using var conn = OpenConnection();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = """
+                    SELECT m.id, m.category, m.topic, m.keywords, m.content, m.source, m.importance, m.created_at, m.updated_at
+                    FROM memories m
+                    JOIN memories_fts f ON m.id = f.rowid
+                    WHERE memories_fts MATCH $q
+                    ORDER BY m.importance DESC, m.updated_at DESC
+                    LIMIT $lim
+                    """;
+                cmd.Parameters.AddWithValue("$q", ftsQuery);
+                cmd.Parameters.AddWithValue("$lim", maxResults);
+                using var r = cmd.ExecuteReader();
+                while (r.Read()) list.Add(ReadEntry(r));
+            }
+            catch
+            {
+                // Fallback LIKE search if FTS query contains unusual characters
+                using var conn = OpenConnection();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = """
+                    SELECT id, category, topic, keywords, content, source, importance, created_at, updated_at
+                    FROM memories
+                    WHERE topic LIKE $p OR keywords LIKE $p OR content LIKE $p
+                    ORDER BY importance DESC, updated_at DESC
+                    LIMIT $lim
+                    """;
+                cmd.Parameters.AddWithValue("$p", $"%{tokens[0]}%");
+                cmd.Parameters.AddWithValue("$lim", maxResults);
+                using var r = cmd.ExecuteReader();
+                while (r.Read()) list.Add(ReadEntry(r));
+            }
+        }
+        return list;
+    }
+
+    /// <summary>
+    /// Returns the most recent conversational turns (user + assistant) dedicated separately from long-term memory
+    /// so recent instructions and pronouns ("oradan çık", "onu aç") are NEVER crowded out by older recipes.
+    /// </summary>
+    public string FormatRecentConversation(int maxTurns = 6, int maxChars = 700)
+    {
+        var sb = new StringBuilder();
+        lock (_lock)
+        {
+            if (_currentSessionTurns.Count == 0)
+                return string.Empty;
+
+            foreach (var turn in _currentSessionTurns.TakeLast(maxTurns).Reverse())
+            {
+                int room = maxChars - sb.Length - 1;
+                if (room <= 0) break;
+                sb.Insert(0, turn[..Math.Min(room, turn.Length)] + "\n");
+            }
+        }
+        return sb.ToString().Trim();
+    }
+
+    public string BuildCompactContextSnippet(string userQuery, int maxChars = 950)
+    {
+        var lower = (userQuery ?? string.Empty).ToLowerInvariant();
+        bool asksAboutMemory = lower.Contains("hafıza") || lower.Contains("hatırl") || lower.Contains("memory") || lower.Contains("unut") || lower.Contains("ne biliyorsun");
+
+        var hits = asksAboutMemory ? GetAllMemories(10) : SearchRelevant(userQuery ?? string.Empty, 5);
+        // Always fall back to top high-importance profile/preference memories if FTS had 0 exact keyword hits
+        if (hits.Count == 0)
+            hits = GetAllMemories(12).Where(m => m.Category is "profile" or "preference").Take(4).ToList();
+
+        var sb = new StringBuilder();
+        foreach (var m in hits)
+        {
+            string line = $"- [{m.Category}|{m.Topic}|imp={m.Importance}] {m.Content}";
+            if (sb.Length + line.Length > maxChars) break;
+            sb.AppendLine(line);
+        }
+
+        return sb.Length == 0 ? "(No stored memories yet)" : sb.ToString().Trim();
+    }
+
+    public string FormatAllMemoriesSummary(int maxItems = 12)
+    {
+        var all = GetAllMemories(maxItems);
+        var tasks = GetRecentTasks(5);
+        var sb = new StringBuilder();
+        if (all.Count == 0)
+            sb.AppendLine("Kayıtlı kalıcı hafıza girişi henüz yok.");
+        else
+        {
+            sb.AppendLine($"Kayıtlı hafıza ({all.Count} kayıt):");
+            foreach (var m in all)
+                sb.AppendLine($"- [{m.Category}] {m.Topic}: {m.Content}");
+        }
+        if (tasks.Count > 0)
+        {
+            sb.AppendLine($"Son görevler ({tasks.Count}):");
+            foreach (var t in tasks)
+                sb.AppendLine($"- {(t.Succeeded ? "OK" : "DURDU")}: {t.UserCommand}");
+        }
+        return sb.ToString().Trim();
+    }
+
+    public void AddSessionTurn(string role, string text)
+    {
+        var safe = DpapiSecretStore.RedactSecrets(text.Replace('\r', ' ').Replace('\n', ' ').Trim());
+        if (string.Equals(role, "assistant", StringComparison.OrdinalIgnoreCase) && safe.Length >= 100)
+        {
+            lock (_lock)
+            {
+                _lastAssistantDraft = safe.Length > 2400 ? safe[..2400] : safe;
+                _lastAssistantDraftAtUtc = DateTimeOffset.UtcNow;
+            }
+        }
+        if (safe.Length > 600) safe = safe[..600] + "...";
+
+        lock (_lock)
+        {
+            _currentSessionTurns.Add($"{role}: {safe}");
+            // Context compaction: bound session history while preserving rich recent context
+            if (_currentSessionTurns.Count > 20)
+            {
+                var compacted = string.Join(" | ", _currentSessionTurns.Take(8));
+                _currentSessionTurns.RemoveRange(0, 8);
+                _currentSessionTurns.Insert(0, $"[Compacted summary]: {(compacted.Length > 400 ? compacted[..400] : compacted)}");
+            }
+            try
+            {
+                File.WriteAllText(
+                    Path.Combine(_memoryDir, "session.json"),
+                    JsonSerializer.Serialize(new { updatedAt = DateTimeOffset.UtcNow, recentTurns = _currentSessionTurns }, new JsonSerializerOptions { WriteIndented = true }),
+                    Encoding.UTF8);
+            }
+            catch { }
+        }
+    }
+
+    public void SaveTaskHistory(TaskHistoryEntry entry)
+    {
+        lock (_lock)
+        {
+            using var conn = OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                INSERT OR REPLACE INTO task_history (
+                    task_id, user_command, origin, routing_path, model_used, routing_rationale,
+                    succeeded, status_summary, steps_json, model_call_count, estimated_cost_usd,
+                    first_response_ms, first_action_ms, total_duration_ms, started_at, completed_at)
+                VALUES (
+                    $id, $cmd, $orig, $path, $model, $rat,
+                    $ok, $sum, $steps, $calls, $cost,
+                    $fr, $fa, $tot, $start, $end);
+                """;
+            cmd.Parameters.AddWithValue("$id", entry.TaskId);
+            cmd.Parameters.AddWithValue("$cmd", DpapiSecretStore.RedactSecrets(entry.UserCommand));
+            cmd.Parameters.AddWithValue("$orig", entry.Origin.ToString());
+            cmd.Parameters.AddWithValue("$path", entry.RoutingPath.ToString());
+            cmd.Parameters.AddWithValue("$model", entry.ModelUsed);
+            cmd.Parameters.AddWithValue("$rat", DpapiSecretStore.RedactSecrets(entry.RoutingRationale));
+            cmd.Parameters.AddWithValue("$ok", entry.Succeeded ? 1 : 0);
+            cmd.Parameters.AddWithValue("$sum", DpapiSecretStore.RedactSecrets(entry.StatusSummary));
+            cmd.Parameters.AddWithValue("$steps", JsonSerializer.Serialize(entry.StepsExecuted.Select(DpapiSecretStore.RedactSecrets)));
+            cmd.Parameters.AddWithValue("$calls", entry.ModelCallCount);
+            cmd.Parameters.AddWithValue("$cost", (double)entry.EstimatedCostUsd);
+            cmd.Parameters.AddWithValue("$fr", entry.FirstResponseMs);
+            cmd.Parameters.AddWithValue("$fa", entry.FirstActionMs);
+            cmd.Parameters.AddWithValue("$tot", entry.TotalDurationMs);
+            cmd.Parameters.AddWithValue("$start", entry.StartedAt.ToString("O"));
+            cmd.Parameters.AddWithValue("$end", (object?)entry.CompletedAt?.ToString("O") ?? DBNull.Value);
+            cmd.ExecuteNonQuery();
+            SyncTasksMirrorSafe();
+        }
+    }
+
+    public List<TaskHistoryEntry> GetRecentTasks(int limit = 50)
+    {
+        var list = new List<TaskHistoryEntry>();
+        lock (_lock)
+        {
+            using var conn = OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT * FROM task_history ORDER BY started_at DESC LIMIT $lim";
+            cmd.Parameters.AddWithValue("$lim", limit);
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                list.Add(new TaskHistoryEntry
+                {
+                    TaskId = r.GetString(0),
+                    UserCommand = r.GetString(1),
+                    Origin = Enum.TryParse<InputOrigin>(r.GetString(2), out var o) ? o : InputOrigin.Text,
+                    RoutingPath = Enum.TryParse<RoutingPath>(r.GetString(3), out var p) ? p : RoutingPath.PathC_RoutineLuna,
+                    ModelUsed = r.GetString(4),
+                    RoutingRationale = r.GetString(5),
+                    Succeeded = r.GetInt32(6) == 1,
+                    StatusSummary = r.GetString(7),
+                    StepsExecuted = JsonSerializer.Deserialize<List<string>>(r.GetString(8)) ?? new(),
+                    ModelCallCount = r.GetInt32(9),
+                    EstimatedCostUsd = Convert.ToDecimal(r.GetDouble(10)),
+                    FirstResponseMs = r.GetInt64(11),
+                    FirstActionMs = r.GetInt64(12),
+                    TotalDurationMs = r.GetInt64(13),
+                    StartedAt = DateTimeOffset.Parse(r.GetString(14)),
+                    CompletedAt = r.IsDBNull(15) ? null : DateTimeOffset.Parse(r.GetString(15))
+                });
+            }
+        }
+        return list;
+    }
+
+    public string ExportAllToJson()
+    {
+        var payload = new
+        {
+            exportedAt = DateTimeOffset.UtcNow,
+            memories = GetAllMemories(1000),
+            tasks = GetRecentTasks(200)
+        };
+        return JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true });
+    }
+
+    private void SyncMirrorFilesSafe()
+    {
+        try
+        {
+            var all = GetAllMemories(100);
+            var kw = all.SelectMany(m => m.Keywords.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                        .Distinct(StringComparer.OrdinalIgnoreCase).Take(200).ToList();
+            File.WriteAllText(Path.Combine(_memoryDir, "keywords.json"), JsonSerializer.Serialize(kw, new JsonSerializerOptions { WriteIndented = true }), Encoding.UTF8);
+
+            var sb = new StringBuilder("# CB Desktop Agent — General Memory\n\n");
+            foreach (var m in all.Take(40))
+                sb.AppendLine($"- **{m.Topic}** ({m.Category}, {m.UpdatedAt:yyyy-MM-dd}): {m.Content}");
+            File.WriteAllText(Path.Combine(_memoryDir, "general.md"), sb.ToString(), Encoding.UTF8);
+        }
+        catch { }
+    }
+
+    private void SyncTasksMirrorSafe()
+    {
+        try
+        {
+            var tasks = GetRecentTasks(30);
+            File.WriteAllText(Path.Combine(_memoryDir, "tasks.json"), JsonSerializer.Serialize(tasks, new JsonSerializerOptions { WriteIndented = true }), Encoding.UTF8);
+            var sb = new StringBuilder("# Recent Task Summary\n\n");
+            foreach (var t in tasks.Take(15))
+                sb.AppendLine($"- [{(t.Succeeded ? "OK" : "FAIL")}] {t.StartedAt:yyyy-MM-dd HH:mm} ({t.ModelUsed}): {t.UserCommand} -> {t.StatusSummary}");
+            File.WriteAllText(Path.Combine(_memoryDir, "summary.md"), sb.ToString(), Encoding.UTF8);
+        }
+        catch { }
+    }
+
+    private static MemoryEntry ReadEntry(SqliteDataReader r) => new()
+    {
+        Id = r.GetInt64(0),
+        Category = r.GetString(1),
+        Topic = r.GetString(2),
+        Keywords = r.GetString(3),
+        Content = r.GetString(4),
+        Source = r.GetString(5),
+        Importance = r.GetInt32(6),
+        CreatedAt = DateTimeOffset.Parse(r.GetString(7)),
+        UpdatedAt = DateTimeOffset.Parse(r.GetString(8))
+    };
+
+    private SqliteConnection OpenConnection()
+    {
+        Directory.CreateDirectory(_memoryDir);
+        var conn = new SqliteConnection($"Data Source={_dbPath}");
+        conn.Open();
+        return conn;
+    }
+
+    public void Dispose() { }
+}

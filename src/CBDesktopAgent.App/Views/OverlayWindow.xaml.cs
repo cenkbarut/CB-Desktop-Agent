@@ -1,0 +1,741 @@
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Threading;
+using Color = System.Windows.Media.Color;
+using Brushes = System.Windows.Media.Brushes;
+using ContextMenu = System.Windows.Controls.ContextMenu;
+using MenuItem = System.Windows.Controls.MenuItem;
+using CBDesktopAgent.Core.Audio;
+using CBDesktopAgent.Core.Localization;
+using CBDesktopAgent.Core.Models;
+using CBDesktopAgent.Core.Orchestration;
+using CBDesktopAgent.Core.Security;
+using CBDesktopAgent.Core.Storage;
+using CBDesktopAgent.Core.Vision;
+
+namespace CBDesktopAgent.App.Views;
+
+public partial class OverlayWindow : Window
+{
+    private readonly AppSettings _settings;
+    private readonly LocalizationService _loc;
+    private readonly AgentOrchestrator _orchestrator;
+    private readonly WasapiAudioEngine _audio;
+    private readonly ScreenCaptureEngine _screen;
+    private readonly CostBudgetTracker _budget;
+    private readonly ElevationService _elevation;
+    private readonly Action _openSettings;
+    private readonly Action _openHistory;
+    private readonly Action _exitApp;
+
+    private readonly DispatcherTimer _typewriterTimer;
+    private readonly DispatcherTimer _idleShrinkTimer;
+    private readonly Queue<char> _pendingChars = new();
+    private readonly StringBuilder _displayedText = new();
+    private ConfirmationRequest? _activeConfirmation;
+    private bool _isTextExpanded;
+    private bool _isShrunk;
+    private bool _isStreaming;
+    private DateTimeOffset _lastInteraction = DateTimeOffset.UtcNow;
+    private DateTimeOffset _lastParallelChatAt = DateTimeOffset.MinValue;
+
+    public bool AllowActualClose { get; set; }
+    public bool IsClosed { get; private set; }
+
+    private Action<string>? _onLangChanged;
+    private Action<AgentVisualState>? _onVisualStateChanged;
+    private Action<string, bool>? _onAssistantStreamUpdated;
+    private Action<string, bool>? _onParallelChat;
+    private Action<string>? _onTakeoverShown;
+    private Action? _onTakeoverCleared;
+    private Action<ConfirmationRequest>? _onConfirmationRequested;
+    private Action<BudgetSnapshot>? _onBudgetUpdated;
+    private Action<string>? _onRealtimeChanged;
+    private Action<string>? _onHeardTranscript;
+    private Action<ScreenSnapshot>? _onFrameCaptured;
+    private Action<double>? _onMicLevel;
+
+    public OverlayWindow(
+        AppSettings settings,
+        LocalizationService loc,
+        AgentOrchestrator orchestrator,
+        WasapiAudioEngine audio,
+        ScreenCaptureEngine screen,
+        CostBudgetTracker budget,
+        ElevationService elevation,
+        Action openSettings,
+        Action openHistory,
+        Action exitApp)
+    {
+        InitializeComponent();
+        _settings = settings;
+        _loc = loc;
+        _orchestrator = orchestrator;
+        _audio = audio;
+        _screen = screen;
+        _budget = budget;
+        _elevation = elevation;
+        _openSettings = openSettings;
+        _openHistory = openHistory;
+        _exitApp = exitApp;
+
+        _typewriterTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(16) };
+        _typewriterTimer.Tick += OnTypewriterTick;
+        _typewriterTimer.Start();
+
+        _idleShrinkTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
+        _idleShrinkTimer.Tick += OnIdleShrinkTick;
+        _idleShrinkTimer.Start();
+
+        SourceInitialized += OnSourceInitialized;
+        Loaded += OnLoaded;
+
+        WireEvents();
+        ApplyLocalization();
+        ApplyAppearance();
+    }
+
+    private void OnSourceInitialized(object? sender, EventArgs e)
+    {
+        var hwnd = new WindowInteropHelper(this).Handle;
+        ScreenCaptureEngine.OverlayWindowHandle = hwnd;
+        if (_settings.ExcludeOverlayFromCapture)
+            ScreenCaptureEngine.ExcludeWindowFromCapture(hwnd, true);
+
+        // Apply WS_EX_TOOLWINDOW so overlay doesn't clutter Alt+Tab
+        int exStyle = GetWindowLong(hwnd, GWL_EXSTYLE);
+        SetWindowLong(hwnd, GWL_EXSTYLE, exStyle | WS_EX_TOOLWINDOW);
+    }
+
+    private void OnLoaded(object sender, RoutedEventArgs e)
+    {
+        RestoreSavedPosition();
+        BtnMic.IsChecked = _settings.MicrophoneEnabled;
+        BtnScreen.IsChecked = _settings.ScreenTrackingEnabled;
+        BtnSysAudio.IsChecked = _settings.SystemAudioEnabled;
+        BtnControl.IsChecked = _settings.ComputerControlEnabled;
+        ElevatedBadge.Visibility = _elevation.IsCurrentProcessElevated() ? Visibility.Visible : Visibility.Collapsed;
+        UpdateBudgetMini(_budget.GetBudgetSnapshot());
+    }
+
+    private void SafeUi(Action action)
+    {
+        if (IsClosed || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished)
+            return;
+        try
+        {
+            if (Dispatcher.CheckAccess())
+            {
+                if (!IsClosed) action();
+            }
+            else
+            {
+                Dispatcher.BeginInvoke(() =>
+                {
+                    if (!IsClosed)
+                    {
+                        try { action(); } catch { }
+                    }
+                });
+            }
+        }
+        catch { }
+    }
+
+    public void EnsureVisibleAndTopmost(bool activate = false)
+    {
+        if (IsClosed) return;
+        try
+        {
+            if (WindowState == WindowState.Minimized)
+                WindowState = WindowState.Normal;
+            if (!IsVisible)
+                Show();
+            ExpandFromShrink();
+            Topmost = true;
+            var hwnd = new WindowInteropHelper(this).Handle;
+            if (hwnd != IntPtr.Zero)
+                SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            if (activate)
+                Activate();
+        }
+        catch { }
+    }
+
+    private void WireEvents()
+    {
+        _onLangChanged = _ => SafeUi(ApplyLocalization);
+        _onVisualStateChanged = state => SafeUi(() => ApplyVisualState(state));
+        _onAssistantStreamUpdated = (chunk, isReset) => SafeUi(() =>
+        {
+            if (WindowState == WindowState.Minimized) EnsureVisibleAndTopmost();
+            ExpandFromShrink();
+            _lastInteraction = DateTimeOffset.UtcNow;
+            if (isReset)
+            {
+                if (!_orchestrator.IsDesktopTaskActive || (DateTimeOffset.UtcNow - _lastParallelChatAt).TotalSeconds > 10)
+                {
+                    ParallelText.Text = string.Empty;
+                    ParallelText.Visibility = Visibility.Collapsed;
+                }
+                _pendingChars.Clear();
+                _displayedText.Clear();
+                TxtStreamResponse.Text = string.Empty;
+            }
+            if (!string.IsNullOrEmpty(chunk))
+            {
+                _isStreaming = true;
+                foreach (var ch in chunk) _pendingChars.Enqueue(ch);
+            }
+        });
+        _onParallelChat = (chunk, reset) => SafeUi(() =>
+        {
+            if (reset) ParallelText.Text = string.Empty;
+            if (!string.IsNullOrEmpty(chunk))
+            {
+                _lastParallelChatAt = DateTimeOffset.UtcNow;
+                ParallelText.Text += chunk;
+            }
+            ParallelText.Visibility = ParallelText.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+        });
+        _orchestrator.ParallelChatUpdated += _onParallelChat;
+        _onTakeoverShown = _ => SafeUi(() =>
+        {
+            EnsureVisibleAndTopmost();
+            TakeoverPanel.Visibility = Visibility.Visible;
+        });
+        _onTakeoverCleared = () => SafeUi(() => TakeoverPanel.Visibility = Visibility.Collapsed);
+        _onConfirmationRequested = req => SafeUi(() =>
+        {
+            EnsureVisibleAndTopmost();
+            if (req.Decision.Task.IsCompleted) return;
+            _activeConfirmation = req;
+            _ = req.Decision.Task.ContinueWith(_ => SafeUi(() =>
+            {
+                if (_activeConfirmation != req) return;
+                ConfirmPanel.Visibility = Visibility.Collapsed;
+                _activeConfirmation = null;
+            }), TaskScheduler.Default);
+            LblConfirmTitle.Text = req.Title;
+            LblConfirmDesc.Text = req.Description;
+            ConfirmPanel.Visibility = Visibility.Visible;
+        });
+        _onBudgetUpdated = snap => SafeUi(() => UpdateBudgetMini(snap));
+        _onRealtimeChanged = status => SafeUi(() => UpdateLiveTelemetryPill(status));
+        _onHeardTranscript = transcript => SafeUi(() =>
+        {
+            if (WindowState == WindowState.Minimized) EnsureVisibleAndTopmost();
+            ExpandFromShrink();
+            _lastInteraction = DateTimeOffset.UtcNow;
+            LblHeardTranscript.Text = $"🎙 \"{transcript}\"";
+            LblHeardTranscript.Visibility = Visibility.Visible;
+        });
+        _onFrameCaptured = snap => SafeUi(() =>
+        {
+            if (!string.IsNullOrWhiteSpace(snap.ActiveProcessName))
+                UpdateLiveTelemetryPill(null, snap.ActiveProcessName);
+        });
+        _onMicLevel = rms => SafeUi(() =>
+        {
+            double s = 1.0 + Math.Min(0.32, rms * 5.0);
+            AuraScale.ScaleX = s;
+            AuraScale.ScaleY = s;
+        });
+
+        _loc.LanguageChanged += _onLangChanged;
+        _orchestrator.VisualStateChanged += _onVisualStateChanged;
+        _orchestrator.AssistantStreamUpdated += _onAssistantStreamUpdated;
+        _orchestrator.TakeoverPromptShown += _onTakeoverShown;
+        _orchestrator.TakeoverPromptCleared += _onTakeoverCleared;
+        _orchestrator.ConfirmationRequested += _onConfirmationRequested;
+        _budget.BudgetUpdated += _onBudgetUpdated;
+        _orchestrator.RealtimeConnectionChanged += _onRealtimeChanged;
+        _orchestrator.HeardTranscriptUpdated += _onHeardTranscript;
+        _screen.FrameCaptured += _onFrameCaptured;
+        _audio.MicLevelChanged += _onMicLevel;
+    }
+
+    private void UnwireEvents()
+    {
+        if (_onLangChanged != null) _loc.LanguageChanged -= _onLangChanged;
+        if (_onVisualStateChanged != null) _orchestrator.VisualStateChanged -= _onVisualStateChanged;
+        if (_onAssistantStreamUpdated != null) _orchestrator.AssistantStreamUpdated -= _onAssistantStreamUpdated;
+        if (_onParallelChat != null) _orchestrator.ParallelChatUpdated -= _onParallelChat;
+        if (_onTakeoverShown != null) _orchestrator.TakeoverPromptShown -= _onTakeoverShown;
+        if (_onTakeoverCleared != null) _orchestrator.TakeoverPromptCleared -= _onTakeoverCleared;
+        if (_onConfirmationRequested != null) _orchestrator.ConfirmationRequested -= _onConfirmationRequested;
+        if (_onBudgetUpdated != null) _budget.BudgetUpdated -= _onBudgetUpdated;
+        if (_onRealtimeChanged != null) _orchestrator.RealtimeConnectionChanged -= _onRealtimeChanged;
+        if (_onHeardTranscript != null) _orchestrator.HeardTranscriptUpdated -= _onHeardTranscript;
+        if (_onFrameCaptured != null) _screen.FrameCaptured -= _onFrameCaptured;
+        if (_onMicLevel != null) _audio.MicLevelChanged -= _onMicLevel;
+    }
+
+    public void ApplyLocalization()
+    {
+        FlowDirection = _loc.CurrentFlowDirection;
+        LblMic.Text = _loc["btn_mic"];
+        LblScreen.Text = _loc["btn_screen"];
+        LblSysAudio.Text = _loc["btn_sysaudio"];
+        LblControl.Text = _loc["btn_control"];
+        LblStop.Text = _loc["btn_stop"];
+        LblTakeoverText.Text = _loc["takeover_notice"];
+        BtnLeaveToAgent.Content = _loc["btn_leave_to_agent"];
+        BtnContinueMyself.Content = _loc["btn_continue_myself"];
+        BtnApproveAction.Content = _loc["btn_approve"];
+        BtnRejectAction.Content = _loc["btn_reject"];
+        BtnSendText.Content = _loc["btn_send"];
+        if (_displayedText.Length == 0)
+            TxtStreamResponse.Text = _loc["greeting_ready"];
+    }
+
+    public void ApplyAppearance()
+    {
+        BtnScreen.IsChecked = _settings.ScreenTrackingEnabled;
+        BtnControl.IsChecked = _settings.ComputerControlEnabled;
+        BtnMic.IsChecked = _settings.MicrophoneEnabled;
+        BtnSysAudio.IsChecked = _settings.SystemAudioEnabled;
+        ControlDockBar.Visibility = _settings.CompactOrbHudMode ? Visibility.Collapsed : Visibility.Visible;
+        OverlayScaleTransform.ScaleX = Math.Clamp(_settings.OverlayScale, 0.75, 1.45);
+        OverlayScaleTransform.ScaleY = Math.Clamp(_settings.OverlayScale, 0.75, 1.45);
+        Opacity = Math.Clamp(_settings.OverlayOpacity, 0.45, 1.0);
+        var hwnd = new WindowInteropHelper(this).Handle;
+        if (hwnd != IntPtr.Zero)
+            ScreenCaptureEngine.ExcludeWindowFromCapture(hwnd, _settings.ExcludeOverlayFromCapture);
+    }
+
+    private void ToggleDetailedHudMode()
+    {
+        _settings.CompactOrbHudMode = !_settings.CompactOrbHudMode;
+        _settings.Save();
+        ControlDockBar.Visibility = _settings.CompactOrbHudMode ? Visibility.Collapsed : Visibility.Visible;
+        ExpandFromShrink();
+        _lastInteraction = DateTimeOffset.UtcNow;
+    }
+
+    private void BtnToggleDetailedHud_Click(object sender, RoutedEventArgs e)
+        => ToggleDetailedHudMode();
+
+    private void ApplyVisualState(AgentVisualState state)
+    {
+        (Color c, string key) = state switch
+        {
+            AgentVisualState.Listening => (Color.FromRgb(16, 232, 154), "state_listening"),     // Green
+            AgentVisualState.Thinking => (Color.FromRgb(59, 130, 246), "state_thinking"),       // Blue
+            AgentVisualState.Acting => (Color.FromRgb(0, 212, 255), "state_acting"),            // Blue/Cyan
+            AgentVisualState.WaitingUser => (Color.FromRgb(245, 158, 11), "state_waiting"),     // Yellow
+            AgentVisualState.ErrorOrStopped => (Color.FromRgb(239, 68, 68), "state_stopped"),   // Red
+            _ => (Color.FromRgb(16, 232, 154), "state_idle")
+        };
+
+        var brush = new SolidColorBrush(c);
+        OrbCore.Stroke = brush;
+        AuraRing.Stroke = brush;
+        OrbSpinRing.Stroke = brush;
+        OrbGlow.Color = c;
+        StateDot.Fill = brush;
+        LblState.Text = _loc[key];
+
+        if (state is AgentVisualState.Thinking or AgentVisualState.Acting or AgentVisualState.WaitingUser)
+        {
+            _lastInteraction = DateTimeOffset.UtcNow;
+            ExpandFromShrink();
+        }
+        if (state is AgentVisualState.Idle or AgentVisualState.ErrorOrStopped)
+        {
+            _isStreaming = false;
+        }
+    }
+
+    private string _lastWsLabel = "STT ✓";
+    private string _lastAppLabel = "";
+
+    private void UpdateLiveTelemetryPill(string? wsStatus = null, string? activeApp = null)
+    {
+        if (wsStatus != null)
+            _lastWsLabel = _orchestrator.VoiceStatusLabel;
+        else
+            _lastWsLabel = _orchestrator.VoiceStatusLabel;
+        if (!string.IsNullOrWhiteSpace(activeApp))
+            _lastAppLabel = activeApp.Length > 14 ? activeApp[..14] : activeApp;
+
+        LblLiveTelemetry.Text = string.IsNullOrEmpty(_lastAppLabel)
+            ? $"  •  {_lastWsLabel}"
+            : $"  •  {_lastWsLabel}  •  {_lastAppLabel}";
+    }
+
+    private void UpdateBudgetMini(BudgetSnapshot snap)
+    {
+        string fmt = snap.MonthCostUsd < 0.10m ? $"${snap.MonthCostUsd:F4}" : $"${snap.MonthCostUsd:F2}";
+        LblBudgetMini.Text = $"{fmt} / ${snap.MonthlyLimitUsd:F0}";
+        LblBudgetMini.Foreground = snap.IsOverLimit
+            ? Brushes.OrangeRed
+            : snap.IsNearLimit ? Brushes.Goldenrod : new SolidColorBrush(Color.FromRgb(226, 232, 240));
+    }
+
+    private void OnTypewriterTick(object? sender, EventArgs e)
+    {
+        if (_pendingChars.Count == 0)
+        {
+            if (!_isStreaming && TxtStreamResponse.Text.EndsWith(" ▌"))
+                TxtStreamResponse.Text = _displayedText.ToString();
+            return;
+        }
+
+        // Adaptive flush speed so real streaming never lags behind the model!
+        int batch = _pendingChars.Count > 80 ? 12 : (_pendingChars.Count > 25 ? 5 : 2);
+        for (int i = 0; i < batch && _pendingChars.Count > 0; i++)
+            _displayedText.Append(_pendingChars.Dequeue());
+
+        TxtStreamResponse.Text = _pendingChars.Count > 0 || _isStreaming
+            ? _displayedText + " ▌"
+            : _displayedText.ToString();
+
+        // Auto-expand card gently if response is long (> 320 chars) so user never has to squint
+        if (!_isTextExpanded && _displayedText.Length > 320)
+        {
+            ResponseScroller.MaxHeight = 300;
+            ResponseCard.Width = 530;
+        }
+        else if (!_isTextExpanded && _displayedText.Length <= 320)
+        {
+            ResponseScroller.MaxHeight = 240;
+            ResponseCard.Width = 470;
+        }
+
+        // Only auto-scroll to bottom if user hasn't scrolled up to read earlier lines
+        if (ResponseScroller.VerticalOffset >= ResponseScroller.ScrollableHeight - 28)
+            ResponseScroller.ScrollToEnd();
+    }
+
+    private void OnIdleShrinkTick(object? sender, EventArgs e)
+    {
+        // Recover overlay visibility/z-order if Win+D ("Show Desktop") minimized or pushed it behind Desktop during active work
+        if (_orchestrator.IsDesktopTaskActive && IsVisible)
+        {
+            if (WindowState == WindowState.Minimized)
+                WindowState = WindowState.Normal;
+            var hwnd = new WindowInteropHelper(this).Handle;
+            if (hwnd != IntPtr.Zero)
+                SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+
+        if (!_settings.AutoShrinkWhenIdle || _isShrunk || _orchestrator.IsDesktopTaskActive || IsMouseOver)
+            return;
+        if (TakeoverPanel.Visibility == Visibility.Visible || ConfirmPanel.Visibility == Visibility.Visible || TextInputBar.Visibility == Visibility.Visible)
+            return;
+        if ((DateTimeOffset.UtcNow - _lastInteraction).TotalSeconds >= Math.Max(30, _settings.AutoShrinkDelaySeconds))
+        {
+            _isShrunk = true;
+            ExpandedBody.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    private void ExpandFromShrink()
+    {
+        if (_isShrunk)
+        {
+            _isShrunk = false;
+            ExpandedBody.Visibility = Visibility.Visible;
+        }
+    }
+
+    private void Orb_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        _lastInteraction = DateTimeOffset.UtcNow;
+        if (e.ClickCount == 2)
+        {
+            _isShrunk = !_isShrunk;
+            ExpandedBody.Visibility = _isShrunk ? Visibility.Collapsed : Visibility.Visible;
+            return;
+        }
+
+        try
+        {
+            DragMove();
+            SaveCurrentPosition();
+        }
+        catch { }
+    }
+
+    private void Orb_MouseRightButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        var menu = new ContextMenu();
+        var mHudMode = new MenuItem
+        {
+            Header = _settings.CompactOrbHudMode ? "Detaylı Kontrol Modunu Aç" : "Kompakt Küre Moduna Geç"
+        };
+        mHudMode.Click += (_, _) => ToggleDetailedHudMode();
+        var mWrite = new MenuItem { Header = "Yazılı Komut Kutusu" };
+        mWrite.Click += (_, _) =>
+        {
+            ExpandFromShrink();
+            TextInputBar.Visibility = TextInputBar.Visibility == Visibility.Visible ? Visibility.Collapsed : Visibility.Visible;
+            if (TextInputBar.Visibility == Visibility.Visible) TxtUserCommand.Focus();
+        };
+        var mSettings = new MenuItem { Header = _loc["btn_settings"] };
+        mSettings.Click += (_, _) => _openSettings();
+        var mHist = new MenuItem { Header = _loc["btn_history"] };
+        mHist.Click += (_, _) => _openHistory();
+        var mStop = new MenuItem { Header = _loc["tray_stop"] };
+        mStop.Click += (_, _) => _orchestrator.EmergencyStop();
+        var mExit = new MenuItem { Header = _loc["tray_exit"] };
+        mExit.Click += (_, _) => _exitApp();
+        menu.Items.Add(mHudMode);
+        menu.Items.Add(mWrite);
+        menu.Items.Add(new Separator());
+        menu.Items.Add(mSettings);
+        menu.Items.Add(mHist);
+        menu.Items.Add(new Separator());
+        menu.Items.Add(mStop);
+        menu.Items.Add(mExit);
+        menu.IsOpen = true;
+    }
+
+    private async void BtnMic_Click(object sender, RoutedEventArgs e)
+    {
+        if (CBDesktopAgent.Core.Automation.ComputerUseEngine.IsAgentSynthesizingMouseInput)
+        {
+            BtnMic.IsChecked = _settings.MicrophoneEnabled;
+            return;
+        }
+        _lastInteraction = DateTimeOffset.UtcNow;
+        bool on = BtnMic.IsChecked == true;
+        await _orchestrator.SetMicrophoneEnabledAsync(on);
+        UpdateLiveTelemetryPill(on ? (_orchestrator.IsRealtimeConnected ? "ready" : "connecting") : "off");
+    }
+
+    private void BtnScreen_Click(object sender, RoutedEventArgs e)
+    {
+        if (CBDesktopAgent.Core.Automation.ComputerUseEngine.IsAgentSynthesizingMouseInput)
+        {
+            BtnScreen.IsChecked = _settings.ScreenTrackingEnabled;
+            return;
+        }
+        _lastInteraction = DateTimeOffset.UtcNow;
+        _settings.ScreenTrackingEnabled = BtnScreen.IsChecked == true;
+        _settings.Save();
+        if (_settings.ScreenTrackingEnabled) _screen.Start();
+        else
+        {
+            _orchestrator.StopCurrentTaskGracefully(quiet: true);
+            _ = _screen.StopAsync();
+        }
+    }
+
+    private void BtnSysAudio_Click(object sender, RoutedEventArgs e)
+    {
+        if (CBDesktopAgent.Core.Automation.ComputerUseEngine.IsAgentSynthesizingMouseInput)
+        {
+            BtnSysAudio.IsChecked = _settings.SystemAudioEnabled;
+            return;
+        }
+        _lastInteraction = DateTimeOffset.UtcNow;
+        _settings.SystemAudioEnabled = BtnSysAudio.IsChecked == true;
+        _settings.Save();
+        if (_settings.SystemAudioEnabled) _audio.StartSystemAudio();
+        else _audio.StopSystemAudio();
+    }
+
+    private void BtnControl_Click(object sender, RoutedEventArgs e)
+    {
+        if (CBDesktopAgent.Core.Automation.ComputerUseEngine.IsAgentSynthesizingMouseInput)
+        {
+            BtnControl.IsChecked = _settings.ComputerControlEnabled;
+            return;
+        }
+        _lastInteraction = DateTimeOffset.UtcNow;
+        _settings.ComputerControlEnabled = BtnControl.IsChecked == true;
+        if (!_settings.ComputerControlEnabled) _orchestrator.EmergencyStop("Bilgisayar kontrolü kapalı.");
+        _settings.Save();
+    }
+
+    private void BtnStop_Click(object sender, RoutedEventArgs e)
+    {
+        if (CBDesktopAgent.Core.Automation.ComputerUseEngine.IsAgentSynthesizingMouseInput)
+            return;
+        _lastInteraction = DateTimeOffset.UtcNow;
+        _orchestrator.EmergencyStop("Kullanıcı tarafından durduruldu.");
+    }
+
+    private void BtnToggleInput_Click(object sender, RoutedEventArgs e)
+    {
+        _lastInteraction = DateTimeOffset.UtcNow;
+        ExpandFromShrink();
+        bool show = TextInputBar.Visibility != Visibility.Visible;
+        TextInputBar.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+        if (show)
+        {
+            Activate();
+            TxtUserCommand.Focus();
+        }
+    }
+
+    private void BtnHistory_Click(object sender, RoutedEventArgs e) => _openHistory();
+    private void BtnSettings_Click(object sender, RoutedEventArgs e) => _openSettings();
+
+    private void BtnExpandText_Click(object sender, RoutedEventArgs e)
+    {
+        _lastInteraction = DateTimeOffset.UtcNow;
+        _isTextExpanded = !_isTextExpanded;
+        ResponseScroller.MaxHeight = _isTextExpanded ? 460 : 240;
+        ResponseCard.Width = _isTextExpanded ? 590 : 470;
+    }
+
+    private void BtnCopyText_Click(object sender, RoutedEventArgs e)
+    {
+        _lastInteraction = DateTimeOffset.UtcNow;
+        try
+        {
+            var text = _displayedText.Length > 0 ? _displayedText.ToString() : TxtStreamResponse.Text;
+            if (!string.IsNullOrWhiteSpace(text))
+                System.Windows.Clipboard.SetText(text);
+        }
+        catch { }
+    }
+
+    private void ResponseScroller_PreviewMouseWheel(object sender, MouseWheelEventArgs e)
+    {
+        _lastInteraction = DateTimeOffset.UtcNow;
+        ResponseScroller.ScrollToVerticalOffset(ResponseScroller.VerticalOffset - e.Delta * 0.6);
+        e.Handled = true;
+    }
+
+    private void BtnLeaveToAgent_Click(object sender, RoutedEventArgs e)
+    {
+        TakeoverPanel.Visibility = Visibility.Collapsed;
+        // Restore foreground focus directly from the UI thread back to the user's latest active external window
+        // BEFORE resuming AgentOrchestrator so the first resumed action never sees CBDesktopAgent in focus!
+        if (_screen.LastExternalWindowHandle != IntPtr.Zero)
+            CBDesktopAgent.Core.Automation.UiAutomationEngine.TryFocus(_screen.LastExternalWindowHandle);
+        _orchestrator.ResolveUserTakeover(handBackToAgent: true);
+    }
+
+    private void BtnContinueMyself_Click(object sender, RoutedEventArgs e)
+    {
+        TakeoverPanel.Visibility = Visibility.Collapsed;
+        _orchestrator.ResolveUserTakeover(handBackToAgent: false);
+    }
+
+    private void BtnApproveAction_Click(object sender, RoutedEventArgs e)
+    {
+        ConfirmPanel.Visibility = Visibility.Collapsed;
+        // Restore focus straight back to the external target window from the UI thread BEFORE waking ComputerUseEngine!
+        if (_screen.LastExternalWindowHandle != IntPtr.Zero)
+            CBDesktopAgent.Core.Automation.UiAutomationEngine.TryFocus(_screen.LastExternalWindowHandle);
+        _activeConfirmation?.Decision.TrySetResult(true);
+        _activeConfirmation = null;
+    }
+
+    private void BtnRejectAction_Click(object sender, RoutedEventArgs e)
+    {
+        ConfirmPanel.Visibility = Visibility.Collapsed;
+        _activeConfirmation?.Decision.TrySetResult(false);
+        _activeConfirmation = null;
+    }
+
+    private void BtnSendText_Click(object sender, RoutedEventArgs e) => SubmitTextCommand();
+
+    private void TxtUserCommand_KeyDown(object sender, System.Windows.Input.KeyEventArgs e)
+    {
+        if (e.Key == Key.Enter)
+        {
+            e.Handled = true;
+            SubmitTextCommand();
+        }
+    }
+
+    private void SubmitTextCommand()
+    {
+        var cmd = TxtUserCommand.Text.Trim();
+        if (string.IsNullOrEmpty(cmd)) return;
+        TxtUserCommand.Clear();
+        _lastInteraction = DateTimeOffset.UtcNow;
+        LblHeardTranscript.Text = $"⌨ \"{cmd}\"";
+        LblHeardTranscript.Visibility = Visibility.Visible;
+        if (_screen.LastExternalWindowHandle != IntPtr.Zero)
+            CBDesktopAgent.Core.Automation.UiAutomationEngine.TryFocus(_screen.LastExternalWindowHandle);
+        _ = _orchestrator.SubmitCommandAsync(cmd, InputOrigin.Text);
+    }
+
+    public void RestoreSavedPosition()
+    {
+        var wa = SystemParameters.WorkArea;
+        if (_settings.OverlayLeft >= SystemParameters.VirtualScreenLeft - 50 &&
+            _settings.OverlayLeft <= SystemParameters.VirtualScreenLeft + SystemParameters.VirtualScreenWidth - 100 &&
+            _settings.OverlayTop >= SystemParameters.VirtualScreenTop - 50 &&
+            _settings.OverlayTop <= SystemParameters.VirtualScreenTop + SystemParameters.VirtualScreenHeight - 100)
+        {
+            Left = _settings.OverlayLeft;
+            Top = _settings.OverlayTop;
+        }
+        else
+        {
+            Left = wa.Right - 490;
+            Top = wa.Top + 28;
+        }
+    }
+
+    private void SaveCurrentPosition()
+    {
+        _settings.OverlayLeft = Left;
+        _settings.OverlayTop = Top;
+        _settings.Save();
+    }
+
+    protected override void OnPreviewKeyDown(System.Windows.Input.KeyEventArgs e)
+    {
+        // Never allow Alt+F4 (from user or automated desktop tasks) to accidentally close the assistant overlay
+        if (e.Key == Key.System && e.SystemKey == Key.F4)
+        {
+            e.Handled = true;
+            return;
+        }
+        base.OnPreviewKeyDown(e);
+    }
+
+    protected override void OnClosing(System.ComponentModel.CancelEventArgs e)
+    {
+        // Indestructible overlay: ignore accidental WM_CLOSE / Alt+F4 unless App.ShutdownCleanlyAsync explicitly sets AllowActualClose!
+        if (!AllowActualClose)
+        {
+            e.Cancel = true;
+            EnsureVisibleAndTopmost();
+            return;
+        }
+        base.OnClosing(e);
+    }
+
+    protected override void OnClosed(EventArgs e)
+    {
+        IsClosed = true;
+        try
+        {
+            var hwnd = new WindowInteropHelper(this).Handle;
+            if (hwnd != IntPtr.Zero && ScreenCaptureEngine.OverlayWindowHandle == hwnd)
+                ScreenCaptureEngine.OverlayWindowHandle = IntPtr.Zero;
+        }
+        catch { }
+        UnwireEvents();
+        _typewriterTimer.Stop();
+        _idleShrinkTimer.Stop();
+        base.OnClosed(e);
+    }
+
+    private const int GWL_EXSTYLE = -20;
+    private const int WS_EX_TOOLWINDOW = 0x00000080;
+    private static readonly IntPtr HWND_TOPMOST = new(-1);
+    private const uint SWP_NOSIZE = 0x0001;
+    private const uint SWP_NOMOVE = 0x0002;
+    private const uint SWP_NOACTIVATE = 0x0010;
+    private const uint SWP_SHOWWINDOW = 0x0040;
+
+    [DllImport("user32.dll")] private static extern int GetWindowLong(IntPtr hwnd, int index);
+    [DllImport("user32.dll")] private static extern int SetWindowLong(IntPtr hwnd, int index, int newStyle);
+    [DllImport("user32.dll", SetLastError = true)] private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+}

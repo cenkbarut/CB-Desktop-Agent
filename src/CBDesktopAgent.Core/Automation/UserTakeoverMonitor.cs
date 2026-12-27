@@ -1,0 +1,217 @@
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+
+namespace CBDesktopAgent.Core.Automation;
+
+/// <summary>
+/// Distinguishes physical user mouse/keyboard input from synthetic agent input (via AGENT_INPUT_MAGIC and LL*_INJECTED flags)
+/// and provides an instant global Emergency Stop hotkey (Ctrl+Alt+Shift+Escape or Pause/Break when acting).
+/// </summary>
+public sealed class UserTakeoverMonitor : IDisposable
+{
+    private Thread? _hookThread;
+    private uint _hookThreadId;
+    private IntPtr _mouseHook = IntPtr.Zero;
+    private IntPtr _keyboardHook = IntPtr.Zero;
+    private LowLevelProc? _mouseProc;
+    private LowLevelProc? _keyboardProc;
+    private volatile bool _isAgentExecuting;
+    private volatile bool _pauseOnUserInput = true;
+    private int _lastPhysicalX = int.MinValue;
+    private int _lastPhysicalY = int.MinValue;
+    private long _suppressMoveUntilTick;
+    private DateTimeOffset _lastTakeoverRaise = DateTimeOffset.MinValue;
+
+    public event Action<string>? UserTakeoverDetected;
+    public event Action? EmergencyStopTriggered;
+
+    public bool IsRunning => _hookThread != null && _hookThread.IsAlive;
+
+    public void SetAgentExecuting(bool executing, bool pauseOnUserInput = true)
+    {
+        _isAgentExecuting = executing;
+        _pauseOnUserInput = pauseOnUserInput;
+        if (executing)
+        {
+            _lastPhysicalX = int.MinValue;
+            _lastPhysicalY = int.MinValue;
+        }
+    }
+
+    /// <summary>
+    /// Briefly ignores residual physical mouse-move jitter right after the user clicks "Ajana bırak"
+    /// so lifting a hand off the mouse never immediately re-triggers takeover.
+    /// Explicit physical clicks and keyboard input still pause immediately.
+    /// </summary>
+    public void SuppressMoveGraceWindow(int milliseconds = 450)
+    {
+        Volatile.Write(ref _suppressMoveUntilTick, Environment.TickCount64 + Math.Clamp(milliseconds, 0, 2000));
+        _lastPhysicalX = int.MinValue;
+        _lastPhysicalY = int.MinValue;
+    }
+
+    internal bool TriggerTakeoverForTest(string source = "mouse_move")
+    {
+        if (!_isAgentExecuting || !_pauseOnUserInput)
+            return false;
+        _isAgentExecuting = false;
+        UserTakeoverDetected?.Invoke(source);
+        return true;
+    }
+
+    public void Start()
+    {
+        if (IsRunning) return;
+        _hookThread = new Thread(HookMessageLoop)
+        {
+            IsBackground = true,
+            Name = "CBDesktopAgent-InputHook"
+        };
+        _hookThread.Start();
+    }
+
+    private void HookMessageLoop()
+    {
+        _hookThreadId = GetCurrentThreadId();
+        _mouseProc = MouseHookCallback;
+        _keyboardProc = KeyboardHookCallback;
+
+        IntPtr hMod = GetModuleHandle(Process.GetCurrentProcess().MainModule?.ModuleName);
+        _mouseHook = SetWindowsHookEx(WH_MOUSE_LL, _mouseProc, hMod, 0);
+        _keyboardHook = SetWindowsHookEx(WH_KEYBOARD_LL, _keyboardProc, hMod, 0);
+
+        while (GetMessage(out MSG msg, IntPtr.Zero, 0, 0) > 0)
+        {
+            TranslateMessage(ref msg);
+            DispatchMessage(ref msg);
+        }
+
+        if (_mouseHook != IntPtr.Zero) { UnhookWindowsHookEx(_mouseHook); _mouseHook = IntPtr.Zero; }
+        if (_keyboardHook != IntPtr.Zero) { UnhookWindowsHookEx(_keyboardHook); _keyboardHook = IntPtr.Zero; }
+    }
+
+    private IntPtr MouseHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
+    {
+        if (nCode >= 0 && _isAgentExecuting && _pauseOnUserInput)
+        {
+            var info = Marshal.PtrToStructure<MSLLHOOKSTRUCT>(lParam);
+            bool isAgentSynthetic = info.dwExtraInfo == NativeInputEngine.AgentInputMagic ||
+                                    (info.flags & LLMHF_INJECTED) != 0;
+
+            if (!isAgentSynthetic)
+            {
+                int msg = wParam.ToInt32();
+                bool isClick = msg is WM_LBUTTONDOWN or WM_RBUTTONDOWN or WM_MBUTTONDOWN;
+                bool isSignificantMove = false;
+
+                if (msg == WM_MOUSEMOVE)
+                {
+                    if (Environment.TickCount64 < Volatile.Read(ref _suppressMoveUntilTick))
+                    {
+                        _lastPhysicalX = info.pt.X;
+                        _lastPhysicalY = info.pt.Y;
+                    }
+                    else if (_lastPhysicalX == int.MinValue)
+                    {
+                        _lastPhysicalX = info.pt.X;
+                        _lastPhysicalY = info.pt.Y;
+                    }
+                    else if (double.Hypot(info.pt.X - _lastPhysicalX, info.pt.Y - _lastPhysicalY) >= 18)
+                    {
+                        isSignificantMove = true;
+                        _lastPhysicalX = info.pt.X;
+                        _lastPhysicalY = info.pt.Y;
+                    }
+                }
+
+                if (isClick || isSignificantMove)
+                {
+                    RaiseTakeoverThrottled(isClick ? "mouse_click" : "mouse_move");
+                }
+            }
+        }
+        return CallNextHookEx(_mouseHook, nCode, wParam, lParam);
+    }
+
+    private IntPtr KeyboardHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
+    {
+        if (nCode >= 0 && (wParam.ToInt32() == WM_KEYDOWN || wParam.ToInt32() == WM_SYSKEYDOWN))
+        {
+            var info = Marshal.PtrToStructure<KBDLLHOOKSTRUCT>(lParam);
+            bool isAgentSynthetic = info.dwExtraInfo == NativeInputEngine.AgentInputMagic ||
+                                    (info.flags & LLKHF_INJECTED) != 0;
+
+            if (!isAgentSynthetic)
+            {
+                // Global Emergency Stop: Ctrl + Alt + Shift + Escape
+                if (info.vkCode == 0x1B && IsPressed(0x11) && IsPressed(0x12) && IsPressed(0x10))
+                {
+                    Task.Run(() => EmergencyStopTriggered?.Invoke());
+                }
+                else if (_isAgentExecuting && _pauseOnUserInput)
+                {
+                    // Ignore lone modifier presses unless user actually types
+                    if (info.vkCode is not (0x10 or 0x11 or 0x12 or 0xA0 or 0xA1 or 0xA2 or 0xA3 or 0xA4 or 0xA5))
+                    {
+                        RaiseTakeoverThrottled($"keyboard_vk_{info.vkCode}");
+                    }
+                }
+            }
+        }
+        return CallNextHookEx(_keyboardHook, nCode, wParam, lParam);
+    }
+
+    private void RaiseTakeoverThrottled(string source)
+    {
+        var now = DateTimeOffset.UtcNow;
+        if ((now - _lastTakeoverRaise).TotalMilliseconds < 350)
+            return;
+        _lastTakeoverRaise = now;
+        _isAgentExecuting = false;
+        Task.Run(() => UserTakeoverDetected?.Invoke(source));
+    }
+
+    private static bool IsPressed(int vk) => (GetAsyncKeyState(vk) & 0x8000) != 0;
+
+    public void Stop()
+    {
+        if (_hookThreadId != 0)
+        {
+            PostThreadMessage(_hookThreadId, WM_QUIT, IntPtr.Zero, IntPtr.Zero);
+            _hookThread?.Join(1000);
+            _hookThreadId = 0;
+            _hookThread = null;
+        }
+    }
+
+    public void Dispose() => Stop();
+
+    private delegate IntPtr LowLevelProc(int nCode, IntPtr wParam, IntPtr lParam);
+    private const int WH_KEYBOARD_LL = 13;
+    private const int WH_MOUSE_LL = 14;
+    private const int WM_MOUSEMOVE = 0x0200;
+    private const int WM_LBUTTONDOWN = 0x0201;
+    private const int WM_RBUTTONDOWN = 0x0204;
+    private const int WM_MBUTTONDOWN = 0x0207;
+    private const int WM_KEYDOWN = 0x0100;
+    private const int WM_SYSKEYDOWN = 0x0104;
+    private const uint WM_QUIT = 0x0012;
+    private const uint LLMHF_INJECTED = 0x00000001;
+    private const uint LLKHF_INJECTED = 0x00000010;
+
+    [StructLayout(LayoutKind.Sequential)] private struct POINT { public int X, Y; }
+    [StructLayout(LayoutKind.Sequential)] private struct MSG { public IntPtr hwnd; public uint message; public IntPtr wParam; public IntPtr lParam; public uint time; public POINT pt; }
+    [StructLayout(LayoutKind.Sequential)] private struct MSLLHOOKSTRUCT { public POINT pt; public uint mouseData, flags, time; public UIntPtr dwExtraInfo; }
+    [StructLayout(LayoutKind.Sequential)] private struct KBDLLHOOKSTRUCT { public uint vkCode, scanCode, flags, time; public UIntPtr dwExtraInfo; }
+
+    [DllImport("user32.dll", SetLastError = true)] private static extern IntPtr SetWindowsHookEx(int idHook, LowLevelProc lpfn, IntPtr hMod, uint dwThreadId);
+    [DllImport("user32.dll", SetLastError = true)] private static extern bool UnhookWindowsHookEx(IntPtr hhk);
+    [DllImport("user32.dll")] private static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr GetModuleHandle(string? lpModuleName);
+    [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll")] private static extern int GetMessage(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax);
+    [DllImport("user32.dll")] private static extern bool TranslateMessage(ref MSG lpMsg);
+    [DllImport("user32.dll")] private static extern IntPtr DispatchMessage(ref MSG lpMsg);
+    [DllImport("user32.dll")] private static extern bool PostThreadMessage(uint threadId, uint msg, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int vKey);
+}

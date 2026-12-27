@@ -1,0 +1,534 @@
+using CBDesktopAgent.Core.Models;
+using NAudio.CoreAudioApi;
+using NAudio.Wave;
+
+namespace CBDesktopAgent.Core.Audio;
+
+public sealed record AudioDeviceInfo(string Id, string Name, bool IsDefault);
+
+/// <summary>
+/// Native Windows WASAPI Microphone & WASAPI Loopback System Audio capture engine.
+/// - Stateful streaming resampler to 24 kHz mono PCM16 (zero per-chunk artifacts, non-blocking callbacks).
+/// - Fast utterance assembler for gpt-transcribe (~340ms end-of-speech) AND continuous streaming for Realtime Mini.
+/// - Acoustic Echo Gate: when system audio (YouTube/media) is playing, raises mic trigger floor to prevent speaker bleed.
+/// - Bounded in-memory 15-second system audio rolling buffer for on-demand media/meeting analysis (never persisted to disk).
+/// - Native Windows WASAPI Master Volume control. ZERO TTS / ZERO AI audio output.
+/// </summary>
+public sealed class WasapiAudioEngine : IDisposable
+{
+    private const int TargetSampleRate = 24000;
+    private const int MaxSystemAudioBufferBytes = TargetSampleRate * 2 * 15; // 15s rolling RAM buffer
+    private readonly AppSettings _settings;
+    private readonly AdaptiveVoiceDetector _vad = new();
+    private readonly object _micLock = new();
+    private readonly object _sysLock = new();
+
+    private WasapiCapture? _micCapture;
+    private WasapiLoopbackCapture? _loopbackCapture;
+    private readonly Queue<byte[]> _preSpeechRing = new();
+    private int _preSpeechBytes;
+    private readonly MemoryStream _utteranceBuffer = new(192000);
+    private readonly Queue<byte[]> _systemAudioRing = new();
+    private int _systemAudioRingBytes;
+
+    private bool _micSpeaking;
+    private DateTimeOffset _lastVoiceDetectedAt = DateTimeOffset.MinValue;
+    private DateTimeOffset _speechStartedAt = DateTimeOffset.MinValue;
+
+    // Stateful linear resampler state (persists smoothly across WASAPI callbacks)
+    private double _micResamplePos;
+    private float _micPrevSample;
+    private double _sysResamplePos;
+    private float _sysPrevSample;
+
+    public bool IsMicrophoneRunning { get; private set; }
+    public bool IsSystemAudioRunning { get; private set; }
+    public double CurrentMicLevel { get; private set; }
+    public double CurrentSystemAudioLevel { get; private set; }
+    public bool IsUserSpeaking => _micSpeaking;
+
+    public event Action<byte[], AudioSourceKind>? Pcm24kAudioChunkReady;
+    public event Action<byte[], double, long>? UserUtteranceCaptured; // (pcm24kBytes, durationSec, vadLatencyMs)
+    public event Action? UserSpeechStarted;
+    public event Action<long>? UserSpeechEnded;
+    public event Action<double>? MicLevelChanged;
+    public event Action<double>? SystemAudioLevelChanged;
+    public event Action<string>? AudioError;
+
+    public WasapiAudioEngine(AppSettings settings)
+    {
+        _settings = settings;
+    }
+
+    public static List<AudioDeviceInfo> ListMicrophoneDevices()
+    {
+        var result = new List<AudioDeviceInfo>();
+        try
+        {
+            using var enumerator = new MMDeviceEnumerator();
+            string? defaultId = null;
+            try
+            {
+                using var def = enumerator.GetDefaultAudioEndpoint(DataFlow.Capture, Role.Communications);
+                defaultId = def.ID;
+            }
+            catch { }
+
+            var devices = enumerator.EnumerateAudioEndPoints(DataFlow.Capture, DeviceState.Active);
+            foreach (var d in devices)
+            {
+                result.Add(new AudioDeviceInfo(d.ID, d.FriendlyName, d.ID == defaultId));
+                d.Dispose();
+            }
+        }
+        catch { }
+        return result;
+    }
+
+    public static (bool Success, int NewPercent, string Message) AdjustMasterVolume(float deltaRatio)
+    {
+        try
+        {
+            using var enumerator = new MMDeviceEnumerator();
+            using var dev = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+            var vol = dev.AudioEndpointVolume;
+            if (vol.Mute && deltaRatio > 0) vol.Mute = false;
+            float next = Math.Clamp(vol.MasterVolumeLevelScalar + deltaRatio, 0f, 1f);
+            vol.MasterVolumeLevelScalar = next;
+            int pct = (int)Math.Round(next * 100);
+            return (true, pct, $"Windows sesi %{pct} seviyesine ayarlandı.");
+        }
+        catch (Exception ex)
+        {
+            return (false, 0, $"Ses seviyesi ayarlanamadı: {ex.Message}");
+        }
+    }
+
+    public static (bool Success, int NewPercent, string Message) SetMasterVolumePercent(int percent)
+    {
+        try
+        {
+            using var enumerator = new MMDeviceEnumerator();
+            using var dev = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+            var vol = dev.AudioEndpointVolume;
+            float scalar = Math.Clamp(percent / 100f, 0f, 1f);
+            if (scalar > 0 && vol.Mute) vol.Mute = false;
+            vol.MasterVolumeLevelScalar = scalar;
+            int pct = (int)Math.Round(scalar * 100);
+            return (true, pct, $"Windows sesi %{pct} olarak ayarlandı.");
+        }
+        catch (Exception ex)
+        {
+            return (false, 0, $"Ses seviyesi ayarlanamadı: {ex.Message}");
+        }
+    }
+
+    public static (bool Success, bool IsMuted, string Message) SetMasterMute(bool muted = true)
+    {
+        try
+        {
+            using var enumerator = new MMDeviceEnumerator();
+            using var dev = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+            var vol = dev.AudioEndpointVolume;
+            vol.Mute = muted;
+            return (true, vol.Mute, vol.Mute ? "Windows sesi kapatıldı (sessiz)." : $"Windows sesi açıldı (%{(int)Math.Round(vol.MasterVolumeLevelScalar * 100)}).");
+        }
+        catch (Exception ex)
+        {
+            return (false, false, $"Sessize alma hatası: {ex.Message}");
+        }
+    }
+
+    public static List<string> GetActiveAudioSessionNames()
+    {
+        var list = new List<string>();
+        try
+        {
+            using var enumerator = new MMDeviceEnumerator();
+            using var dev = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+            var sessions = dev.AudioSessionManager.Sessions;
+            for (int i = 0; i < sessions.Count; i++)
+            {
+                var s = sessions[i];
+                if (s.State == NAudio.CoreAudioApi.Interfaces.AudioSessionState.AudioSessionStateActive)
+                {
+                    var name = s.DisplayName;
+                    if (string.IsNullOrWhiteSpace(name) && s.GetProcessID > 0)
+                    {
+                        try { using var p = System.Diagnostics.Process.GetProcessById((int)s.GetProcessID); name = p.ProcessName; } catch { }
+                    }
+                    if (!string.IsNullOrWhiteSpace(name)) list.Add(name);
+                }
+            }
+        }
+        catch { }
+        return list.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
+    /// <summary>
+    /// Returns an in-memory snapshot of the last <=15s of active system audio (strictly non-authoritative media context).
+    /// </summary>
+    public byte[] SnapshotRecentSystemAudioPcm24k()
+    {
+        lock (_sysLock)
+        {
+            if (_systemAudioRing.Count == 0) return Array.Empty<byte>();
+            using var ms = new MemoryStream(_systemAudioRingBytes);
+            foreach (var chunk in _systemAudioRing)
+                ms.Write(chunk, 0, chunk.Length);
+            return ms.ToArray();
+        }
+    }
+
+    public void StartMicrophone()
+    {
+        lock (_micLock)
+        {
+            if (IsMicrophoneRunning) return;
+            try
+            {
+                _micResamplePos = 0;
+                _micPrevSample = 0;
+                _vad.Reset();
+                _preSpeechRing.Clear();
+            _preSpeechBytes = 0;
+                _utteranceBuffer.SetLength(0);
+                _micSpeaking = false;
+
+                using var enumerator = new MMDeviceEnumerator();
+                MMDevice? device = null;
+                if (!string.IsNullOrWhiteSpace(_settings.SelectedMicrophoneDeviceId))
+                {
+                    try { device = enumerator.GetDevice(_settings.SelectedMicrophoneDeviceId); } catch { }
+                }
+                device ??= enumerator.GetDefaultAudioEndpoint(DataFlow.Capture, Role.Communications);
+
+                _micCapture = new WasapiCapture(device);
+                _micCapture.DataAvailable += OnMicDataAvailable;
+                _micCapture.RecordingStopped += OnMicRecordingStopped;
+                _micCapture.StartRecording();
+                IsMicrophoneRunning = true;
+            }
+            catch (Exception ex)
+            {
+                AudioError?.Invoke($"Microphone init error: {ex.Message}");
+                StopMicrophoneInternal();
+            }
+        }
+    }
+
+    public void StopMicrophone()
+    {
+        lock (_micLock) StopMicrophoneInternal();
+    }
+
+    private void StopMicrophoneInternal()
+    {
+        if (_micCapture != null)
+        {
+            try
+            {
+                _micCapture.DataAvailable -= OnMicDataAvailable;
+                _micCapture.RecordingStopped -= OnMicRecordingStopped;
+                _micCapture.StopRecording();
+                _micCapture.Dispose();
+            }
+            catch { }
+            _micCapture = null;
+        }
+        IsMicrophoneRunning = false;
+        _micSpeaking = false;
+        _preSpeechRing.Clear();
+            _preSpeechBytes = 0;
+        _utteranceBuffer.SetLength(0);
+        CurrentMicLevel = 0;
+    }
+
+    public void StartSystemAudio()
+    {
+        lock (_sysLock)
+        {
+            if (IsSystemAudioRunning) return;
+            try
+            {
+                _sysResamplePos = 0;
+                _sysPrevSample = 0;
+                _systemAudioRing.Clear();
+                _systemAudioRingBytes = 0;
+                _loopbackCapture = new WasapiLoopbackCapture();
+                _loopbackCapture.DataAvailable += OnSystemDataAvailable;
+                _loopbackCapture.RecordingStopped += OnSystemRecordingStopped;
+                _loopbackCapture.StartRecording();
+                IsSystemAudioRunning = true;
+            }
+            catch (Exception ex)
+            {
+                AudioError?.Invoke($"System audio loopback error: {ex.Message}");
+                StopSystemAudioInternal();
+            }
+        }
+    }
+
+    public void StopSystemAudio()
+    {
+        lock (_sysLock) StopSystemAudioInternal();
+    }
+
+    private void StopSystemAudioInternal()
+    {
+        if (_loopbackCapture != null)
+        {
+            try
+            {
+                _loopbackCapture.DataAvailable -= OnSystemDataAvailable;
+                _loopbackCapture.RecordingStopped -= OnSystemRecordingStopped;
+                _loopbackCapture.StopRecording();
+                _loopbackCapture.Dispose();
+            }
+            catch { }
+            _loopbackCapture = null;
+        }
+        IsSystemAudioRunning = false;
+        _systemAudioRing.Clear();
+        _systemAudioRingBytes = 0;
+        CurrentSystemAudioLevel = 0;
+        _vad.ClearSystemAudio();
+    }
+
+    private void OnMicDataAvailable(object? sender, WaveInEventArgs e)
+    {
+        if (e.BytesRecorded <= 0 || _micCapture == null) return;
+        try
+        {
+            var (pcm24k, rms) = ResampleToPcm24kMono(
+                e.Buffer, e.BytesRecorded, _micCapture.WaveFormat,
+                _settings.EnableNoiseGate, ref _micResamplePos, ref _micPrevSample);
+
+            CurrentMicLevel = rms;
+            MicLevelChanged?.Invoke(rms);
+
+            if (pcm24k.Length == 0) return;
+
+            var now = DateTimeOffset.UtcNow;
+
+            // Self-calibrating adaptive VAD: automatically handles headsets (zero bleed -> stays sensitive during loud videos)
+            // AND laptop built-in speakers/mics (measures real acoustic coupling ratio so video bleed is ignored while speech triggers cleanly).
+            bool isSpeech = _vad.ProcessMicFrame(
+                micRms: rms,
+                isSystemAudioRunning: IsSystemAudioRunning,
+                echoGateEnabled: _settings.EnableSpeakerEchoGate,
+                configuredVadThreshold: _settings.VadEnergyThreshold,
+                currentlySpeaking: _micSpeaking);
+            bool isSttMode = _settings.VoiceEngine == VoiceEngineMode.TranscribeStt;
+
+            if (isSpeech)
+            {
+                _lastVoiceDetectedAt = now;
+                if (!_micSpeaking)
+                {
+                    _micSpeaking = true;
+                    _speechStartedAt = now;
+                    _utteranceBuffer.SetLength(0);
+                    Task.Run(() => UserSpeechStarted?.Invoke());
+
+                    while (_preSpeechRing.Count > 0)
+                    {
+                        var buffered = _preSpeechRing.Dequeue();
+                        _preSpeechBytes -= buffered.Length;
+                        if (isSttMode) _utteranceBuffer.Write(buffered, 0, buffered.Length);
+                        else Pcm24kAudioChunkReady?.Invoke(buffered, AudioSourceKind.Microphone);
+                    }
+                }
+
+                if (isSttMode)
+                {
+                    _utteranceBuffer.Write(pcm24k, 0, pcm24k.Length);
+                    // Cap single utterance at 25 seconds so runaway noise can never stall or waste money
+                    if ((now - _speechStartedAt).TotalSeconds >= 25.0)
+                        FlushSttUtterance(now);
+                }
+                else
+                {
+                    Pcm24kAudioChunkReady?.Invoke(pcm24k, AudioSourceKind.Microphone);
+                }
+            }
+            else if (_micSpeaking)
+            {
+                if (isSttMode) _utteranceBuffer.Write(pcm24k, 0, pcm24k.Length);
+                else Pcm24kAudioChunkReady?.Invoke(pcm24k, AudioSourceKind.Microphone);
+
+                double silenceMs = (now - _lastVoiceDetectedAt).TotalMilliseconds;
+                int endWindowMs = isSttMode
+                    ? Math.Clamp(_settings.VadSilenceEndMs, 260, 1200)          // Respects user/default 540ms so Turkish pauses never split sentences!
+                    : Math.Clamp(_settings.VadSilenceEndMs + 100, 350, 1200);   // Clean tail for Realtime server_vad
+
+                if (silenceMs >= endWindowMs)
+                {
+                    if (isSttMode)
+                    {
+                        FlushSttUtterance(now);
+                    }
+                    else
+                    {
+                        _micSpeaking = false;
+                        Task.Run(() => UserSpeechEnded?.Invoke((long)silenceMs));
+                    }
+                }
+            }
+            else
+            {
+                _preSpeechRing.Enqueue(pcm24k);
+                _preSpeechBytes += pcm24k.Length;
+                int limit = Math.Clamp(_settings.VadPreSpeechBufferMs, 100, 1000) * (TargetSampleRate * 2 / 1000);
+                while (_preSpeechRing.TryPeek(out var head) && _preSpeechBytes - head.Length >= limit)
+                    _preSpeechBytes -= _preSpeechRing.Dequeue().Length;
+            }
+        }
+        catch (Exception ex)
+        {
+            AudioError?.Invoke($"Mic processing error: {ex.Message}");
+        }
+    }
+
+    private void FlushSttUtterance(DateTimeOffset now)
+    {
+        _micSpeaking = false;
+        long silenceMs = (long)(now - _lastVoiceDetectedAt).TotalMilliseconds;
+        var bytes = _utteranceBuffer.ToArray();
+        _utteranceBuffer.SetLength(0);
+
+        double durationSec = bytes.Length / (TargetSampleRate * 2.0);
+        // Ignore tiny <0.30s pops/clicks so keyboard taps never fire STT calls
+        if (durationSec >= 0.30)
+        {
+            // Preserve capture order. The orchestrator enqueues PCM without blocking the audio callback.
+            UserSpeechEnded?.Invoke(silenceMs);
+            UserUtteranceCaptured?.Invoke(bytes, durationSec, silenceMs);
+        }
+    }
+
+    private void OnSystemDataAvailable(object? sender, WaveInEventArgs e)
+    {
+        if (e.BytesRecorded <= 0 || _loopbackCapture == null) return;
+        try
+        {
+            var (pcm24k, rms) = ResampleToPcm24kMono(
+                e.Buffer, e.BytesRecorded, _loopbackCapture.WaveFormat,
+                applyNoiseGate: false, ref _sysResamplePos, ref _sysPrevSample);
+
+            CurrentSystemAudioLevel = rms;
+            _vad.OnSystemAudioFrame(rms);
+            SystemAudioLevelChanged?.Invoke(rms);
+
+            if (rms >= 0.01 && pcm24k.Length > 0)
+            {
+                lock (_sysLock)
+                {
+                    _systemAudioRing.Enqueue(pcm24k);
+                    _systemAudioRingBytes += pcm24k.Length;
+                    while (_systemAudioRingBytes > MaxSystemAudioBufferBytes && _systemAudioRing.Count > 0)
+                    {
+                        var old = _systemAudioRing.Dequeue();
+                        _systemAudioRingBytes -= old.Length;
+                    }
+                }
+                Pcm24kAudioChunkReady?.Invoke(pcm24k, AudioSourceKind.SystemLoopback);
+            }
+        }
+        catch { }
+    }
+
+    private void OnMicRecordingStopped(object? sender, StoppedEventArgs e)
+    {
+        if (e.Exception != null)
+            AudioError?.Invoke($"Microphone disconnected/stopped: {e.Exception.Message}");
+    }
+
+    private void OnSystemRecordingStopped(object? sender, StoppedEventArgs e)
+    {
+        if (e.Exception != null)
+            AudioError?.Invoke($"System audio stopped: {e.Exception.Message}");
+    }
+
+    private static (byte[] Pcm16Bytes, double Rms) ResampleToPcm24kMono(
+        byte[] buffer, int bytesRecorded, WaveFormat fmt, bool applyNoiseGate,
+        ref double resamplePos, ref float prevSample)
+    {
+        int channels = Math.Max(1, fmt.Channels);
+        int bytesPerSample = fmt.BitsPerSample / 8;
+        int frameBytes = channels * bytesPerSample;
+        if (frameBytes <= 0) return (Array.Empty<byte>(), 0.0);
+
+        int frameCount = bytesRecorded / frameBytes;
+        if (frameCount <= 0) return (Array.Empty<byte>(), 0.0);
+
+        var mono = new float[frameCount];
+        double sumSq = 0;
+
+        if (fmt.Encoding == WaveFormatEncoding.IeeeFloat && bytesPerSample == 4)
+        {
+            for (int i = 0; i < frameCount; i++)
+            {
+                float acc = 0;
+                int baseOff = i * frameBytes;
+                for (int c = 0; c < channels; c++)
+                    acc += BitConverter.ToSingle(buffer, baseOff + c * 4);
+                float s = acc / channels;
+                sumSq += s * s;
+                mono[i] = (applyNoiseGate && MathF.Abs(s) < 0.0025f) ? 0f : s;
+            }
+        }
+        else if (bytesPerSample == 2)
+        {
+            for (int i = 0; i < frameCount; i++)
+            {
+                float acc = 0;
+                int baseOff = i * frameBytes;
+                for (int c = 0; c < channels; c++)
+                    acc += BitConverter.ToInt16(buffer, baseOff + c * 2) / 32768f;
+                float s = acc / channels;
+                sumSq += s * s;
+                mono[i] = (applyNoiseGate && MathF.Abs(s) < 0.0025f) ? 0f : s;
+            }
+        }
+        else
+        {
+            return (Array.Empty<byte>(), 0.0);
+        }
+
+        double rms = Math.Sqrt(sumSq / frameCount);
+        double ratio = (double)fmt.SampleRate / TargetSampleRate;
+        var outSamples = new List<short>((int)(frameCount / ratio) + 4);
+
+        double pos = resamplePos;
+        while (pos < frameCount)
+        {
+            int idx = (int)Math.Floor(pos);
+            double frac = pos - idx;
+            float s0 = idx <= 0 ? prevSample : mono[idx - 1];
+            float s1 = mono[Math.Min(idx, frameCount - 1)];
+            float interp = (float)(s0 + (s1 - s0) * frac);
+            outSamples.Add((short)Math.Clamp(interp * 32767f, short.MinValue, short.MaxValue));
+            pos += ratio;
+        }
+
+        resamplePos = pos - frameCount;
+        prevSample = mono[frameCount - 1];
+
+        var pcm = new byte[outSamples.Count * 2];
+        for (int i = 0; i < outSamples.Count; i++)
+        {
+            short v = outSamples[i];
+            pcm[i * 2] = (byte)(v & 0xFF);
+            pcm[i * 2 + 1] = (byte)((v >> 8) & 0xFF);
+        }
+        return (pcm, rms);
+    }
+
+    public void Dispose()
+    {
+        StopMicrophone();
+        StopSystemAudio();
+        _utteranceBuffer.Dispose();
+    }
+}

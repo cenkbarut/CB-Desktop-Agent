@@ -1,0 +1,146 @@
+<Window x:Class="CBDesktopAgent.App.Views.SetupWizardWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="CB Desktop Agent v1.0 — First-Time Setup"
+        Width="680" Height="520"
+        WindowStartupLocation="CenterScreen"
+        ResizeMode="NoResize"
+        Background="{StaticResource BgDarkBrush}"
+        Foreground="{StaticResource TextPrimaryBrush}">
+    <Grid Margin="24">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <!-- Header -->
+        <DockPanel Grid.Row="0" Margin="0,0,0,12">
+            <StackPanel>
+                <TextBlock x:Name="LblHeader" Text="CB Desktop Agent v1.0" FontSize="22" FontWeight="SemiBold" Foreground="#00D4FF"/>
+                <TextBlock x:Name="LblStepTitle" Text="Step 1 / 9 — Welcome" FontSize="13" Foreground="#94A3B8" Margin="0,2,0,0"/>
+            </StackPanel>
+            <TextBlock Text="Developed by Cenk Barut" HorizontalAlignment="Right" VerticalAlignment="Top" Foreground="#64748B" FontSize="11"/>
+        </DockPanel>
+
+        <!-- Progress bar -->
+        <ProgressBar x:Name="StepProgress" Grid.Row="1" Minimum="1" Maximum="9" Value="1" Height="5"
+                     Background="#1E293B" Foreground="#00D4FF" BorderThickness="0" Margin="0,0,0,18"/>
+
+        <!-- Step Content Container -->
+        <Border Grid.Row="2" Background="{StaticResource CardSurfaceBrush}" BorderBrush="{StaticResource BorderSubtleBrush}"
+                BorderThickness="1" CornerRadius="12" Padding="20">
+            <Grid>
+                <!-- Step 1: Welcome -->
+                <StackPanel x:Name="Step1Welcome" Visibility="Visible">
+                    <TextBlock Text="CB Desktop Agent v1.0" FontSize="20" FontWeight="SemiBold" Margin="0,0,0,10"/>
+                    <TextBlock x:Name="TxtWelcomeDesc" TextWrapping="Wrap" FontSize="13.5" Foreground="#CBD5E1" LineHeight="22"/>
+                    <Border Background="#0F172A" BorderBrush="#1E3A5F" BorderThickness="1" CornerRadius="8" Padding="12" Margin="0,16,0,0">
+                        <StackPanel>
+                            <TextBlock Text="• Adaptive OpenAI Model Cadre: GPT-Realtime-2.1 Mini + Decisions (/v1/decisions) + GPT-6 Luna Medium + GPT-6.1 Terra Medium" Foreground="#93C5FD" FontSize="12" TextWrapping="Wrap" Margin="0,2"/>
+                            <TextBlock Text="• Strictly Text-Only Animated Responses (NO AI Voice Output / NO TTS)" Foreground="#6EE7B7" FontSize="12" TextWrapping="Wrap" Margin="0,2"/>
+                            <TextBlock Text="• Bring Your Own Key (BYOK) encrypted locally via Windows DPAPI" Foreground="#FDE68A" FontSize="12" TextWrapping="Wrap" Margin="0,2"/>
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+
+                <!-- Step 2: Language -->
+                <StackPanel x:Name="Step2Language" Visibility="Collapsed">
+                    <TextBlock Text="UI Language / Arayüz Dili" FontSize="15" FontWeight="SemiBold" Margin="0,0,0,8"/>
+                    <ComboBox x:Name="CmbUiLang" Height="34" Margin="0,0,0,16" SelectionChanged="CmbUiLang_SelectionChanged"/>
+                    <TextBlock Text="AI Command &amp; Response Language / Yapay Zekâ Komut Dili" FontSize="15" FontWeight="SemiBold" Margin="0,0,0,8"/>
+                    <ComboBox x:Name="CmbAiLang" Height="34"/>
+                    <TextBlock Text="UI language and AI command language are managed independently. Arabic enables RTL automatically."
+                               Foreground="#94A3B8" FontSize="12" Margin="0,12,0,0" TextWrapping="Wrap"/>
+                </StackPanel>
+
+                <!-- Step 3: API Key -->
+                <StackPanel x:Name="Step3ApiKey" Visibility="Collapsed">
+                    <TextBlock x:Name="LblKeyPrompt" Text="Your OpenAI API Key (Windows DPAPI encrypted):" FontSize="14" FontWeight="SemiBold" Margin="0,0,0,10"/>
+                    <PasswordBox x:Name="PwdApiKey" Style="{StaticResource DarkPasswordBox}" Height="36"/>
+                    <TextBlock Text="• Key is encrypted using Windows DPAPI (CurrentUser) and stored only on this PC." Foreground="#94A3B8" FontSize="12" Margin="0,12,0,2"/>
+                    <TextBlock Text="• Never embedded in code, never written to memory files, never logged in plaintext." Foreground="#94A3B8" FontSize="12" Margin="0,2"/>
+                    <TextBlock Text="• Each user is billed directly on their own OpenAI API account." Foreground="#94A3B8" FontSize="12" Margin="0,2"/>
+                </StackPanel>
+
+                <!-- Step 4: API Connection Validation -->
+                <StackPanel x:Name="Step4Validate" Visibility="Collapsed">
+                    <TextBlock Text="API Connection Verification" FontSize="15" FontWeight="SemiBold" Margin="0,0,0,10"/>
+                    <Button x:Name="BtnValidateNow" Style="{StaticResource PrimaryButton}" Content="Verify Connection &amp; Models"
+                            HorizontalAlignment="Left" Padding="18,8" Click="BtnValidateNow_Click"/>
+                    <TextBlock x:Name="TxtValidateStatus" Text="Click to verify your OpenAI API key and connectivity."
+                               Foreground="#CBD5E1" FontSize="13" TextWrapping="Wrap" Margin="0,14,0,0"/>
+                </StackPanel>
+
+                <!-- Step 5: Model & Endpoint Access Check -->
+                <StackPanel x:Name="Step5Models" Visibility="Collapsed">
+                    <TextBlock Text="Required OpenAI Models &amp; Endpoints" FontSize="15" FontWeight="SemiBold" Margin="0,0,0,10"/>
+                    <TextBlock x:Name="TxtModelCheckSummary" Foreground="#CBD5E1" FontSize="13" TextWrapping="Wrap" LineHeight="22"/>
+                </StackPanel>
+
+                <!-- Step 6: Hardware & Controls -->
+                <StackPanel x:Name="Step6Hardware" Visibility="Collapsed">
+                    <TextBlock Text="Microphone, Screen, System Audio &amp; Desktop Control" FontSize="15" FontWeight="SemiBold" Margin="0,0,0,12"/>
+                    <TextBlock Text="Microphone Device (WASAPI):" Foreground="#94A3B8" FontSize="12" Margin="0,0,0,4"/>
+                    <ComboBox x:Name="CmbWizardMic" Height="32" Margin="0,0,0,12"/>
+                    <CheckBox x:Name="ChkWizMic" Content="Enable Microphone Voice Commands (GPT-Realtime-2.1 Mini)" IsChecked="True" Foreground="#F1F5F9" Margin="0,4"/>
+                    <CheckBox x:Name="ChkWizScreen" Content="Enable Adaptive Local Screen Tracking" IsChecked="True" Foreground="#F1F5F9" Margin="0,4"/>
+                    <CheckBox x:Name="ChkWizSysAudio" Content="Enable System Audio Context (WASAPI Loopback — non-authoritative)" IsChecked="False" Foreground="#F1F5F9" Margin="0,4"/>
+                    <CheckBox x:Name="ChkWizControl" Content="Enable Desktop Mouse &amp; Keyboard Control (with instant User Takeover)" IsChecked="True" Foreground="#F1F5F9" Margin="0,4"/>
+                </StackPanel>
+
+                <!-- Step 7: Daily & Monthly Budget -->
+                <StackPanel x:Name="Step7Budget" Visibility="Collapsed">
+                    <TextBlock Text="Daily &amp; Monthly API Budget Limits (USD)" FontSize="15" FontWeight="SemiBold" Margin="0,0,0,12"/>
+                    <Grid Margin="0,0,0,12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="200"/>
+                            <ColumnDefinition Width="150"/>
+                        </Grid.ColumnDefinitions>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                        </Grid.RowDefinitions>
+                        <TextBlock Text="Daily Budget Limit ($ USD):" VerticalAlignment="Center" Margin="0,6"/>
+                        <TextBox x:Name="TxtDailyBudget" Grid.Column="1" Style="{StaticResource DarkTextBox}" Text="1.50" Margin="0,6"/>
+                        <TextBlock Text="Monthly Budget Limit ($ USD):" Grid.Row="1" VerticalAlignment="Center" Margin="0,6"/>
+                        <TextBox x:Name="TxtMonthlyBudget" Grid.Row="1" Grid.Column="1" Style="{StaticResource DarkTextBox}" Text="12.00" Margin="0,6"/>
+                    </Grid>
+                    <CheckBox x:Name="ChkPauseBudget" Content="Pause new paid API tasks automatically when budget is reached" IsChecked="True" Foreground="#F1F5F9" Margin="0,4"/>
+                    <TextBlock x:Name="TxtBudgetNote" Foreground="#FDE68A" FontSize="12" TextWrapping="Wrap" Margin="0,12,0,0"/>
+                </StackPanel>
+
+                <!-- Step 8: Permissions & Safety Info -->
+                <StackPanel x:Name="Step8Permissions" Visibility="Collapsed">
+                    <TextBlock Text="Safety Boundaries, Control Takeover &amp; Elevated Mode" FontSize="15" FontWeight="SemiBold" Margin="0,0,0,10"/>
+                    <TextBlock TextWrapping="Wrap" Foreground="#CBD5E1" FontSize="12.8" LineHeight="21">
+• Routine desktop steps within your task run automatically without nagging prompts.
+• High-impact actions (sending emails/messages, payments, permanent delete, security changes) always request explicit confirmation inside the floating overlay.
+• Moving your mouse or typing immediately pauses the agent and yields control back to you.
+• Emergency Stop shortcut: Ctrl + Alt + Shift + Escape (always active).
+• Optional Elevated Execution Mode respects Windows UAC/UIPI/Secure Desktop and can be enabled or revoked anytime in Settings.
+• Raw screen frames and microphone audio are never persisted to disk by default.
+                    </TextBlock>
+                </StackPanel>
+
+                <!-- Step 9: Ready -->
+                <StackPanel x:Name="Step9Ready" Visibility="Collapsed">
+                    <TextBlock Text="CB Desktop Agent is Ready!" FontSize="20" FontWeight="SemiBold" Foreground="#10E89A" Margin="0,0,0,10"/>
+                    <TextBlock TextWrapping="Wrap" Foreground="#CBD5E1" FontSize="13.5" LineHeight="22">
+Click Launch to open the floating minimalist assistant orb on your desktop.
+You can drag the orb anywhere, double-click it to shrink, use the 5-button control bar, or click ⌨ for direct text commands.
+                    </TextBlock>
+                </StackPanel>
+            </Grid>
+        </Border>
+
+        <!-- Footer Nav -->
+        <DockPanel Grid.Row="3" Margin="0,16,0,0">
+            <Button x:Name="BtnBack" Style="{StaticResource TechButton}" Content="Back" Width="100" Click="BtnBack_Click" IsEnabled="False"/>
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                <Button x:Name="BtnNext" Style="{StaticResource PrimaryButton}" Content="Next" Width="120" Click="BtnNext_Click"/>
+            </StackPanel>
+        </DockPanel>
+    </Grid>
+</Window>

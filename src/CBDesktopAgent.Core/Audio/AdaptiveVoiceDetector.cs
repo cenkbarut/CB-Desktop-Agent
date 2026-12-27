@@ -1,0 +1,114 @@
+namespace CBDesktopAgent.Core.Audio;
+
+/// <summary>
+/// Hardware-agnostic, self-calibrating Voice Activity & Acoustic Coupling Detector.
+/// Automatically adapts between:
+/// - Headsets / earphones (zero speaker bleed -> coupling stays ~0, ultra-sensitive even during loud videos)
+/// - Laptop built-in speakers + mic (e.g. Huawei / Ultrabooks -> measures real physical speaker-to-mic bleed ratio
+///   and tracks just above actual bleed while always letting human speech break through)
+/// - External desk speakers and variable room noise
+/// - Hot-switching devices mid-session (fast downward coupling decay < 0.5s).
+/// </summary>
+public sealed class AdaptiveVoiceDetector
+{
+    private double _ambientNoiseFloor = 0.0025;
+    private double _sysEnvelope;
+    private double _acousticCouplingGain; // Starts at 0.0 (assumes zero bleed until physically measured on mic!)
+
+    public double AmbientNoiseFloor => _ambientNoiseFloor;
+    public double SystemAudioEnvelope => _sysEnvelope;
+    public double AcousticCouplingGain => _acousticCouplingGain;
+    public double LastTriggerThreshold { get; private set; } = 0.0072;
+
+    public void Reset()
+    {
+        _ambientNoiseFloor = 0.0025;
+        _sysEnvelope = 0.0;
+        _acousticCouplingGain = 0.0;
+        LastTriggerThreshold = 0.0072;
+    }
+
+    public void OnSystemAudioFrame(double sysRms)
+    {
+        // Fast attack, ~150ms release envelope to cover Windows render-to-mic acoustic travel latency (~30-120ms)
+        if (sysRms > _sysEnvelope)
+            _sysEnvelope = _sysEnvelope * 0.35 + sysRms * 0.65;
+        else
+            _sysEnvelope = _sysEnvelope * 0.86 + sysRms * 0.14;
+
+        if (_sysEnvelope < 0.001)
+            _sysEnvelope = 0.0;
+    }
+
+    public void ClearSystemAudio() => _sysEnvelope = 0.0;
+
+    /// <summary>
+    /// Evaluates a single ~20ms microphone frame and returns whether user speech is present.
+    /// Uses hysteresis (lower hold threshold once speaking) so trailing syllables are never clipped.
+    /// </summary>
+    public bool ProcessMicFrame(
+        double micRms,
+        bool isSystemAudioRunning,
+        bool echoGateEnabled,
+        double configuredVadThreshold,
+        bool currentlySpeaking)
+    {
+        double baseMin = Math.Clamp(configuredVadThreshold * 0.48, 0.005, 0.028);
+        double activeSysEnv = isSystemAudioRunning ? _sysEnvelope : 0.0;
+
+        // 1. Update room ambient floor only when system audio is quiet (so speaker bleed never pollutes room floor)
+        if (activeSysEnv < 0.015)
+        {
+            if (micRms < _ambientNoiseFloor)
+                _ambientNoiseFloor = _ambientNoiseFloor * 0.90 + micRms * 0.10;
+            else if (!currentlySpeaking && micRms < Math.Max(baseMin * 1.6, _ambientNoiseFloor * 2.2))
+                _ambientNoiseFloor = _ambientNoiseFloor * 0.985 + micRms * 0.015;
+            _ambientNoiseFloor = Math.Clamp(_ambientNoiseFloor, 0.001, 0.018);
+        }
+
+        // 2. Measure REAL physical speaker-to-mic acoustic bleed ratio when system audio is actively playing
+        if (echoGateEnabled && activeSysEnv >= 0.020)
+        {
+            double excessMic = Math.Max(0.0, micRms - _ambientNoiseFloor);
+            double instantGain = excessMic / activeSysEnv;
+
+            if (instantGain < _acousticCouplingGain)
+            {
+                // Fast downward adaptation: switching from laptop speakers to headset drops coupling to ~0 within <0.5s!
+                _acousticCouplingGain = _acousticCouplingGain * 0.85 + instantGain * 0.15;
+            }
+            else if (instantGain <= 0.22)
+            {
+                // Gentle upward adaptation ONLY within realistic physical speaker-bleed range (<=22% of digital loopback);
+                // close-mic human speech spikes exceed bleed and do NOT drag coupling upward!
+                double expectedBleedNow = _acousticCouplingGain * activeSysEnv + _ambientNoiseFloor;
+                bool looksLikeSpeechSpike = currentlySpeaking && micRms > Math.Max(baseMin * 2.0, expectedBleedNow * 1.9);
+                if (!looksLikeSpeechSpike)
+                    _acousticCouplingGain = _acousticCouplingGain * 0.94 + instantGain * 0.06;
+            }
+
+            _acousticCouplingGain = Math.Clamp(_acousticCouplingGain, 0.0, 0.20);
+        }
+        else if (!isSystemAudioRunning)
+        {
+            // Decay coupling gently when system audio monitor is off
+            _acousticCouplingGain *= 0.95;
+        }
+
+        // 3. Compute adaptive trigger threshold:
+        //    - Headset (coupling ~0.00): stays right at baseMin (~0.0072) even at 100% video volume!
+        //    - Laptop speakers (coupling ~0.04-0.10): tracks ~1.55x above actual measured bleed, capped at 0.038 so user voice always breaks through!
+        double ambientTrigger = _ambientNoiseFloor * 2.2;
+        double predictedBleed = (echoGateEnabled && isSystemAudioRunning) ? (_acousticCouplingGain * activeSysEnv) : 0.0;
+        double echoTrigger = predictedBleed > 0.0025
+            ? Math.Min(0.038, predictedBleed * 1.55 + _ambientNoiseFloor)
+            : 0.0;
+
+        double triggerThreshold = Math.Max(baseMin, Math.Max(ambientTrigger, echoTrigger));
+        LastTriggerThreshold = triggerThreshold;
+
+        // Hysteresis: once speech started, hold down to 72% of trigger so natural trailing syllables aren't clipped
+        double effectiveThreshold = currentlySpeaking ? triggerThreshold * 0.72 : triggerThreshold;
+        return micRms >= effectiveThreshold;
+    }
+}
