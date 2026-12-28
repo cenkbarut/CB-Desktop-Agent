@@ -259,4 +259,127 @@ public sealed class V17ArchitectureTests : IDisposable
         Assert.Contains("mouse_hold", AgentOrchestrator.DesktopInstructions);
         Assert.Contains("F11 or Alt+Enter IS allowed", AgentOrchestrator.DesktopInstructions);
     }
+
+    // ─── v1.7.1: Adaptive Conversation Context, Expanded Memory/Scratchpad & Paginated Deep Document Reading ───
+
+    [Fact]
+    public void V171_AdaptiveConversationBudgetAndCompaction_ExpandsForLongDocResearchWhilePreservingFastGameChain()
+    {
+        // Routine quick tasks get 12 turns / 6,500 chars (up from 6 turns / 2,600 chars)
+        var (routineTurns, routineChars) = AgentOrchestrator.ComputeAdaptiveConversationBudget("YouTube müziği duraklat");
+        Assert.Equal(12, routineTurns);
+        Assert.Equal(6500, routineChars);
+
+        // Long report, document, research, analysis, and recall goals automatically expand to 16 turns / 16,000 chars
+        foreach (var deepGoal in new[]
+        {
+            "bu uzun belgeyi detaylıca oku ve rapor hazırla",
+            "dünyada bugün ne olmuş kapsamlı araştır ve karşılaştır",
+            "az önce topladığın tüm kaynakları ve özetini hatırlayıp maddeler halinde yaz",
+            "please summarize this technical documentation and analyze every section"
+        })
+        {
+            Assert.True(AgentOrchestrator.IsLongDocumentOrResearchGoal(deepGoal), $"Expected deep budget for: {deepGoal}");
+            var (turns, chars) = AgentOrchestrator.ComputeAdaptiveConversationBudget(deepGoal);
+            Assert.Equal(16, turns);
+            Assert.Equal(16000, chars);
+        }
+
+        // Compaction intervals: 5 for real-time games/turbo, 10 for long-doc/research, 8 for normal
+        Assert.Equal(5, AgentOrchestrator.GetCompactionIntervalSteps(continuousLoop: true, turboMode: false, isLongDocOrResearch: true));
+        Assert.Equal(5, AgentOrchestrator.GetCompactionIntervalSteps(continuousLoop: false, turboMode: true, isLongDocOrResearch: true));
+        Assert.Equal(10, AgentOrchestrator.GetCompactionIntervalSteps(continuousLoop: false, turboMode: false, isLongDocOrResearch: true));
+        Assert.Equal(8, AgentOrchestrator.GetCompactionIntervalSteps(continuousLoop: false, turboMode: false, isLongDocOrResearch: false));
+
+        // Token compaction threshold: long-doc/research stays uncompacted at 22k tokens (<24k), compacts at >=24k
+        Assert.False(AgentOrchestrator.ShouldCompactResponseChain(6, 5, 10, 22_000, true, tokenLimit: 24_000));
+        Assert.True(AgentOrchestrator.ShouldCompactResponseChain(6, 5, 10, 24_500, true, tokenLimit: 24_000));
+    }
+
+    [Fact]
+    public void V171_MemoryStore_Preserves3500CharTurns8000CharLastDraftAnd2500CharCompactSnippet()
+    {
+        using var mem = new MemoryStore(_dir.FullName);
+
+        var longTurn = "Bölüm 1: " + new string('X', 3200) + " — SON_TUR_ISARETI_3500";
+        mem.AddSessionTurn("assistant", longTurn);
+        var formatted = mem.FormatRecentConversation(12, 6500);
+        Assert.Contains("SON_TUR_ISARETI_3500", formatted);
+
+        var longDraft = "Uzun Rapor Başlangıcı: " + new string('R', 7400) + " — SON_TASLAK_ISARETI_8000";
+        mem.AddSessionTurn("assistant", longDraft);
+        Assert.Contains("SON_TASLAK_ISARETI_8000", mem.GetLastAssistantDraft());
+
+        for (int i = 0; i < 10; i++)
+        {
+            mem.UpsertMemory(new MemoryEntry
+            {
+                Category = "research",
+                Topic = $"report_topic_{i}",
+                Keywords = "detayli mimari analiz bulgusu rapor",
+                Content = $"Detaylı mimari analiz bulgusu #{i}: " + new string('M', 180),
+                Source = "test",
+                Importance = 4
+            });
+        }
+
+        var compact = mem.BuildCompactContextSnippet("detaylı mimari analiz bulgusu");
+        Assert.True(compact.Length > 1000, $"Expected compact memory snippet to scale beyond old 950-char cap, got {compact.Length} chars.");
+        Assert.True(compact.Length <= 2550, $"Compact memory snippet should respect 2500-char ceiling, got {compact.Length} chars.");
+    }
+
+    [Fact]
+    public void V171_FetchWebPagePagination_ReadTextFile400Lines_And_OffsetSchemaParsing()
+    {
+        // 1) fetch_web_page chunking at 12,000 chars + offset pagination continuation without data loss
+        string fullDoc = new string('A', 12000) + "MIDDLE_BOUNDARY_MARKER_" + new string('B', 3500) + "_END_MARKER";
+        string chunk1 = ComputerUseEngine.FormatWebPageChunk("https://example.com/long-report", "Long Report", fullDoc, charOffset: 0, chunkLimit: 12000);
+        Assert.Contains("chars=0-12000/", chunk1);
+        Assert.Contains("offset=12000", chunk1);
+        Assert.DoesNotContain("_END_MARKER", chunk1);
+
+        string chunk2 = ComputerUseEngine.FormatWebPageChunk("https://example.com/long-report", "Long Report", fullDoc, charOffset: 12000, chunkLimit: 12000);
+        Assert.Contains("MIDDLE_BOUNDARY_MARKER_", chunk2);
+        Assert.Contains("_END_MARKER", chunk2);
+        Assert.DoesNotContain("for more]", chunk2);
+
+        // 2) ResponsesClient parses fetch_web_page offset cleanly (both numeric and stringified)
+        var item = JsonNode.Parse("""
+        {
+            "type": "function_call",
+            "call_id": "call_web_offset",
+            "name": "execute_desktop_actions",
+            "arguments": "{\"actions\":[{\"type\":\"fetch_web_page\",\"url\":\"https://example.com/long-report\",\"offset\":12000}]}"
+        }
+        """)!;
+        var actions = new List<DesktopAction>();
+        var ids = new List<string>();
+        var mem = new List<(string, string, string)>();
+        bool done = false, esc = false;
+        string? escReason = null;
+        (int X, int Y, int W, int H)? crop = null;
+        ResponsesClient.ParseCompletedOutputItem(item, null, actions, ids, mem, ref done, ref esc, ref escReason, ref crop, 16);
+
+        Assert.Single(actions);
+        Assert.Equal("fetch_web_page", actions[0].Type);
+        Assert.Equal(12000, actions[0].Offset);
+        Assert.True(ResponsesClient.ValidAction(actions[0]));
+
+        // 3) read_text_file reads up to 400 lines in one call (360 concise lines ~10,800 chars < 14,000-char ceiling)
+        string bigDocPath = Path.Combine(_dir.FullName, "long_report.md");
+        var lines = Enumerable.Range(1, 360).Select(i => $"L{i:D3}: metric_ok_{i}").ToArray();
+        File.WriteAllLines(bigDocPath, lines, Encoding.UTF8);
+
+        var (ok, readMsg) = ComputerUseEngine.ReadUserTextFileSafely(bigDocPath, startLine: 1, maxLines: 400);
+        Assert.True(ok, readMsg);
+        Assert.Contains("360: L360: metric_ok_360", readMsg);
+
+        // And when total chars exceed 14,000, it cleanly emits the 14000-char continuation hint
+        string hugeDocPath = Path.Combine(_dir.FullName, "huge_report.md");
+        var hugeLines = Enumerable.Range(1, 360).Select(i => $"Line {i:D3}: " + new string('D', 50)).ToArray();
+        File.WriteAllLines(hugeDocPath, hugeLines, Encoding.UTF8);
+        var (okHuge, hugeMsg) = ComputerUseEngine.ReadUserTextFileSafely(hugeDocPath, startLine: 1, maxLines: 400);
+        Assert.True(okHuge, hugeMsg);
+        Assert.Contains("14000-char limit", hugeMsg);
+    }
 }

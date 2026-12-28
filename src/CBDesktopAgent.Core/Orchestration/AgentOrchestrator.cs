@@ -1267,7 +1267,7 @@ public sealed class AgentOrchestrator : IDisposable
         }
         Emit(string.Empty, true);
 
-        var memorySnippet = _memory.BuildCompactContextSnippet(userCommand);
+        var memorySnippet = _memory.BuildCompactContextSnippet(userCommand, 2500);
         var modelId = _settings.DefaultComputerUseModelId;
         history.ModelUsed = modelId;
 
@@ -1331,7 +1331,7 @@ public sealed class AgentOrchestrator : IDisposable
             : _settings.DefaultComputerUseModelId;
         history.ModelUsed = activeModel;
 
-        var memorySnippet = _memory.BuildCompactContextSnippet(userCommand);
+        var memorySnippet = _memory.BuildCompactContextSnippet(userCommand, 2500);
         var currentSnap = initialSnap;
         bool hasFreshSnapFromVerify = currentSnap != null;
         string originalGoal = userCommand;
@@ -1396,11 +1396,11 @@ public sealed class AgentOrchestrator : IDisposable
         {
             if (string.IsNullOrWhiteSpace(rawNote)) return;
             var cleaned = rawNote.Trim();
-            if (cleaned.Length > 420) cleaned = cleaned[..420] + "…";
+            if (cleaned.Length > 700) cleaned = cleaned[..700] + "…";
             if (taskNotes.Count > 0 && string.Equals(taskNotes[^1], cleaned, StringComparison.OrdinalIgnoreCase))
                 return;
             taskNotes.Add(cleaned);
-            while (taskNotes.Count > 8)
+            while (taskNotes.Count > 20)
                 taskNotes.RemoveAt(0);
         }
 
@@ -1544,10 +1544,13 @@ public sealed class AgentOrchestrator : IDisposable
             }
             RecordVisitedContext(currentSnap.ActiveWindowTitle);
 
-            // Smart Compaction (P5): uses real stepsSinceCompaction counter (NEVER double-fires back-to-back on step 8 & 9!)
-            // and auto-preserves verified step milestones when model omitted progress_note.
-            int compactEvery = GetCompactionIntervalSteps(continuousLoop, turboMode);
-            if (ShouldCompactResponseChain(step, stepsSinceCompaction, compactEvery, lastTurnInputTokens, prevResponseId != null))
+            // Adaptive Smart Compaction (v1.7.1):
+            // - Fast games/turbo stay on 5-step / 18k-token short chains for peak responsiveness.
+            // - Long research, report, multi-email, and document tasks run 10-step / 24k-token chains with 20x700 (14,000 char) TASK_SCRATCHPAD!
+            bool isLongDocOrResearch = IsLongDocumentOrResearchGoal(originalGoal);
+            int compactEvery = GetCompactionIntervalSteps(continuousLoop, turboMode, isLongDocOrResearch);
+            long compactTokenLimit = (isLongDocOrResearch && !continuousLoop && !turboMode) ? 24_000 : 18_000;
+            if (ShouldCompactResponseChain(step, stepsSinceCompaction, compactEvery, lastTurnInputTokens, prevResponseId != null, compactTokenLimit))
             {
                 if (taskNotes.Count == 0 && history.StepsExecuted.Count > 0)
                 {
@@ -1994,9 +1997,9 @@ public sealed class AgentOrchestrator : IDisposable
                 recordedSessionSummary = true;
                 // Preserve rich verified findings in session.json so follow-up questions NEVER lose task context!
                 string sessionEntry = history.StatusSummary;
-                if (taskNotes.Count > 0 && sessionEntry.Length < 480)
+                if (taskNotes.Count > 0 && sessionEntry.Length < 900)
                 {
-                    var keyNotes = string.Join(" | ", taskNotes.TakeLast(4));
+                    var keyNotes = string.Join(" | ", taskNotes.TakeLast(6));
                     sessionEntry = $"{sessionEntry} [Doğrulanan notlar: {keyNotes}]";
                 }
                 _memory.AddSessionTurn("assistant", sessionEntry);
@@ -2795,11 +2798,30 @@ public sealed class AgentOrchestrator : IDisposable
         };
     }
 
+    internal static bool IsLongDocumentOrResearchGoal(string? goal)
+    {
+        if (string.IsNullOrWhiteSpace(goal)) return false;
+        return Regex.IsMatch(goal,
+            @"(?i)\b(rapor\w*|belge\w*|doküman\w*|araştır\w*|özet\w*|detay\w*|karşılaştır\w*|ekle\w*|hatırla\w*|ne\s+buldun|neler\s+buldun|önceki|gmail|e-?posta|mail\w*|haber\w*|gündem\w*|piyasa\w*|makale\w*|dosya\w*|report\w*|document\w*|research|summary|summarize|detail\w*|compare|analyze|previous|article\w*)\b");
+    }
+
+    internal static (int MaxTurns, int MaxChars) ComputeAdaptiveConversationBudget(string? userCommand)
+        => IsLongDocumentOrResearchGoal(userCommand) ? (16, 16000) : (12, 6500);
+
     internal static int GetCompactionIntervalSteps(bool continuousLoop, bool turboMode)
         => (continuousLoop || turboMode) ? 5 : 8;
 
-    internal static bool ShouldCompactResponseChain(int step, int stepsSinceCompaction, int compactEvery, long lastTurnInputTokens, bool hasPrevResponseId)
-        => step > 1 && hasPrevResponseId && (stepsSinceCompaction >= compactEvery || lastTurnInputTokens >= 18_000);
+    internal static int GetCompactionIntervalSteps(bool continuousLoop, bool turboMode, bool isLongDocOrResearch)
+        => (continuousLoop || turboMode) ? 5 : (isLongDocOrResearch ? 10 : 8);
+
+    internal static bool ShouldCompactResponseChain(
+        int step,
+        int stepsSinceCompaction,
+        int compactEvery,
+        long lastTurnInputTokens,
+        bool hasPrevResponseId,
+        long tokenLimit = 18_000)
+        => step > 1 && hasPrevResponseId && (stepsSinceCompaction >= compactEvery || lastTurnInputTokens >= tokenLimit);
 
     internal static string? ComputeStepReasoningEffortOverride(
         int step,
@@ -3140,7 +3162,8 @@ public sealed class AgentOrchestrator : IDisposable
 
         if (!isChainedTurn)
         {
-            var recentConv = _memory.FormatRecentConversation(10, 2600);
+            var (convTurns, convChars) = ComputeAdaptiveConversationBudget(userCommand);
+            var recentConv = _memory.FormatRecentConversation(convTurns, convChars);
             if (!string.IsNullOrWhiteSpace(recentConv))
                 sb.AppendLine($"PREVIOUS_COMPLETED_TURNS (background reference ONLY to resolve pronouns—NEVER re-execute old finished commands unless CURRENT USER GOAL explicitly asks for them!):\n{recentConv}");
 

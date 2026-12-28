@@ -1,9 +1,15 @@
-# CB Desktop Agent v1.7.0
+# CB Desktop Agent v1.7.1
 
 **Developed by Cenk Barut**  
 Target Platform: Windows 10 (Build 19041+) & Windows 11 x64 (.NET 10 / WPF)
 
 Modern, multilingual, economical, adaptive Windows AI Computer Use Agent powered by your own OpenAI API key (BYOK), with **text-only animated streaming responses** (AI voice output / TTS permanently disabled).
+
+## What's New in v1.7.1
+
+- **Adaptive Conversation Context (`ComputeAdaptiveConversationBudget`):** Dynamically expands conversation history from `6 turns / 2,600 chars` to `12 turns / 6,500 chars` on routine tasks and `16 turns / 16,000 chars` automatically on long-report, document, research, analysis, and recall requests — preserving fast turnaround and near-zero marginal text token cost (no extra images added).
+- **Expanded Session, Memory & `TASK_SCRATCHPAD` Capacity:** Raises `session.json` turn retention `1,400 → 3,500` chars, last assistant report/draft retention `2,400 → 8,000` chars, `MemoryStore.BuildCompactContextSnippet` `950 → 2,500` chars (`8–14` FTS5 hits), `TASK_SCRATCHPAD` working memory `8 × 420 → 20 × 700` chars (`14,000` chars), and long-document/research compaction thresholds `8 steps / 18k tokens → 10 steps / 24k tokens` (keeping 5-step rapid compaction for real-time games and turbo mode).
+- **Paginated Deep Web Reading & Larger Document/Clipboard Reads:** `fetch_web_page` now reads up to `12,000` chars per call (`768 KB` download cap) with a new `offset` parameter to page cleanly through long articles/documentation; `read_text_file` expands from `140/250 lines & 8,000 chars` to `220/400 lines & 14,000 chars` (`4 MB` file cap); `read_clipboard` expands from `6,000` to `12,000` chars.
 
 ## What's New in v1.7.0
 

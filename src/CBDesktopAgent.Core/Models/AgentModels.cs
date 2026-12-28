@@ -76,6 +76,9 @@ public sealed class DesktopAction
     [JsonPropertyName("url")]
     public string? Url { get; set; }
 
+    [JsonPropertyName("offset")]
+    public int? Offset { get; set; }
+
     [JsonPropertyName("new_tab")]
     public bool? NewTab { get; set; }
 

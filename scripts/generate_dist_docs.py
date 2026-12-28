@@ -1,12 +1,12 @@
 import os
 
-dist_dir = os.path.join("dist", "CB Desktop Agent v1.7.0")
+dist_dir = os.path.join("dist", "CB Desktop Agent v1.7.1")
 os.makedirs(dist_dir, exist_ok=True)
 
 files = {
     "VERSION.txt": """CB Desktop Agent
-Version: 1.7.0
-Build Number: 1.7.0.20261228
+Version: 1.7.1
+Build Number: 1.7.1.20261228
 Build Date: 2026-12-28
 Target Platform: Windows 10 (19041+) & Windows 11 x64
 Runtime: .NET 10.0 (Self-Contained win-x64)
@@ -15,6 +15,12 @@ Developer: Cenk Barut
 
     "CHANGELOG.txt": """CB Desktop Agent — Changelog
 Developed by Cenk Barut
+
+[v1.7.1] — 2026-12-28
+Adaptif Bağlam Penceresi, Uzun Belge/Rapor Hafızası ve Sayfalamalı Derin Web Okuma Güncellemesi:
+- Adaptif Konuşma Bağlamı (ComputeAdaptiveConversationBudget): Normal/hızlı görevlerde 12 tur / 6.500 karakter (önceki 6 tur / 2.600 karakter), uzun rapor, belge, inceleme, araştırma veya geçmişi hatırlatma komutlarında otomatik 16 tur / 16.000 karakter bağlam aktarılır; yalnızca metin genişlediği için prompt cache ve ~1-2 kuruşluk maliyet/hız profili korunur.
+- Zengin Oturum, Hafıza ve TASK_SCRATCHPAD Kapasitesi: session.json tur saklama 1.400 -> 3.500 karakter, son uzun asistan raporu/taslağı 2.400 -> 8.000 karakter, kompakt SQLite FTS5 hafıza özeti 950 -> 2.500 karakter (8-14 isabet), TASK_SCRATCHPAD notları 8x420 -> 20x700 karakter (14.000 karakter görev içi hafıza) ve uzun belge/araştırma compaction eşiği 8 adım/18k token -> 10 adım/24k token seviyesine yükseltildi (gerçek zamanlı oyun/turbo modda 5 adım hızlı zincir korundu).
+- Sayfalamalı Web Okuma & Uzun Belge/Pano Kapasitesi: fetch_web_page tek seferde 5.500 -> 12.000 karakter (768 KB indirme tavanı) okur ve yeni offset parametresiyle çok uzun makaleleri/dokümanları devamından kayıpsız sayfalar; read_text_file 140/250 satır & 8.000 karakter -> 220/400 satır & 14.000 karakter (4 MB dosya tavanı); read_clipboard 6.000 -> 12.000 karaktere yükseltildi.
 
 [v1.7.0] — 2026-12-28
 Derli Toplu Nihai Rapor Kalkanı, Derin Web Okuyucu (fetch_web_page), Gerçek Zamanlı Oyun & 3D Donanım Girdi Motoru ve Dayanıklılık Güncellemesi:

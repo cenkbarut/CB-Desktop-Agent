@@ -233,8 +233,8 @@ public sealed class MemoryStore : IDisposable
 
         var joined = string.Join(" | ", oldest);
         // Keep the freshest tail of the compacted window so old chatter never crowds out recent turns
-        if (joined.Length > 600)
-            joined = "…" + joined[^599..];
+        if (joined.Length > 1400)
+            joined = "…" + joined[^1399..];
         if (!string.IsNullOrWhiteSpace(joined))
             result.Insert(0, $"[Compacted summary]: {joined}");
         return result;
@@ -357,17 +357,17 @@ public sealed class MemoryStore : IDisposable
         return sb.ToString().Trim();
     }
 
-    public string BuildCompactContextSnippet(string userQuery, int maxChars = 950)
+    public string BuildCompactContextSnippet(string userQuery, int maxChars = 2500)
     {
         var lower = (userQuery ?? string.Empty).ToLowerInvariant();
         bool asksAboutMemory = lower.Contains("hafıza") || lower.Contains("hatırl") || lower.Contains("memory") || lower.Contains("unut") || lower.Contains("ne biliyorsun");
 
         var hits = asksAboutMemory
-            ? GetAllMemories(30).Where(m => !IsLegacyPixelRecipe(m)).Take(10).ToList()
-            : SearchRelevant(userQuery ?? string.Empty, 5);
+            ? GetAllMemories(40).Where(m => !IsLegacyPixelRecipe(m)).Take(14).ToList()
+            : SearchRelevant(userQuery ?? string.Empty, 8);
         // Always fall back to top high-importance profile/preference memories if FTS had 0 exact keyword hits
         if (hits.Count == 0)
-            hits = GetAllMemories(30).Where(m => !IsLegacyPixelRecipe(m) && m.Category is "profile" or "preference").Take(4).ToList();
+            hits = GetAllMemories(30).Where(m => !IsLegacyPixelRecipe(m) && m.Category is "profile" or "preference").Take(5).ToList();
 
         var sb = new StringBuilder();
         foreach (var m in hits)
@@ -409,11 +409,11 @@ public sealed class MemoryStore : IDisposable
         {
             lock (_lock)
             {
-                _lastAssistantDraft = safe.Length > 2400 ? safe[..2400] : safe;
+                _lastAssistantDraft = safe.Length > 8000 ? safe[..8000] : safe;
                 _lastAssistantDraftAtUtc = DateTimeOffset.UtcNow;
             }
         }
-        if (safe.Length > 1400) safe = safe[..1400] + "...";
+        if (safe.Length > 3500) safe = safe[..3500] + "...";
 
         lock (_lock)
         {
