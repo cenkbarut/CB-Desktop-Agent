@@ -414,6 +414,164 @@ public sealed class NativeInputEngine
         await FlushBatchAsync().ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// Smoothly rotates 3D game cameras (Minecraft, FPS/TPS, 3D CAD/Blender) using true relative Win32 MOUSEEVENTF_MOVE deltas
+    /// (without MOUSEEVENTF_ABSOLUTE, which pointer-locked DirectInput/GLFW 3D games ignore).
+    /// </summary>
+    public async Task MoveMouseRelativeAsync(int deltaX, int deltaY, int steps, CancellationToken ct)
+    {
+        int clampedDx = Math.Clamp(deltaX, -1800, 1800);
+        int clampedDy = Math.Clamp(deltaY, -1000, 1000);
+        int nSteps = Math.Clamp(steps <= 0 ? (int)Math.Ceiling(double.Hypot(clampedDx, clampedDy) / 24.0) : steps, 1, 24);
+
+        double accX = 0, accY = 0;
+        double perX = (double)clampedDx / nSteps;
+        double perY = (double)clampedDy / nSteps;
+
+        for (int i = 0; i < nSteps; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            accX += perX;
+            accY += perY;
+            int stepX = (int)Math.Round(accX);
+            int stepY = (int)Math.Round(accY);
+            accX -= stepX;
+            accY -= stepY;
+
+            if (stepX != 0 || stepY != 0)
+            {
+                var inp = new INPUT
+                {
+                    type = INPUT_MOUSE,
+                    U = new InputUnion
+                    {
+                        mi = new MOUSEINPUT
+                        {
+                            dx = stepX,
+                            dy = stepY,
+                            dwFlags = MOUSEEVENTF_MOVE,
+                            dwExtraInfo = AgentInputMagic
+                        }
+                    }
+                };
+                Dispatch([inp]);
+            }
+
+            if (i + 1 < nSteps)
+                await Task.Delay(8, ct).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Holds a mouse button down continuously (for Minecraft block mining, bow drawing, placing, dragging, or held attacks)
+    /// and slices the wait in 35ms chunks so User Takeover or 'dur' releases the button almost instantaneously.
+    /// </summary>
+    public async Task HoldMouseButtonAsync(
+        string button,
+        int durationMs,
+        CancellationToken ct,
+        int? screenX = null,
+        int? screenY = null,
+        MouseSpeedMode speed = MouseSpeedMode.Fast,
+        IntPtr expectedWindow = default)
+    {
+        if (screenX.HasValue && screenY.HasValue)
+            await MoveMouseAsync(screenX.Value, screenY.Value, speed, ct, turbo: true).ConfigureAwait(false);
+
+        var btn = (button ?? "left").Trim().ToLowerInvariant();
+        bool isRight = btn is "right" or "r";
+        bool isMiddle = btn is "middle" or "m";
+        uint downFlag = isMiddle ? MOUSEEVENTF_MIDDLEDOWN : (isRight ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_LEFTDOWN);
+        uint upFlag = isMiddle ? MOUSEEVENTF_MIDDLEUP : (isRight ? MOUSEEVENTF_RIGHTUP : MOUSEEVENTF_LEFTUP);
+        int holdMs = Math.Clamp(durationMs, 80, 4000);
+
+        if (expectedWindow != IntPtr.Zero && screenX.HasValue && screenY.HasValue && !IsTargetPoint(expectedWindow, screenX.Value, screenY.Value))
+            throw new InvalidOperationException("Window changed or mouse_hold target obscured.");
+
+        lock (_stateLock)
+        {
+            if (isMiddle) _middleButtonDown = true;
+            else if (isRight) _rightButtonDown = true;
+            else _leftButtonDown = true;
+        }
+        SendMouseFlags(downFlag);
+
+        try
+        {
+            int remaining = holdMs;
+            while (remaining > 0)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (expectedWindow != IntPtr.Zero && GetForegroundWindow() != expectedWindow)
+                    break;
+                int slice = Math.Min(35, remaining);
+                await Task.Delay(slice, ct).ConfigureAwait(false);
+                remaining -= slice;
+            }
+        }
+        finally
+        {
+            try { SendMouseFlags(upFlag); } catch (System.ComponentModel.Win32Exception) { }
+            lock (_stateLock)
+            {
+                if (isMiddle) _middleButtonDown = false;
+                else if (isRight) _rightButtonDown = false;
+                else _leftButtonDown = false;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Holds one or more keyboard keys down simultaneously (e.g. ["W","D"] diagonal kiting in Vampire Survivors,
+    /// ["Ctrl","W","Space"] sprint-jump in Minecraft) using hardware scan codes so DirectInput/GLFW/Unity/Unreal/Java games
+    /// register smooth real-time movement. Releases all keys cleanly in <35ms on Takeover or cancellation.
+    /// </summary>
+    public async Task HoldKeysAsync(IReadOnlyList<string> keys, int durationMs, CancellationToken ct, IntPtr expectedWindow = default)
+    {
+        if (keys == null || keys.Count == 0) throw new ArgumentException("Empty key hold list.");
+
+        var vks = new List<ushort>(keys.Count);
+        foreach (var k in keys)
+        {
+            if (!TryMapVirtualKey(k, out ushort vk))
+                throw new ArgumentException($"Unsupported key: {k}");
+            if (!vks.Contains(vk))
+                vks.Add(vk);
+        }
+        if (vks.Count == 0) return;
+
+        int holdMs = Math.Clamp(durationMs, 80, 3000);
+
+        try
+        {
+            foreach (var vk in vks)
+            {
+                ct.ThrowIfCancellationRequested();
+                SendVirtualKey(vk, keyUp: false, useScanCode: true);
+                lock (_stateLock) _pressedVirtualKeys.Add(vk);
+            }
+
+            int remaining = holdMs;
+            while (remaining > 0)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (expectedWindow != IntPtr.Zero && GetForegroundWindow() != expectedWindow)
+                    break;
+                int slice = Math.Min(35, remaining);
+                await Task.Delay(slice, ct).ConfigureAwait(false);
+                remaining -= slice;
+            }
+        }
+        finally
+        {
+            for (int i = vks.Count - 1; i >= 0; i--)
+            {
+                try { SendVirtualKey(vks[i], keyUp: true, useScanCode: true); } catch (System.ComponentModel.Win32Exception) { }
+                lock (_stateLock) _pressedVirtualKeys.Remove(vks[i]);
+            }
+        }
+    }
+
     public async Task PressHotkeyAsync(IReadOnlyList<string> keys, CancellationToken ct)
     {
         if (keys == null || keys.Count == 0) throw new ArgumentException("Empty shortcut.");
@@ -567,10 +725,12 @@ public sealed class NativeInputEngine
         Dispatch([inp]);
     }
 
-    private void SendVirtualKey(ushort vk, bool keyUp)
+    private void SendVirtualKey(ushort vk, bool keyUp, bool useScanCode = false)
     {
+        ushort scan = (ushort)MapVirtualKey(vk, 0);
         uint flags = keyUp ? KEYEVENTF_KEYUP : 0;
         if (IsExtendedKey(vk)) flags |= KEYEVENTF_EXTENDEDKEY;
+        if (useScanCode && scan != 0) flags |= KEYEVENTF_SCANCODE;
         var inp = new INPUT
         {
             type = INPUT_KEYBOARD,
@@ -578,8 +738,8 @@ public sealed class NativeInputEngine
             {
                 ki = new KEYBDINPUT
                 {
-                    wVk = vk,
-                    wScan = (ushort)MapVirtualKey(vk, 0),
+                    wVk = (useScanCode && scan != 0) ? (ushort)0 : vk,
+                    wScan = scan,
                     dwFlags = flags,
                     dwExtraInfo = AgentInputMagic
                 }
@@ -662,6 +822,7 @@ public sealed class NativeInputEngine
     private const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
     private const uint KEYEVENTF_KEYUP = 0x0002;
     private const uint KEYEVENTF_UNICODE = 0x0004;
+    private const uint KEYEVENTF_SCANCODE = 0x0008;
     private const int SM_XVIRTUALSCREEN = 76;
     private const int SM_YVIRTUALSCREEN = 77;
     private const int SM_CXVIRTUALSCREEN = 78;

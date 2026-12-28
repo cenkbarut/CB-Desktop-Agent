@@ -1002,7 +1002,7 @@ public sealed class AgentOrchestrator : IDisposable
             {
                 string goal = _activeTaskGoal;
                 var (action, rationale) = await _router.ClassifyMidTaskSpeechAsync(userCommand, goal,
-                    history.TaskId, _memory.FormatRecentConversation(6, 550), routing.Token).ConfigureAwait(false);
+                    history.TaskId, _memory.FormatRecentConversation(6, 550), routing.Token, origin).ConfigureAwait(false);
                 CheckCurrent();
                 LogDiag($"[Multitask] {action} | {rationale}");
                 history.RoutingRationale = rationale;
@@ -1376,6 +1376,21 @@ public sealed class AgentOrchestrator : IDisposable
         string? prevResponseId = null;
         List<ToolCallOutputItem>? pendingToolOutputs = null;
         ScreenSnapshot? storyboardOverrideForTurn = null;
+        Task<(ResponsesTurnResult Turn, ScreenSnapshot Snap)>? preThinkTask = null;
+        CancellationTokenSource? preThinkCts = null;
+        string? preThinkModel = null;
+
+        void CancelAndClearPreThink()
+        {
+            if (preThinkCts != null)
+            {
+                try { preThinkCts.Cancel(); } catch { }
+                try { preThinkCts.Dispose(); } catch { }
+                preThinkCts = null;
+            }
+            preThinkTask = null;
+            preThinkModel = null;
+        }
 
         void AppendTaskNote(string? rawNote)
         {
@@ -1603,18 +1618,20 @@ public sealed class AgentOrchestrator : IDisposable
             bool resetNext = true;
             bool firstChunk = true;
 
-            bool isReadingOrStroopTask = IsReadingOrVisualReasoningWindow(currentSnap.ActiveWindowTitle, originalGoal);
-            string? effortOverride = ComputeStepReasoningEffortOverride(step, turboMode, consecutiveNoEffect, consecutiveFailures, repeatedSignatureCount, isReadingOrStroopTask);
-            int maxTurnActions = (turboMode || continuousLoop) ? 16 : 12;
-            // Cost + Precision Sweet Spot: use fast economical "auto" (~750 image tokens, ~600ms faster) by default since
-            // 1:1 UIA click=(x,y) already gives 0px precision; automatically boost to "high" ONLY on miss/obstacle/crop or low-UIA canvas apps!
             bool sparseUiaCanvas = _uiaCache.Hwnd == currentSnap.ActiveWindowHandle &&
                                    !string.IsNullOrEmpty(_uiaCache.Tree) &&
                                    (_uiaCache.Tree.Contains("No accessible UIA", StringComparison.OrdinalIgnoreCase) ||
                                     _uiaCache.Tree.Count(ch => ch == '\n') < 8);
+            bool isRealtimeGameTurn = continuousLoop && sparseUiaCanvas &&
+                                      !UiAutomationEngine.IsBrowserProcess(currentSnap.ActiveProcessName);
+            bool isReadingOrStroopTask = IsReadingOrVisualReasoningWindow(currentSnap.ActiveWindowTitle, originalGoal);
+            string? effortOverride = ComputeStepReasoningEffortOverride(step, turboMode || isRealtimeGameTurn, consecutiveNoEffect, consecutiveFailures, repeatedSignatureCount, isReadingOrStroopTask);
+            int maxTurnActions = (turboMode || continuousLoop) ? 16 : 12;
+            // Cost + Precision Sweet Spot: use fast economical "auto" (~750 image tokens, ~600ms faster) by default since
+            // 1:1 UIA click=(x,y) already gives 0px precision; automatically boost to "high" ONLY on miss/obstacle/crop or low-UIA canvas apps!
             bool useHighDetail = storyboardOverrideForTurn != null || consecutiveNoEffect > 0 || consecutiveFailures > 0 ||
                                  currentSnap.IsRegionalCrop || (step == 1 && sparseUiaCanvas);
-            // Skip re-attaching an unchanged screenshot right after a pure local file/clipboard tool step inside a chained Luna turn (saves ~750 vision tokens while keeping Terra native tool schema cache intact!)
+            // Skip re-attaching an unchanged screenshot right after a pure local file/clipboard/web-fetch tool step inside a chained Luna turn
             bool isTerraActive = activeModel.Contains("terra", StringComparison.OrdinalIgnoreCase);
             ScreenSnapshot? screenshotForTurn = storyboardOverrideForTurn ??
                 ((isChainedTurn && !isTerraActive && skipRedundantImageNextTurn && !currentSnap.IsRegionalCrop && pendingToolOutputs?.Any(t => t.Native) != true)
@@ -1623,37 +1640,71 @@ public sealed class AgentOrchestrator : IDisposable
             storyboardOverrideForTurn = null;
             skipRedundantImageNextTurn = false;
 
-            var turn = await _responses.RunTurnAsync(
-                activeModel,
-                BuildStaticSystemInstructions(isComputerUse: true),
-                turnPrompt,
-                screenshotForTurn,
-                includeComputerTools: true,
-                history.TaskId,
-                prevResponseId,
-                pendingToolOutputs,
-                delta =>
+            ResponsesTurnResult? turn = null;
+            if (preThinkTask != null && string.Equals(preThinkModel, activeModel, StringComparison.OrdinalIgnoreCase) &&
+                string.IsNullOrWhiteSpace(liveSteering) && storyboardOverrideForTurn == null)
+            {
+                // Consume our pipelined in-flight real-time game analysis (shaves ~700-1000ms freeze gap at $0 extra API calls!)
+                var readyTask = preThinkTask;
+                var readyCts = preThinkCts;
+                preThinkTask = null;
+                preThinkModel = null;
+                preThinkCts = null;
+                try
                 {
-                    if (firstChunk)
+                    var (pipeTurn, pipeSnap) = await readyTask.ConfigureAwait(false);
+                    turn = pipeTurn;
+                    currentSnap = pipeSnap;
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                {
+                    // Window shifted during speculative pre-think -> cleanly fall through to fresh normal turn!
+                    turn = null;
+                }
+                finally
+                {
+                    try { readyCts?.Dispose(); } catch { }
+                }
+            }
+            else
+            {
+                CancelAndClearPreThink();
+            }
+
+            if (turn == null)
+            {
+                turn = await _responses.RunTurnAsync(
+                    activeModel,
+                    BuildStaticSystemInstructions(isComputerUse: true),
+                    turnPrompt,
+                    screenshotForTurn,
+                    includeComputerTools: true,
+                    history.TaskId,
+                    prevResponseId,
+                    pendingToolOutputs,
+                    delta =>
                     {
-                        firstChunk = false;
-                        if (history.FirstResponseMs == 0)
+                        if (firstChunk)
                         {
-                            history.FirstResponseMs = taskSw.ElapsedMilliseconds;
-                            _metrics.RecordMs("first_text_response", history.FirstResponseMs);
+                            firstChunk = false;
+                            if (history.FirstResponseMs == 0)
+                            {
+                                history.FirstResponseMs = taskSw.ElapsedMilliseconds;
+                                _metrics.RecordMs("first_text_response", history.FirstResponseMs);
+                            }
+                            if (resetNext) { AssistantStreamUpdated?.Invoke(delta, true); resetNext = false; }
+                            else AssistantStreamUpdated?.Invoke(delta, false);
                         }
-                        if (resetNext) { AssistantStreamUpdated?.Invoke(delta, true); resetNext = false; }
-                        else AssistantStreamUpdated?.Invoke(delta, false);
-                    }
-                    else
-                    {
-                        AssistantStreamUpdated?.Invoke(delta, false);
-                    }
-                },
-                ct,
-                reasoningEffortOverride: effortOverride,
-                maxActionsPerTurn: maxTurnActions,
-                imageDetailOverride: useHighDetail ? "high" : "auto").ConfigureAwait(false);
+                        else
+                        {
+                            AssistantStreamUpdated?.Invoke(delta, false);
+                        }
+                    },
+                    ct,
+                    reasoningEffortOverride: effortOverride,
+                    maxActionsPerTurn: maxTurnActions,
+                    imageDetailOverride: useHighDetail ? "high" : "auto").ConfigureAwait(false);
+            }
 
             ct.ThrowIfCancellationRequested();
             history.ModelCallCount++;
@@ -1908,6 +1959,22 @@ public sealed class AgentOrchestrator : IDisposable
                     continue;
                 }
 
+                // Empty-Summary Research Guard (S1): never let mark_task_complete return a hollow 1-line meta-status
+                // ("tarandı ve toplandı / kontrol edildi") on research/news/price tasks without delivering the actual findings!
+                if (turn.TaskCompleted && !lastBatchHadHardError && narrationNudgeCount < 1 &&
+                    IsMetaOnlyResearchSummary(originalGoal, turn.CompletionSummary) && !ct.IsCancellationRequested)
+                {
+                    narrationNudgeCount++;
+                    LogDiag($"[Summary Guard] Step {step}: rejected meta-only research summary -> requesting complete bulleted report.");
+                    if (turn.ToolCallIds.Count > 0)
+                        pendingToolOutputs = turn.ToolCallIds
+                            .Select(id => new ToolCallOutputItem(id, "Summary rejected: you only said it was scanned/collected without presenting the actual facts! Call mark_task_complete again with the COMPLETE, well-structured, bullet-pointed findings, numbers, headlines, and source names for the user."))
+                            .ToList();
+                    obstacleNote = "EMPTY_SUMMARY_GUARD: Your mark_task_complete summary was just a vague 1-line status ('tarandı/toplandı/kontrol edildi') with NO actual content! Deliver the FULL, structured, bullet-pointed findings (concrete headlines, verified prices/numbers, dates, and source names you read) directly inside mark_task_complete(summary=...) right now!";
+                    hasFreshSnapFromVerify = true;
+                    continue;
+                }
+
                 bool unverifiedZeroProgress = verificationPending && successfulStepsInTask == 0 && lastBatchHadHardError;
                 bool answeredPureQuestion = !turn.TaskCompleted && !unverifiedZeroProgress &&
                     history.StepsExecuted.Count == 0 && !string.IsNullOrWhiteSpace(turn.AssistantText) &&
@@ -1925,7 +1992,14 @@ public sealed class AgentOrchestrator : IDisposable
                         : (turn.AssistantText.Length > 0 ? turn.AssistantText : "Sonuç doğrulanamadı."));
                 AssistantStreamUpdated?.Invoke(history.StatusSummary, true);
                 recordedSessionSummary = true;
-                _memory.AddSessionTurn("assistant", history.StatusSummary);
+                // Preserve rich verified findings in session.json so follow-up questions NEVER lose task context!
+                string sessionEntry = history.StatusSummary;
+                if (taskNotes.Count > 0 && sessionEntry.Length < 480)
+                {
+                    var keyNotes = string.Join(" | ", taskNotes.TakeLast(4));
+                    sessionEntry = $"{sessionEntry} [Doğrulanan notlar: {keyNotes}]";
+                }
+                _memory.AddSessionTurn("assistant", sessionEntry);
                 if (history.Succeeded && history.StepsExecuted.Count > 0 && history.StepsExecuted.All(s => !s.Contains("ERR")))
                 {
                     _lastTarget = currentSnap.ActiveWindowTitle;
@@ -2021,6 +2095,54 @@ public sealed class AgentOrchestrator : IDisposable
                 _batchCts = batch;
             }
             List<ActionExecutionResult> batchResults;
+            // Overlapped Real-Time Game Pre-Think Pipeline (S3):
+            // While a long continuous game movement batch (>=900ms of safe hold_keys/mouse_delta/mouse_hold/hotkey)
+            // is actively moving the character in a non-browser PC game, capture a fresh frame ~650ms before completion
+            // and start planning the NEXT continuous move in parallel — cutting inter-turn freeze from ~3.2s to ~0.5-0.8s at $0 extra calls!
+            int pipelineDelayMs = ComputeGamePreThinkLeadDelayMs(continuousLoop, isRealtimeGameTurn, isTerraActive, turn.PlannedActions);
+            CancellationTokenSource? localPreThinkCts = null;
+            Task<(ResponsesTurnResult Turn, ScreenSnapshot Snap)>? localPreThinkTask = null;
+            if (pipelineDelayMs > 0)
+            {
+                localPreThinkCts = CancellationTokenSource.CreateLinkedTokenSource(batch.Token);
+                var capturedCts = localPreThinkCts;
+                var plannedSummary = string.Join(", ", turn.PlannedActions.Take(4).Select(a => $"{a.Type}({string.Join("+", a.Keys ?? [])})"));
+                var capturedModel = activeModel;
+                var capturedNotes = taskNotes.ToList();
+                var capturedGoal = userCommand;
+                var capturedStep = step + 1;
+                var capturedMaxActions = maxTurnActions;
+                localPreThinkTask = Task.Run(async () =>
+                {
+                    await Task.Delay(pipelineDelayMs, capturedCts.Token).ConfigureAwait(false);
+                    capturedCts.Token.ThrowIfCancellationRequested();
+                    var liveSnap = await _screen.CaptureNowAsync(includeOcr: false, ct: capturedCts.Token).ConfigureAwait(false);
+                    if (liveSnap == null || liveSnap.ActiveWindowHandle != preHwnd)
+                        throw new OperationCanceledException();
+                    string? dUia = null, dWin = null;
+                    var prePrompt = BuildUserTurnPrompt(
+                        capturedGoal, liveSnap, memorySnippet, includeUiaTree: false, stepIndex: capturedStep,
+                        priorSteps: null, continuousLoopMode: true,
+                        obstacleNote: $"REALTIME_GAME_PIPELINE: Currently finishing [{plannedSummary}]. Plan the NEXT smooth continuous hold_keys / mouse_delta / mouse_hold maneuver immediately from this live frame!",
+                        liveSteering: null, isChainedTurn: false, taskNotes: capturedNotes,
+                        lastSentUiaTree: ref dUia, lastSentOpenWindows: ref dWin);
+                    var pipeResult = await _responses.RunTurnAsync(
+                        capturedModel,
+                        BuildStaticSystemInstructions(isComputerUse: true),
+                        prePrompt,
+                        liveSnap,
+                        includeComputerTools: true,
+                        history.TaskId,
+                        previousResponseId: null,
+                        priorToolOutputs: null,
+                        onTextDelta: null,
+                        ct: capturedCts.Token,
+                        reasoningEffortOverride: isReadingOrStroopTask ? null : "low",
+                        maxActionsPerTurn: capturedMaxActions,
+                        imageDetailOverride: "auto").ConfigureAwait(false);
+                    return (pipeResult, liveSnap);
+                }, capturedCts.Token);
+            }
             try
             {
                 batchResults = await _computerUse.ExecuteBatchAsync(turn.PlannedActions, currentSnap,
@@ -2030,6 +2152,21 @@ public sealed class AgentOrchestrator : IDisposable
             }
             finally { lock (_diagLock) _batchCts = null; }
             ct.ThrowIfCancellationRequested();
+
+            bool canKeepPreThink = localPreThinkTask != null && localPreThinkCts != null &&
+                                   !batch.IsCancellationRequested &&
+                                   batchResults.Count > 0 && batchResults.All(r => r.Success && !r.AbortedByUserTakeover && !r.AbortedByScreenChange);
+            if (canKeepPreThink)
+            {
+                preThinkTask = localPreThinkTask;
+                preThinkCts = localPreThinkCts;
+                preThinkModel = activeModel;
+            }
+            else if (localPreThinkCts != null)
+            {
+                try { localPreThinkCts.Cancel(); } catch { }
+                try { localPreThinkCts.Dispose(); } catch { }
+            }
 
             var stepResultLines = batchResults.Select(r => $"[S{step}/{r.LayerUsed}] {(r.Success ? "OK" : "ERR")}: {r.Message}").ToList();
             history.StepsExecuted.AddRange(stepResultLines);
@@ -2127,15 +2264,15 @@ public sealed class AgentOrchestrator : IDisposable
                 turn.PlannedActions.Where(a => !a.Type.StartsWith("wait")).All(a =>
                     a.Type is "ui_invoke" or "ui_set_value" or "media_state" or "volume_up" or "volume_down" or
                     "volume_mute" or "set_volume" or "maximize_window" or "focus_window" or "browser_tabs" or
-                    "list_directory" or "read_text_file" or "write_text_file" or "read_clipboard" or "copy_latest_download");
+                    "fetch_web_page" or "list_directory" or "read_text_file" or "write_text_file" or "read_clipboard" or "copy_latest_download");
             if (batchResults.Any(r => r.Success))
                 successfulStepsInTask++;
             lastBatchHadHardError = batchResults.Any(r => !r.Success && !r.AbortedByScreenChange);
             bool pureLocalDataTurn = turn.PlannedActions.All(a =>
-                a.Type is "list_directory" or "read_text_file" or "read_clipboard" ||
+                a.Type is "list_directory" or "read_text_file" or "read_clipboard" or "fetch_web_page" ||
                 (a.Type == "write_text_file" && a.OpenAfter != true));
             bool hadVisualInteraction = turn.PlannedActions.Any(a => a.Type is "click" or "double_click" or "right_click" or
-                "scroll" or "drag" or "type_text" or "ui_invoke" or "hotkey" or "paste" or "delete_selection");
+                "scroll" or "drag" or "type_text" or "ui_invoke" or "hotkey" or "hold_keys" or "mouse_delta" or "mouse_hold" or "paste" or "delete_selection");
             bool abortedByFocusShift = batchResults.Any(r => r.AbortedByScreenChange);
             lastTurnHadMouseClick = turn.PlannedActions.Any(a => a.Type is "click" or "double_click" or "right_click" or "drag" or "move" or "ui_invoke");
             verificationPending = lastBatchHadHardError;
@@ -2161,7 +2298,7 @@ public sealed class AgentOrchestrator : IDisposable
                 }
                 obstacleNote = "FOCUS_SHIFTED: The active window changed before the remaining actions ran. Inspect the new ACTIVE WINDOW / OPEN WINDOWS and continue cleanly (use focus_window if you need another window).";
             }
-            else if (hadVisualInteraction && !ct.IsCancellationRequested)
+            else if (hadVisualInteraction && !ct.IsCancellationRequested && preThinkTask == null)
             {
                 var before = currentSnap;
                 bool endedWithWait = turn.PlannedActions.Count > 0 &&
@@ -2326,6 +2463,7 @@ public sealed class AgentOrchestrator : IDisposable
         }
         finally
         {
+            CancelAndClearPreThink();
             if (!recordedSessionSummary && lastStepReached > 0 && (taskNotes.Count > 0 || visitedContexts.Count > 0))
             {
                 string fallbackReason = !string.IsNullOrWhiteSpace(history.StatusSummary)
@@ -2541,7 +2679,7 @@ public sealed class AgentOrchestrator : IDisposable
         DIRECT CHAT vs ACTION RULE: If the user's message is ONLY casual conversation, feedback, praise, frustration, or a read-only question needing NO desktop click/type (e.g. 'lan', 'neyse bekle', 'bunu genel anlamda yapabilmen lazım'), reply concisely in plain text with ZERO tool calls — NEVER click anything unrequested! Conversely, if the user asks to perform, start, test, research, or affirms your previous offer ('bu testi yapar mısın?', 'evet hadi hızlıca'), IMMEDIATELY execute it with desktop tools on Turn 1 — NEVER tell the user to click Start themselves or send a screenshot!
         PROFILE PICKER & VISIBLE TARGET RULE: When the user says '<Name> aç' (e.g. 'Cenk Barut aç') while a profile picker ('Chrome'u kim kullanıyor?'), folder, or desktop icon named <Name> is visible, clicking that visible profile/icon COMPLETES the goal! Once the profile window opens, IMMEDIATELY call mark_task_complete—NEVER press Ctrl+L, NEVER type the profile name into the address bar, and NEVER search Google or YouTube for a profile name!
         IN-APP NEW GAME / RESTART RULE: When already inside a game/app (e.g. 2048, Chess, editor) and the user says 'yeni bir oyun aç / yeni oyun / baştan başlat / new game', ALWAYS restart/start a fresh round of the CURRENT game ('New Game' / 'Yeni Oyun' / 'Try Again')—NEVER click an unrelated sidebar game (like Tetris, Snake, Solitaire) unless the user explicitly names that other game or says 'başka/farklı bir oyun'!
-        WINDOW MAXIMIZE RULE: 'Tam ekran / tam ekrana / büyüt' means MAXIMIZE the window using maximize_window (so browser tabs remain visible)—NEVER press F11 unless the user explicitly says 'F11' or 'video tam ekran'!
+        WINDOW MAXIMIZE RULE: Inside browsers and standard desktop windows, 'Tam ekran / tam ekrana / büyüt' means MAXIMIZE the window using maximize_window (so browser tabs remain visible)—NEVER press F11 in a browser unless the user explicitly says 'F11' or 'video tam ekran'. HOWEVER, inside native fullscreen PC games (e.g. Minecraft, Steam/DirectX/OpenGL games), F11 or Alt+Enter IS allowed to toggle game fullscreen!
         BROWSER TAB vs WINDOW CLOSE RULE: Inside a browser (Chrome/Edge/Firefox/Brave), when the user asks to close a specific site, game, video, or page (e.g. '2048'i kapat', 'bu oyunu kapat', 'bunu kapat', 'sekmeyi kapat'), ALWAYS close ONLY that single tab via Ctrl+W or clicking that tab's '×' button—NEVER press Alt+F4 and NEVER close the whole browser window unless the user explicitly says 'Chrome'u kapat', 'tarayıcıyı kapat', 'pencereyi kapat', or 'tüm sekmeleri/hepsini kapat'!
         BACK vs CLOSE RULE: Inside YouTube or any website, 'videodan çık / geri çık / geri dön' means navigate BACK (Alt+Left or Back button)—NEVER close the tab (Ctrl+W)!
         DRAFT & CONTEXT CONTINUITY RULE: When LAST_ASSISTANT_DRAFT is provided below and the user says 'oraya yaz / bunu yaz / evet / aynen yaz / yapıştır', ALWAYS use that EXACT drafted text directly—NEVER claim you forgot or ask the user to repeat it! And if user said 'gönderme', ONLY paste/type into the box and NEVER press Enter or Send!
@@ -2562,14 +2700,17 @@ public sealed class AgentOrchestrator : IDisposable
           * STRICT GOAL LOCK: Execute ONLY what CURRENT USER GOAL asks — NEVER stray to unrelated tabs, apps, sidebars, settings, or buttons outside the task!
           * PROACTIVE OBSTACLE CLEARING: Whenever a real in-path obstacle physically blocks the current goal (cookie banner, ad/promo modal, login nudge, popup dialog, Windows notification/calendar flyout, wrong tab/window on top), dismiss ONLY that obstacle directly (ESC, click its X/Kapat/Atla/Reddet button, focus_window, or browser_tabs) and immediately resume the exact goal!
           * LOOP ESCAPE: If an action fails or has zero effect, NEVER repeat the same failing step — immediately pivot to an alternative in-scope tool (browser_tabs, ui_invoke, keyboard shortcut, focus_window, scroll, or request_regional_zoom).
-        - DETERMINISTIC BROWSER TAB & SMOOTH WEB RESEARCH RULE:
+        - DETERMINISTIC BROWSER TAB & DEEP WEB RESEARCH RULE:
           * To open a URL or run a Google web search, ALWAYS prefer navigate_url(url='https://... or search query', new_tab=true/false) instead of fragile Ctrl+L + type_text + Enter sequences!
+          * FAST DEEP READING (`fetch_web_page`): For news, prices, crypto/finance, documentation, or factual research, use fetch_web_page(url='https://...') to cleanly extract full article/table text in ~400ms (immune to cookie banners & ads!) from 2-3 primary sources (Reuters, BBC, AP, AA, CoinMarketCap, CoinGecko, official docs) alongside showing a source in the browser! If a site blocks HTTP GET or is JS-only, immediately read it in the real browser by dismissing the cookie banner and scrolling!
+          * NO SUPERFICIAL BOUNCING: NEVER rely solely on Google's AI Overview, and NEVER open a real news/info site and leave 1 second later without reading it! Read at least 2 primary sources thoroughly, record concrete verified facts/numbers/dates/sources in progress_note, and deliver the COMPLETE structured report inside mark_task_complete(summary=...)!
           * SINGLE RESEARCH TAB & TAB PRESERVATION: To protect the user's existing open tabs (YouTube, Kanal D, Docs, etc.), set new_tab=true ONCE on your first search/site, and then REUSE THAT SAME research tab with new_tab=false for follow-up searches and links — NEVER spawn 5+ duplicate Google search tabs!
           * OBSTACLE PERSISTENCE & FULL READING: On any news/article/research website, if a cookie consent banner ('Kabul et', 'Reddet', 'Accept', 'Reject', 'Kapat'), ad modal, or scroll fold hides details, ALWAYS dismiss the banner AND scroll down (or copy/read the actual article body) BEFORE concluding — NEVER stop halfway claiming 'ayrıntılar görünmüyor' when dismissing a banner or scrolling reveals the content!
           * Whenever switching tabs, listing tabs, closing specific tabs, or keeping 1+ specific tabs ("X ve Y hariç hepsini kapat"), ALWAYS use browser_tabs(mode='list'|'switch'|'close_matching'|'keep_only', tab_index=N, keep_tabs=[...], target_tabs=[...]) or middle_click on a tab! Use exact tab_index from OPEN_TABS when switching among similar titles. When switching tabs to copy text, let the new tab settle and focus page content before Ctrl+A/C so you never copy stale clipboard text from the previous tab.
           * NEVER use right-click 'Diğer sekmeleri kapat' / 'Close other tabs' when the user asks to keep 2 or more tabs — that context menu mathematically destroys every kept tab except one!
           * RESEARCH DISCIPLINE: Do NOT loop fruitless Google searches; open promising articles directly, read them thoroughly, and report verified facts clearly!
-        - LIVE VISION, REFLEX & KEYSTROKE RULE:
+        - LIVE VISION, REFLEX, KEYSTROKE & REAL-TIME PC GAMEPLAY RULE:
+          * For 2D/3D real-time PC games (Vampire Survivors, Minecraft, survival/action/sandbox/FPS games): NEVER spam 20ms single hotkey('W') / hotkey('ARROWDOWN') micro-taps! ALWAYS use hold_keys(keys=['W','D'], duration_ms=650) chained into 3-5 smooth arcs (~1.8-2.6s total movement per turn) for natural diagonal kiting, sprinting (['Ctrl','W']), jumping (['W','Space']), and dodging! Use mouse_delta(dx, dy, steps=8) to smoothly rotate 3D game cameras (Minecraft/FPS — absolute move(x,y) does NOT rotate pointer-locked 3D cameras!), and mouse_hold(button='left'|'right', duration_ms=...) for mining blocks, attacking, or drawing bows!
           * For Aim Trainer / rapid spawning targets inside a region: ALWAYS call watch_and_click_change(x, y, width, height, mode='centroid', repeat_count=30, click_first_x=..., click_first_y=...) in ONE single call (clicks Target #1 and chains all remaining targets locally at ~40-110ms at $0 cost, stopping cleanly on results)! NEVER click 30 targets one-by-one from the cloud!
           * For Click Speed / CPS / timed rapid clicking on one spot: call rapid_click(x, y, duration_ms=5200, interval_ms=18) in ONE single call (~45-50 CPS locally at $0 cost, auto-stops on results screen)!
           * For continuous / endless fast clicking ('hiç durmadan', 'dur diyene kadar seri tıkla', Cookie Clicker grinding): ALWAYS call rapid_click(x, y, continuous=true, interval_ms=18) — runs locally at ~45-50 CPS ($0 cost, ZERO cloud pauses) until the user stops or moves the mouse! NEVER waste turns on passive wait(5000)/wait(10000) during clicker games!
@@ -2578,7 +2719,7 @@ public sealed class AgentOrchestrator : IDisposable
           * For typing tests, games, terminals, or web forms that block Ctrl+V paste: use type_text(mode='keystrokes').
         - Use copy_latest_download when copying a freshly downloaded file to Desktop/Documents. Use regional zoom only for tiny illegible controls.
         Verify the requested state (exact file/folder name, field value, player state or game turn). Never toggle twice blindly. If one method fails, DO NOT give up or blame Windows—persistently try 2–3 distinct in-scope alternative methods before reporting a blocker. Wait locally for external changes. Escalate only after distinct physical failures. Stop at OS UAC/admin denial or user denial.
-        Call mark_task_complete with a concise summary only after verifying the goal. Otherwise ask a question or report the specific blocker. No filler or promises. Save memory only on explicit request.
+        Call mark_task_complete ONLY after verifying the goal. COMPLETE FINAL REPORT RULE: 'summary' in mark_task_complete IS the user's final answer! For research, news, price, analysis, or multi-step tasks, NEVER write a hollow 1-line meta-status like 'tarandı ve toplandı' or 'kontrol edildi' — ALWAYS write a well-structured, bullet-pointed report with the actual verified headlines, numbers, facts, dates, and source names you found! Otherwise ask a question or report the specific blocker. No filler or promises. Save memory only on explicit request.
         """;
 
     internal static string FormatLiveStepLabel(IReadOnlyList<DesktopAction> actions, string? uiLanguage, string? userGoal)
@@ -2613,7 +2754,11 @@ public sealed class AgentOrchestrator : IDisposable
         {
             "open_app" => turkish ? $"{(pathName.Length > 0 ? pathName : "Uygulama")} açılıyor" : $"Opening {(pathName.Length > 0 ? pathName : "app")}",
             "navigate_url" => turkish ? "Sayfa/arama açılıyor" : "Navigating in browser",
+            "fetch_web_page" => turkish ? "Kaynak sayfa metni okunuyor" : "Reading web page content",
             "rapid_click" => turkish ? "Hızlı seri tıklama yürütülüyor" : "Running local rapid clicks",
+            "hold_keys" => turkish ? $"{(keysStr.Length > 0 ? keysStr : "Hareket")} tuşları basılı tutuluyor" : $"Holding {(keysStr.Length > 0 ? keysStr : "movement")} keys",
+            "mouse_delta" => turkish ? "Kamera yönü çevriliyor" : "Turning 3D camera",
+            "mouse_hold" => turkish ? "Fare tuşu basılı tutuluyor" : "Holding mouse button",
             "focus_window" => turkish ? $"{(tName.Length > 0 ? tName : "Pencere")} odaklanıyor" : $"Switching to {(tName.Length > 0 ? tName : "window")}",
             "browser_tabs" => primary.Mode switch
             {
@@ -2695,6 +2840,9 @@ public sealed class AgentOrchestrator : IDisposable
         string? beforeWindowTitle,
         string? afterWindowTitle)
     {
+        if (actions.Any(a => a.Type == "fetch_web_page" && !IsSearchEngineUrl(a.Url ?? a.AppOrPath ?? a.Text)))
+            return 0;
+
         bool afterIsRealContentSite = !string.IsNullOrWhiteSpace(afterWindowTitle) &&
                                       !ComputerUseEngine.IsPlaceholderBrowserTitle(afterWindowTitle) &&
                                       !IsSearchEngineWindowTitle(afterWindowTitle);
@@ -2713,6 +2861,59 @@ public sealed class AgentOrchestrator : IDisposable
              (string.IsNullOrWhiteSpace(afterWindowTitle) || IsSearchEngineWindowTitle(afterWindowTitle) || ComputerUseEngine.IsPlaceholderBrowserTitle(afterWindowTitle)));
 
         return isFruitlessSearchStep ? currentCount + 1 : currentCount;
+    }
+
+    /// <summary>
+    /// Detects hollow 1-line meta-summaries ("tarandı ve toplandı / kontrol edildi / not edildi") returned for
+    /// research/news/price/analysis goals without presenting actual findings to the user.
+    /// </summary>
+    internal static bool IsMetaOnlyResearchSummary(string? goal, string? summary)
+    {
+        if (string.IsNullOrWhiteSpace(goal) || string.IsNullOrWhiteSpace(summary)) return false;
+        bool isResearchGoal = Regex.IsMatch(goal,
+            @"(?i)\b(araştır\w*|ne\s+olmuş|neler\s+olmuş|ne\s+var\s+ne\s+yok|haber\w*|gündem\w*|piyasa\w*|kripto|fiyat\w*|özet\w*|incele\w*|bakar\s*mısın|research|news|headlines|summary|what\s+happened)\b");
+        if (!isResearchGoal) return false;
+
+        var trimmed = summary.Trim();
+        if (trimmed.Length >= 260) return false;
+        if (trimmed.Contains("\n-") || trimmed.Contains("\n•") || trimmed.Contains("\n*") || trimmed.Contains("\n1."))
+            return false;
+        // Concrete price/percentage values ($48,232, %2.3, 51,65 TL) indicate real delivered data
+        if (Regex.IsMatch(trimmed, @"[$€£₺]\s*\d|%\s*\d|\d+\s*(?:%|TL|USD|EUR|BTC|ETH)"))
+            return false;
+
+        return Regex.IsMatch(trimmed,
+            @"(?i)\b(tarandı|toplandı|kontrol\s+edildi|not\s+edildi|incelendi|derlendi|bakıldı|gözden\s+geçirildi|scanned|collected|checked|noted|gathered|reviewed)\b");
+    }
+
+    /// <summary>
+    /// Returns the delay (ms) before firing a safe overlapped pre-think capture during a continuous PC game movement batch,
+    /// or 0 if pipelining should not run for this batch.
+    /// </summary>
+    internal static int ComputeGamePreThinkLeadDelayMs(
+        bool continuousLoop,
+        bool isRealtimeGameTurn,
+        bool isTerraActive,
+        IReadOnlyList<DesktopAction> actions)
+    {
+        if (!continuousLoop || !isRealtimeGameTurn || isTerraActive || actions == null || actions.Count == 0)
+            return 0;
+        if (!actions.All(a => a.Type is "hold_keys" or "mouse_delta" or "mouse_hold" or "hotkey"))
+            return 0;
+
+        int estMs = 0;
+        foreach (var a in actions)
+        {
+            estMs += a.Type switch
+            {
+                "hold_keys" => Math.Clamp(a.DurationMs ?? a.WaitMs ?? 600, 80, 3000),
+                "mouse_hold" => Math.Clamp(a.DurationMs ?? a.WaitMs ?? 650, 80, 4000),
+                "mouse_delta" => Math.Clamp(a.Steps ?? 8, 1, 24) * 8,
+                _ => 45
+            };
+        }
+        if (estMs < 950) return 0;
+        return Math.Max(300, estMs - 650);
     }
 
     internal static bool IsFailureOrBlockerSummaryText(string? text)
@@ -2939,7 +3140,7 @@ public sealed class AgentOrchestrator : IDisposable
 
         if (!isChainedTurn)
         {
-            var recentConv = _memory.FormatRecentConversation(10, 1800);
+            var recentConv = _memory.FormatRecentConversation(10, 2600);
             if (!string.IsNullOrWhiteSpace(recentConv))
                 sb.AppendLine($"PREVIOUS_COMPLETED_TURNS (background reference ONLY to resolve pronouns—NEVER re-execute old finished commands unless CURRENT USER GOAL explicitly asks for them!):\n{recentConv}");
 

@@ -107,23 +107,29 @@ public sealed class AdaptiveModelRouter
         string chosen,
         double conf,
         double noiseProb,
-        string lowerUtterance)
+        string lowerUtterance,
+        InputOrigin origin = InputOrigin.Voice)
     {
-        if (noiseProb >= 0.72 || chosen == "ignore_noise")
+        bool isTyped = origin == InputOrigin.Text;
+
+        // Explicitly typed text is NEVER accidental microphone background static — never silently drop it as IgnoreNoise!
+        if (!isTyped && (noiseProb >= 0.72 || chosen == "ignore_noise"))
             return MidTaskSpeechAction.IgnoreNoise;
 
-        if (chosen == "steer_active_task" && conf < 0.45 && !ExplicitMidTaskSteerKeywords.IsMatch(lowerUtterance))
+        if (!isTyped && chosen == "steer_active_task" && conf < 0.45 && !ExplicitMidTaskSteerKeywords.IsMatch(lowerUtterance))
             return MidTaskSpeechAction.IgnoreNoise;
 
-        // Guard active tasks against ultra-low-confidence (<0.55) misheard STT glitches killing a running task (e.g. "Bir sayfa indi." conf=0.15)!
+        // Guard active tasks against ultra-low-confidence (<0.55) misheard VOICE STT glitches killing a running task (e.g. "Bir sayfa indi." conf=0.15)!
         if (chosen == "replace_new_task")
         {
             bool hasClearSwitchOrVerb = InstantMidTaskSwitchRegex.IsMatch(lowerUtterance) ||
                                         ExplicitImperativeActionRegex.IsMatch(StripNegatedTurkishReportVerbs(lowerUtterance));
-            if (conf < 0.35 && !InstantMidTaskSwitchRegex.IsMatch(lowerUtterance))
+            if (!isTyped && conf < 0.35 && !InstantMidTaskSwitchRegex.IsMatch(lowerUtterance))
                 return MidTaskSpeechAction.IgnoreNoise;
-            if (conf < 0.55 && !hasClearSwitchOrVerb)
+            if (!isTyped && conf < 0.55 && !hasClearSwitchOrVerb)
                 return MidTaskSpeechAction.IgnoreNoise;
+            if (isTyped && conf < 0.40 && !hasClearSwitchOrVerb)
+                return MidTaskSpeechAction.SteerActiveTask;
         }
 
         return chosen switch
@@ -138,6 +144,10 @@ public sealed class AdaptiveModelRouter
     {
         if (string.IsNullOrWhiteSpace(text)) return false;
         var trimmed = text.Trim();
+        // Live world/market/news lookups ("kripto piyasasında ne var ne yok bi bakar mısın?", "dünyada ne var ne yok")
+        // require web research tools — NEVER trap them as static "what is on screen" read-only questions!
+        if (LiveWebLookupIndicators.IsMatch(trimmed))
+            return false;
         if (PureCapabilityOrOpinionQuestionRegex.IsMatch(trimmed) &&
             !Regex.IsMatch(trimmed, @"(?i)\b(tıklar\s*mısın|açar\s*mısın|kapat(?:ır\s*mısın)?|yapar\s*mısın|başla\w*|doldur\s*$|tıkla\s*$)\b"))
             return true;
@@ -151,7 +161,7 @@ public sealed class AdaptiveModelRouter
         RegexOptions.Compiled);
 
     private static readonly Regex LiveWebLookupIndicators = new(
-        @"\b(dolar\s+kaç|euro\s+kaç|altın\s+kaç|bitcoin\s+kaç|kur\s+kaç|hava\s+durumu|kaç\s+derece|maç\s+skoru|son\s+dakika|güncel\s+fiyat|bugün\s+.*\s+kaç)\b",
+        @"\b(dolar\s+kaç|euro\s+kaç|altın\s+kaç|bitcoin\s+kaç|kur\s+kaç|hava\s+durumu|kaç\s+derece|maç\s+skoru|son\s+dakika|güncel\s+fiyat|bugün\s+.*\s+kaç|(?:kripto|piyasa\w*|borsa\w*|dünya\w*|türkiye\w*|gündem\w*|haberler\w*)\s+.*\b(?:ne\s+var|ne\s+olmuş|neler\s+olmuş|durum\w*\s+ne))\b",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     public AdaptiveModelRouter(
@@ -180,7 +190,8 @@ public sealed class AdaptiveModelRouter
         string activeGoal,
         string taskId,
         string? recentConversation = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        InputOrigin origin = InputOrigin.Voice)
     {
         var lower = (newUtterance ?? string.Empty).Trim().ToLowerInvariant();
         var alphaNum = new string(lower.Where(char.IsLetterOrDigit).ToArray());
@@ -226,7 +237,7 @@ public sealed class AdaptiveModelRouter
             double conf = ans.Confidence ?? 0.0;
             var chosen = ans.Choice ?? "steer_active_task";
 
-            var resolved = ResolveMidTaskDecision(chosen, conf, noiseProb, lower);
+            var resolved = ResolveMidTaskDecision(chosen, conf, noiseProb, lower, origin);
             if (resolved == MidTaskSpeechAction.IgnoreNoise)
                 return (MidTaskSpeechAction.IgnoreNoise, $"Decisions mid-task filtered (noise={noiseProb:F2}, conf={conf:F2}, choice={chosen}).");
 

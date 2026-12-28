@@ -128,12 +128,16 @@ public sealed class DecisionsClient
 
         try
         {
+            // Enforce a crisp 2.5s per-request ceiling so a transient OpenAI Decisions stall NEVER freezes mid-task steering for 14+ seconds!
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(2500);
+
             using var req = new HttpRequestMessage(HttpMethod.Post, $"{_settings.OpenAiBaseUrl.TrimEnd('/')}/decisions");
             req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
             req.Content = new StringContent(payload.ToJsonString(), Encoding.UTF8, "application/json");
 
-            using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
-            var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            using var resp = await _http.SendAsync(req, timeoutCts.Token).ConfigureAwait(false);
+            var body = await resp.Content.ReadAsStringAsync(timeoutCts.Token).ConfigureAwait(false);
             sw.Stop();
 
             if (!resp.IsSuccessStatusCode)

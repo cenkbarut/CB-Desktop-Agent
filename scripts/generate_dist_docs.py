@@ -1,12 +1,12 @@
 import os
 
-dist_dir = os.path.join("dist", "CB Desktop Agent v1.6.0")
+dist_dir = os.path.join("dist", "CB Desktop Agent v1.7.0")
 os.makedirs(dist_dir, exist_ok=True)
 
 files = {
     "VERSION.txt": """CB Desktop Agent
-Version: 1.6.0
-Build Number: 1.6.0.20261228
+Version: 1.7.0
+Build Number: 1.7.0.20261228
 Build Date: 2026-12-28
 Target Platform: Windows 10 (19041+) & Windows 11 x64
 Runtime: .NET 10.0 (Self-Contained win-x64)
@@ -15,6 +15,13 @@ Developer: Cenk Barut
 
     "CHANGELOG.txt": """CB Desktop Agent — Changelog
 Developed by Cenk Barut
+
+[v1.7.0] — 2026-12-28
+Derli Toplu Nihai Rapor Kalkanı, Derin Web Okuyucu (fetch_web_page), Gerçek Zamanlı Oyun & 3D Donanım Girdi Motoru ve Dayanıklılık Güncellemesi:
+- Derli Toplu Nihai Rapor & Zengin Bağlam Hafızası (S1): mark_task_complete artık araştırma/haber/fiyat/inceleme görevlerinde 'tarandı ve toplandı / kontrol edildi' gibi içi boş 1 satırlık özet veremez (EMPTY_SUMMARY_GUARD otomatik geri çevirip tüm doğrulanmış bulguları, rakamları, tarihleri ve kaynak adlarını madde madde sunmayı zorlar); session.json oturum kaydı 1400 karaktere ve bağlam penceresi 2600 karaktere çıkarılarak görev bulgularının sonraki turlarda unutulması kalıcı olarak giderildi.
+- Derin & Hızlı Web Araştırma Motoru (S2 — fetch_web_page): Yeni salt-okuma fetch_web_page(url) aracı herkese açık http/https sayfalarının HTML/script/reklam/çerez katmanlarını soyup temiz makale/tablo metnini ~300-500 ms ve $0 görsel token ile okur (DNS + IP seviyesi SSRF koruması ve UNTRUSTED_WEB_PAGE_DATA prompt-injection yalıtımıyla güvenli); 'kripto piyasasında ne var ne yok' gibi canlı bilgi soruları artık araçsız chat_only tuzağına düşmez; Google AI Overview ile yetinmeyip en az 2 birincil kaynağı derinlemesine okuma kuralı eklendi.
+- Gerçek Zamanlı PC Oyunu & 3D Uygulama Motoru (S3 — hold_keys, mouse_delta, mouse_hold + Çakışmalı Ön-Düşünme): 20 ms robotik tuş tıklaması yerine gerçek donanım scancode ile çoklu tuş basılı tutma (hold_keys: W+D çapraz kaçış, Ctrl+W+Space koş-zıpla), 3D/FPS/Minecraft kamera döndürme (mouse_delta göreli fare hareketi) ve blok kırma/saldırı için mouse_hold eklendi; tam ekran oyunlarda F11 serbest bırakıldı; uzun oyun hareketi sürerken sıradaki kareyi paralel ön-analize gönderen güvenli Overlapped Pre-Think boru hattıyla turlar arası donma boşluğu ~3,2 sn'den ~0,5-0,8 sn bandına indirildi ($0 ek çağrı, Takeover/'dur' anında <35 ms tam iptal).
+- 5 Gizli Sistem Hatasının Kapatılması (S4): Decisions API'ye 2,5 sn kesin zaman aşımı eklendi (14,6 sn donma bitti); kullanıcının bizzat yazdığı mid-task komutlar (InputOrigin.Text) asla IgnoreNoise diye düşürülmez; Steam (Registry + Program Files x86), Epic, Minecraft, Firefox, VLC ve genel Windows Başlat Menüsü .lnk uygulama çözümleyici eklendi; tırnaklı/birimli JSON tam sayıları ('750ms', '180') hatasız ayrıştırılır; pencere kapatma sonrası odak geçişi temizlendi.
 
 [v1.6.0] — 2026-12-28
 Nihai Mimari Olgunluk: Seçenek A Hibrit Yönlendirme (Boşta 0 ms Decisions), Dinamik Başlık Normalizasyonu, Kesintisiz rapid_click, Sabit Koordinat Uzayı ve Akıcı Tek-Sekmeli Tarayıcı Araştırması:

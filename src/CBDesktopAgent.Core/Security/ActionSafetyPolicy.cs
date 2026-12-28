@@ -286,6 +286,13 @@ public sealed class ActionSafetyPolicy
                 return Deny("unsafe url");
             return (ActionRiskLevel.SafeAuto, "routine", "Browser navigation/search within active task scope.");
         }
+        if (action.Type == "fetch_web_page")
+        {
+            var rawUrl = (action.Url ?? action.AppOrPath ?? action.Text ?? string.Empty).Trim();
+            if (!IsSafePublicHttpUrl(rawUrl, out var urlErr))
+                return (ActionRiskLevel.Blocked, "unsafe_web_fetch", urlErr);
+            return (ActionRiskLevel.SafeAuto, "routine", "Read-only public web page text extraction within active task scope.");
+        }
         if (action.Type == "close_all_windows" && (label.Length == 0 ||
             !Asked(@"\b(tüm|hepsi\w*|bütün|tamamen|all|every)\b") || !Asked(@"\b(kapat\w*|close)\b")))
             return Deny("bulk close");
@@ -423,6 +430,69 @@ public sealed class ActionSafetyPolicy
         }
 
         return (ActionRiskLevel.SafeAuto, "routine", "Within authorized routine desktop task scope.");
+    }
+
+    /// <summary>
+    /// Validates a URL for read-only public HTTP/HTTPS web page extraction, strictly blocking SSRF targets
+    /// (loopback, private RFC1918/link-local/ULA IPs, .local/.internal hostnames, non-HTTP schemes, and prompt injections).
+    /// </summary>
+    public static bool IsSafePublicHttpUrl(string? rawUrl, out string reason)
+    {
+        reason = string.Empty;
+        if (string.IsNullOrWhiteSpace(rawUrl))
+        {
+            reason = "Empty URL.";
+            return false;
+        }
+        var trimmed = rawUrl.Trim();
+        if (PromptInjectionPattern.IsMatch(trimmed))
+        {
+            reason = "Suspicious prompt injection in URL.";
+            return false;
+        }
+        if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var uri) ||
+            (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+        {
+            reason = "Only public http:// and https:// URLs are allowed for fetch_web_page.";
+            return false;
+        }
+
+        var host = uri.Host.Trim().ToLowerInvariant();
+        if (host.Length == 0 || host == "localhost" || host.EndsWith(".localhost") ||
+            host.EndsWith(".local") || host.EndsWith(".internal") || host == "0.0.0.0")
+        {
+            reason = $"Local/internal host '{host}' is blocked for fetch_web_page.";
+            return false;
+        }
+
+        if (System.Net.IPAddress.TryParse(host, out var ip))
+        {
+            if (IsPrivateOrLocalIp(ip))
+            {
+                reason = $"Private/loopback IP '{host}' is blocked for fetch_web_page.";
+                return false;
+            }
+        }
+        return true;
+    }
+
+    internal static bool IsPrivateOrLocalIp(System.Net.IPAddress ip)
+    {
+        if (System.Net.IPAddress.IsLoopback(ip)) return true;
+        if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
+        var bytes = ip.GetAddressBytes();
+        if (bytes.Length == 4)
+        {
+            // 0.0.0.0/8, 10.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10 (CGNAT)
+            return bytes[0] is 0 or 10 or 127 ||
+                   (bytes[0] == 169 && bytes[1] == 254) ||
+                   (bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31) ||
+                   (bytes[0] == 192 && bytes[1] == 168) ||
+                   (bytes[0] == 100 && bytes[1] >= 64 && bytes[1] <= 127);
+        }
+        // IPv6 link-local (fe80::/10) or unique-local (fc00::/7) or unspecified (::)
+        return ip.Equals(System.Net.IPAddress.IPv6None) || ip.Equals(System.Net.IPAddress.IPv6Any) ||
+               ip.IsIPv6LinkLocal || ip.IsIPv6SiteLocal || (bytes.Length == 16 && (bytes[0] & 0xFE) == 0xFC);
     }
 
     public bool IsSuspiciousScreenPromptInjection(string screenText)

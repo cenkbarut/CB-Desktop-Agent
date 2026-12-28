@@ -61,6 +61,12 @@ public sealed class DesktopAction
     [JsonPropertyName("duration_ms")]
     public int? DurationMs { get; set; }
 
+    [JsonPropertyName("button")]
+    public string? Button { get; set; }
+
+    [JsonPropertyName("steps")]
+    public int? Steps { get; set; }
+
     [JsonPropertyName("continuous")]
     public bool? Continuous { get; set; }
 

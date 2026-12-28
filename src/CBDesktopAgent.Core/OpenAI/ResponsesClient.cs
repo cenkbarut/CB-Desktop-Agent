@@ -89,6 +89,11 @@ public sealed class ResponsesClient
                 if (string.IsNullOrEmpty(s)) return null;
                 if (double.TryParse(s, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double d))
                     return (int)Math.Round(d);
+                // Gracefully extract leading number from LLM strings like "500ms", "120px", "+180" instead of failing the turn!
+                var m = System.Text.RegularExpressions.Regex.Match(s, @"^[+-]?\d+(?:\.\d+)?");
+                if (m.Success && double.TryParse(m.Value, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double d2))
+                    return (int)Math.Round(d2);
+                return null;
             }
             throw new JsonException($"Invalid integer token: {reader.TokenType}");
         }
@@ -609,7 +614,7 @@ public sealed class ResponsesClient
                         }
                         NormalizeActionFields(a);
                         // UIA and keyboard actions must never inherit incidental visual coordinates.
-                        if (a.Type is not ("click" or "double_click" or "right_click" or "middle_click" or "rapid_click" or "move" or "drag" or "scroll" or
+                        if (a.Type is not ("click" or "double_click" or "right_click" or "middle_click" or "rapid_click" or "mouse_hold" or "move" or "drag" or "scroll" or
                             "continuous_scroll" or "window_move" or "window_resize" or "watch_and_click_change"))
                             a.X = a.Y = null;
                         if (string.IsNullOrWhiteSpace(a.TargetAutomationId)) a.TargetAutomationId = null;
@@ -846,8 +851,8 @@ public sealed class ResponsesClient
             (!string.IsNullOrWhiteSpace(a.TargetName) || !string.IsNullOrWhiteSpace(a.TargetAutomationId)))
             a.Type = "ui_invoke";
 
-        // Normalize combined hotkey strings like ["Alt+H"] or text: "Ctrl+W" -> ["Alt", "H"]
-        if (a.Type == "hotkey")
+        // Normalize combined hotkey/hold_keys strings like ["Alt+H"] or text: "W+D" -> ["W", "D"]
+        if (a.Type is "hotkey" or "hold_keys")
         {
             var rawKeys = (a.Keys != null && a.Keys.Count > 0)
                 ? a.Keys
@@ -875,8 +880,8 @@ public sealed class ResponsesClient
             a.ClickFirstY = null;
         }
 
-        // Normalize text -> url fallback for navigate_url
-        if (a.Type == "navigate_url" && string.IsNullOrWhiteSpace(a.Url))
+        // Normalize text -> url fallback for navigate_url & fetch_web_page
+        if (a.Type is "navigate_url" or "fetch_web_page" && string.IsNullOrWhiteSpace(a.Url))
             a.Url = (a.AppOrPath ?? a.Text)?.Trim();
 
         // Normalize rapid_click mode='continuous' -> continuous=true
@@ -900,9 +905,11 @@ public sealed class ResponsesClient
             !string.IsNullOrWhiteSpace(a.TargetAutomationId)) && (a.Type != "ui_set_value" || a.Text != null),
         "focus_window" or "close_all_windows" => !string.IsNullOrWhiteSpace(a.TargetName),
         "browser_tabs" => true,
-        "navigate_url" => !string.IsNullOrWhiteSpace(a.Url) || !string.IsNullOrWhiteSpace(a.AppOrPath) || !string.IsNullOrWhiteSpace(a.Text),
+        "navigate_url" or "fetch_web_page" => !string.IsNullOrWhiteSpace(a.Url) || !string.IsNullOrWhiteSpace(a.AppOrPath) || !string.IsNullOrWhiteSpace(a.Text),
         "type_text" => !string.IsNullOrEmpty(a.Text),
-        "hotkey" => a.Keys is { Count: > 0 and <= 5 } && a.Keys.All(k => Automation.NativeInputEngine.TryMapVirtualKey(k, out _)),
+        "hotkey" or "hold_keys" => a.Keys is { Count: > 0 and <= 5 } && a.Keys.All(k => Automation.NativeInputEngine.TryMapVirtualKey(k, out _)),
+        "mouse_delta" => (a.DeltaX ?? 0) != 0 || (a.DeltaY ?? 0) != 0,
+        "mouse_hold" => (!a.X.HasValue && !a.Y.HasValue) || (a.X >= 0 && a.Y >= 0),
         "open_app" => !string.IsNullOrWhiteSpace(a.AppOrPath),
         "read_text_file" => !string.IsNullOrWhiteSpace(a.AppOrPath),
         "write_text_file" => !string.IsNullOrWhiteSpace(a.AppOrPath) && a.Text != null,
@@ -955,8 +962,8 @@ public sealed class ResponsesClient
                                     ["type"] = "string",
                                     ["enum"] = new JsonArray(
                                         "ui_invoke", "ui_set_value", "click", "double_click", "right_click", "middle_click", "rapid_click",
-                                        "move", "drag", "scroll", "continuous_scroll", "type_text", "hotkey", "select_all",
-                                        "copy", "paste", "delete_selection", "open_app", "navigate_url", "copy_latest_download",
+                                        "mouse_hold", "mouse_delta", "move", "drag", "scroll", "continuous_scroll", "type_text", "hotkey", "hold_keys", "select_all",
+                                        "copy", "paste", "delete_selection", "open_app", "navigate_url", "fetch_web_page", "copy_latest_download",
                                         "list_directory", "read_text_file", "write_text_file", "read_clipboard",
                                         "focus_window", "browser_tabs", "maximize_window", "window_move", "window_resize",
                                         "close_window", "close_all_windows", "wait", "wait_for_screen_change",
@@ -989,9 +996,11 @@ public sealed class ResponsesClient
                                 ["keep_tabs"] = new JsonObject { ["type"] = "array", ["items"] = new JsonObject { ["type"] = "string" }, ["description"] = "For browser_tabs mode='keep_only': list of tab title keywords to KEEP (e.g. ['Daha 17', 'Kanal D']); surgically closes all other tabs ONLY after verifying every keep target exists!" },
                                 ["target_tabs"] = new JsonObject { ["type"] = "array", ["items"] = new JsonObject { ["type"] = "string" }, ["description"] = "For browser_tabs mode='close_matching': list of tab title keywords to close." },
                                 ["tab_index"] = new JsonObject { ["type"] = "integer", ["description"] = "For browser_tabs mode='switch': exact 1-based tab number from OPEN_TABS list (e.g. 5) so similar titles never collide!" },
-                                ["url"] = new JsonObject { ["type"] = "string", ["description"] = "For navigate_url: direct URL (https://...) OR plain search query (automatically opens Google search cleanly and waits for the real page to load!)." },
+                                ["url"] = new JsonObject { ["type"] = "string", ["description"] = "For navigate_url (direct URL or search query) OR fetch_web_page (public http/https URL to cleanly extract full article/table text in ~400ms without cookie banners!)." },
                                 ["new_tab"] = new JsonObject { ["type"] = "boolean", ["description"] = "For navigate_url: set true ONCE on your first search/site so the user's open tabs are preserved, then set false to reuse that same research tab for follow-up searches/links!" },
-                                ["duration_ms"] = new JsonObject { ["type"] = "integer", ["description"] = "For rapid_click: local burst-click duration in ms (200..10000, e.g. 5200 for 5-second Click Speed CPS test; ~45-50 CPS at $0 cost). Ignored when continuous=true." },
+                                ["duration_ms"] = new JsonObject { ["type"] = "integer", ["description"] = "Duration in ms: for rapid_click (200..10000), hold_keys (100..3000, e.g. 750ms diagonal WASD move), or mouse_hold (100..4000, e.g. 900ms mining/attack)." },
+                                ["button"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("left", "right", "middle"), ["description"] = "For mouse_hold: which mouse button to hold down ('left' for mining/attack, 'right' for aim/place/eat)." },
+                                ["steps"] = new JsonObject { ["type"] = "integer", ["description"] = "For mouse_delta: smooth interpolation steps (1..24) for 3D camera rotation (dx=delta_x, dy=delta_y)." },
                                 ["continuous"] = new JsonObject { ["type"] = "boolean", ["description"] = "For rapid_click: set true when user asks to click continuously / endlessly until stopped ('hiç durmadan', 'dur diyene kadar seri tıkla') — runs locally at ~45-50 CPS ($0 cost, zero cloud pauses) until stopped or takeover!" },
                                 ["find_text"] = new JsonObject { ["type"] = "string", ["description"] = "Exact substring to replace when write_text_file mode='replace'." },
                                 ["start_line"] = new JsonObject { ["type"] = "integer", ["description"] = "1-based start line for read_text_file." },
@@ -1083,11 +1092,11 @@ public sealed class ResponsesClient
         {
             ["type"] = "function",
             ["name"] = "mark_task_complete",
-            ["description"] = "Call only after verifying on the current screen that the user's goal has actually been achieved.",
+            ["description"] = "Call only after verifying the user's goal is achieved. CRITICAL: 'summary' IS the final message shown directly to the user! For research, news, price, analysis, or reading tasks, NEVER write a vague 1-line status like 'tarandı ve toplandı' — ALWAYS put the COMPLETE, well-structured, bullet-pointed findings (concrete headlines, verified numbers, dates, and source names you actually read) inside 'summary'!",
             ["parameters"] = new JsonObject
             {
                 ["type"] = "object",
-                ["properties"] = new JsonObject { ["summary"] = new JsonObject { ["type"] = "string" } },
+                ["properties"] = new JsonObject { ["summary"] = new JsonObject { ["type"] = "string", ["description"] = "Complete user-facing final report/answer with all verified findings, numbers, bullets, and source names (NOT a vague meta-status!)." } },
                 ["required"] = new JsonArray("summary")
             }
         });

@@ -1,9 +1,16 @@
-# CB Desktop Agent v1.6.0
+# CB Desktop Agent v1.7.0
 
 **Developed by Cenk Barut**  
 Target Platform: Windows 10 (Build 19041+) & Windows 11 x64 (.NET 10 / WPF)
 
 Modern, multilingual, economical, adaptive Windows AI Computer Use Agent powered by your own OpenAI API key (BYOK), with **text-only animated streaming responses** (AI voice output / TTS permanently disabled).
+
+## What's New in v1.7.0
+
+- **Complete Final Report Guard & Rich Session Context (S1):** Upgrades `mark_task_complete` and adds `EMPTY_SUMMARY_GUARD` (`IsMetaOnlyResearchSummary`) so research, news, price, and analysis tasks can never conclude with hollow 1-liners like `"tarandı ve toplandı"` — forcing structured, bullet-pointed reports with concrete verified facts, numbers, dates, and source names. Expands `session.json` retention (`600 → 1400` chars/turn, `2600` chars context) and preserves verified `taskNotes` so follow-up questions never lose task context.
+- **Fast Deep Web Reader (`fetch_web_page`) & Live-Lookup Routing (S2):** Adds a read-only, DNS+IP SSRF-protected `fetch_web_page(url)` tool that strips HTML/scripts/nav/ads/cookie banners to extract clean article/table text (`<=5500` chars) in `~300–500 ms` at `$0` vision tokens (wrapped as `UNTRUSTED_WEB_PAGE_DATA`). Fixes live market/news queries (`"kripto piyasasında ne var ne yok"`) so they route directly with full web tools instead of static screen chat, and enforces reading 2+ primary sources thoroughly rather than bouncing off sites or relying solely on Google AI Overview.
+- **Real-Time PC Game & 3D Input Engine (`hold_keys`, `mouse_delta`, `mouse_hold`) + Overlapped Pre-Think Pipeline (S3):** Replaces 20 ms robotic key taps with hardware scancode multi-key holds (`hold_keys(["W","D"], duration_ms=700)` for diagonal kiting / sprinting / jumping), genuine relative 3D camera rotation (`mouse_delta(dx, dy, steps)` for pointer-locked games like Minecraft/FPS/3D apps), and `mouse_hold` (mining/attacking/drawing bows), allows `F11`/`Alt+Enter` fullscreen inside native PC games, and safely overlaps the next turn's cloud capture+analysis during the final `~650 ms` of continuous game movement (shrinking inter-turn freezes from `~3.2s` to `~0.5–0.8s` at `$0` extra API calls with `<35 ms` Takeover/`dur` key release).
+- **Hardened Reliability & App Discovery (S4):** Adds a hard `2.5s` timeout on `DecisionsClient` (preventing 14s hangs), ensures explicitly typed mid-task messages (`InputOrigin.Text`) are NEVER silently dropped as `IgnoreNoise`, adds Steam (Registry + Program Files x86), Epic, Minecraft, VLC, Firefox, and universal Windows Start Menu `.lnk` shortcut resolution in `open_app`, parses stringified/unit-suffixed JSON integers (`"750ms"`, `"180"`) leniently, and cleans up post-close foreground transitions.
 
 ## What's New in v1.6.0
 

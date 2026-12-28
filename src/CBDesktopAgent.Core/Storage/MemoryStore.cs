@@ -233,8 +233,8 @@ public sealed class MemoryStore : IDisposable
 
         var joined = string.Join(" | ", oldest);
         // Keep the freshest tail of the compacted window so old chatter never crowds out recent turns
-        if (joined.Length > 360)
-            joined = "…" + joined[^359..];
+        if (joined.Length > 600)
+            joined = "…" + joined[^599..];
         if (!string.IsNullOrWhiteSpace(joined))
             result.Insert(0, $"[Compacted summary]: {joined}");
         return result;
@@ -413,7 +413,7 @@ public sealed class MemoryStore : IDisposable
                 _lastAssistantDraftAtUtc = DateTimeOffset.UtcNow;
             }
         }
-        if (safe.Length > 600) safe = safe[..600] + "...";
+        if (safe.Length > 1400) safe = safe[..1400] + "...";
 
         lock (_lock)
         {
