@@ -182,4 +182,45 @@ public sealed class V19ArchitectureTests : IDisposable
         Assert.False(AgentOrchestrator.IsIncomplete("Ben sana Cenk Barut araması yap demedim ama."));
         Assert.False(AgentOrchestrator.IsIncomplete("sola git ve saldır"));
     }
+
+    // ─── v1.9.1: Dynamic Tactics, Action<->Decision Auto-Gear, 2s Menu Wait Cap, Modal Abort & 4-Category Playbook ───
+
+    [Fact]
+    public void V191_MenuWaitCap_SuddenModalAbort_AutoDecisionGear_And_Structured4CategoryGamePlaybook()
+    {
+        // 1) Non-turn-based menu click caps wait_for_screen_change at 2000ms (no 10s dead-menu hangs!),
+        //    while Chess opponent waits keep full 15000ms budget!
+        Assert.Equal(2000, ComputerUseEngine.ResolveWaitForScreenChangeTimeoutMs(10000, priorInputActionInBatch: true, "Vampire Survivors", "oyunu aç ve oyna"));
+        Assert.Equal(15000, ComputerUseEngine.ResolveWaitForScreenChangeTimeoutMs(15000, priorInputActionInBatch: true, "Çevrimiçi Satranç - Chess.com - Brave", "maç sende"));
+        Assert.Equal(10000, ComputerUseEngine.ResolveWaitForScreenChangeTimeoutMs(10000, priorInputActionInBatch: false, "Vampire Survivors", "oyna"));
+
+        // 2) Sudden modal/Level-Up/Game Over transition (>=35% diff) aborts remaining hold_keys immediately (<50ms)
+        Assert.True(ComputerUseEngine.ShouldAbortMovementOnSuddenModal(0.38));
+        Assert.False(ComputerUseEngine.ShouldAbortMovementOnSuddenModal(0.18));
+
+        // 3) Auto Action <-> Decision Gear: static modal / periodic tactical turn stays at sharp Medium (null), flowing action runs fast "low"
+        Assert.Null(AgentOrchestrator.ComputeStepReasoningEffortOverride(
+            step: 3, turboMode: true, consecutiveNoEffect: 0, consecutiveFailures: 0, repeatedSignatureCount: 0,
+            isReadingOrVisualReasoning: false, isTurnBasedStrategy: false, isTerraActive: false, isTacticalOrModalDecision: true));
+        Assert.Equal("low", AgentOrchestrator.ComputeStepReasoningEffortOverride(
+            step: 2, turboMode: true, consecutiveNoEffect: 0, consecutiveFailures: 0, repeatedSignatureCount: 0,
+            isReadingOrVisualReasoning: false, isTurnBasedStrategy: false, isTerraActive: false, isTacticalOrModalDecision: false));
+
+        // 4) 4-Category Structured Game Playbook merges cleanly, respects per-category & 680-char caps, preserves priority order!
+        string pb = "";
+        pb = AgentOrchestrator.MergeStructuredGamePlaybook(pb, "KONTROL", "hotkey(ENTER) çalıştı (diff=%74)");
+        pb = AgentOrchestrator.MergeStructuredGamePlaybook(pb, "KAÇIN", "click(963,903) etkisiz kaldı");
+        pb = AgentOrchestrator.MergeStructuredGamePlaybook(pb, "TAKTİK", "Game Over @01:19: sağdan sıkıştırdı, açık koridora kır");
+        pb = AgentOrchestrator.MergeStructuredGamePlaybook(pb, "KULLANICI", "XP taşlarını toplayıp silah yükselt");
+        pb = AgentOrchestrator.MergeStructuredGamePlaybook(pb, "KONTROL", "hotkey(ENTER) çalıştı (diff=%74)"); // duplicate ignored cleanly
+
+        Assert.True(pb.IndexOf("[KULLANICI]") < pb.IndexOf("[KONTROL]"));
+        Assert.True(pb.IndexOf("[KONTROL]") < pb.IndexOf("[TAKTİK]"));
+        Assert.True(pb.IndexOf("[TAKTİK]") < pb.IndexOf("[KAÇIN]"));
+        Assert.True(pb.Length <= 680);
+
+        // 5) Anti-robotic dynamic gameplay doctrine present
+        Assert.Contains("ZERO ROBOTIC PATTERNS", AgentOrchestrator.DesktopInstructions);
+        Assert.True(AgentOrchestrator.IsTacticalOrPostMatchLessonNote("PHASE: ENDGAME — Game Over @01:19; flanked from right."));
+    }
 }

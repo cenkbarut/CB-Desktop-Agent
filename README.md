@@ -1,9 +1,15 @@
-# CB Desktop Agent v1.9.0
+# CB Desktop Agent v1.9.1
 
 **Developed by Cenk Barut**  
 Target Platform: Windows 10 (Build 19041+) & Windows 11 x64 (.NET 10 / WPF)
 
 Modern, multilingual, economical, adaptive Windows AI Computer Use Agent powered by your own OpenAI API key (BYOK), with **text-only animated streaming responses** (AI voice output / TTS permanently disabled).
+
+## What's New in v1.9.1
+
+- **Universal Dynamic Tactics & Auto Action↔Decision Gear:** Forbids repetitive fixed loops across every game genre (adapting every turn to terrain/escape lanes, enemy clusters, resources/pickups, win condition, and user directives); runs fast `low` gear + `Overlapped Pre-Think` during flowing action while auto-shifting to sharp `medium` gear on static decision modals (Level-Up/Perk/Shop/Menu) and every 3rd tactical refresh turn.
+- **Sudden Modal/Game-Over Movement Aborter (`<50 ms`) & `2 s` Menu Wait Cap:** Aborts remaining `hold_keys`/motion bursts immediately when a sudden `>=35%` screen transition (Level-Up, Perk, Dialog, Game Over) appears; caps post-click `wait_for_screen_change` at `2,000 ms` outside turn-based opponent waits so dead menu clicks never freeze for 10 seconds.
+- **Zero-Blocking 4-Category Auto-Learned `game_playbook` (`0 ms` / `$0`):** Automatically classifies and persists `[KULLANICI]`, `[KONTROL]`, `[TAKTİK]` (including post-match lessons), and `[KAÇIN]` insights per game asynchronously into SQLite (`<=3` items/category, `<=680` chars total — zero prompt bloat, zero loop blocking) and reloads on Turn 1 next time that game opens.
 
 ## What's New in v1.9.0
 

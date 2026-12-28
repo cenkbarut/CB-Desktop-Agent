@@ -1606,7 +1606,7 @@ public sealed class AgentOrchestrator : IDisposable
                         }
                         AppendTaskNote($"User coaching @{step}: {liveSteering}");
                         if (continuousLoop)
-                            SaveGamePlaybookInsight(currentSnap.ActiveWindowTitle, currentSnap.ActiveProcessName, $"User coaching: {liveSteering}");
+                            SaveGamePlaybookInsightAsync(currentSnap.ActiveWindowTitle, currentSnap.ActiveProcessName, "KULLANICI", liveSteering);
                         if (IsTurboSpeedRequested(liveSteering) && !turboMode)
                         {
                             turboMode = true;
@@ -1675,9 +1675,18 @@ public sealed class AgentOrchestrator : IDisposable
                 continuousLoop, isTurnBasedStrategy, sparseUiaCanvas,
                 UiAutomationEngine.IsBrowserProcess(currentSnap.ActiveProcessName),
                 ambientMotionStreak, currentSnap.ActiveWindowTitle, originalGoal);
+            // Auto Action <-> Decision Gear (v1.9.1):
+            // - While the game is actively flowing -> fast "low" gear + Overlapped Pre-Think.
+            // - Whenever the screen becomes static (Level-Up / Perk / Shop / Menu / Modal) OR every 3rd tactical step ->
+            //   auto-shift into sharp "medium" gear so the agent makes smart, variable, situation-specific decisions!
+            bool isStaticDecisionMoment = isRealtimeGameTurn && currentSnap.ChangeRatioFromPrevious < 0.015;
+            bool isPeriodicTacticalRefresh = isRealtimeGameTurn && step > 1 && (step % (turboMode ? 4 : 3) == 0);
             bool isReadingOrStroopTask = IsReadingOrVisualReasoningWindow(currentSnap.ActiveWindowTitle, originalGoal);
             bool isTerraActive = activeModel.Contains("terra", StringComparison.OrdinalIgnoreCase);
-            string? effortOverride = ComputeStepReasoningEffortOverride(step, turboMode || isRealtimeGameTurn, consecutiveNoEffect, consecutiveFailures, repeatedSignatureCount, isReadingOrStroopTask, isTurnBasedStrategy, isTerraActive);
+            string? effortOverride = ComputeStepReasoningEffortOverride(
+                step, turboMode || isRealtimeGameTurn, consecutiveNoEffect, consecutiveFailures, repeatedSignatureCount,
+                isReadingOrStroopTask, isTurnBasedStrategy, isTerraActive,
+                isStaticDecisionMoment || isPeriodicTacticalRefresh);
             int maxTurnActions = (turboMode || continuousLoop) ? 16 : 12;
             // Cost + Precision Sweet Spot: use fast economical "auto" (~750 image tokens, ~600ms faster) by default since
             // 1:1 UIA click=(x,y) already gives 0px precision; automatically boost to "high" on strategy/board games, miss/obstacle/crop, or low-UIA canvas apps!
@@ -1830,6 +1839,12 @@ public sealed class AgentOrchestrator : IDisposable
             AppendTaskNote(turn.ProgressNote);
             foreach (var aNote in turn.PlannedActions.Where(a => !string.IsNullOrWhiteSpace(a.ProgressNote)))
                 AppendTaskNote(aNote.ProgressNote);
+            // Zero-latency async post-match / tactical lesson learning ($0 extra API call, 0ms loop impact!)
+            if (continuousLoop && !string.IsNullOrWhiteSpace(turn.ProgressNote) &&
+                IsTacticalOrPostMatchLessonNote(turn.ProgressNote))
+            {
+                SaveGamePlaybookInsightAsync(currentSnap.ActiveWindowTitle, currentSnap.ActiveProcessName, "TAKTİK", turn.ProgressNote);
+            }
 
             // Persist any explicit memories saved by Luna/Terra during this turn
             if (turn.MemorySaves.Count > 0 && Regex.IsMatch(userCommand, @"(?i)hatırla|hafıza|aklında|unutma|remember|memorize|save.*memory"))
@@ -2455,6 +2470,12 @@ public sealed class AgentOrchestrator : IDisposable
                         verificationPending = true;
                         consecutiveNoEffect++;
                         stepsWithoutRealProgress++;
+                        if (continuousLoop)
+                        {
+                            var deadAct = FormatPlaybookActionSummary(turn.PlannedActions);
+                            if (!string.IsNullOrEmpty(deadAct))
+                                SaveGamePlaybookInsightAsync(before.ActiveWindowTitle, before.ActiveProcessName, "KAÇIN", $"{deadAct} etkisiz kaldı");
+                        }
                         obstacleNote = (continuousLoop && consecutiveNoEffect >= 2)
                             ? $"No visible effect (x{consecutiveNoEffect}). Check if the game/input box lost keyboard focus (click inside the active canvas/input once), check if Game Over/popup/overlay appeared, or try different directions/controls instead of repeating blocked moves!"
                             : "No visible effect. Check focus and target state. Do not repeat a toggle. Use a different method.";
@@ -2462,6 +2483,12 @@ public sealed class AgentOrchestrator : IDisposable
                     }
                     else
                     {
+                        if (continuousLoop && (consecutiveNoEffect > 0 || step <= 4) && verifySnap.ChangeRatioFromPrevious >= 0.14)
+                        {
+                            var workedAct = FormatPlaybookActionSummary(turn.PlannedActions);
+                            if (!string.IsNullOrEmpty(workedAct))
+                                SaveGamePlaybookInsightAsync(before.ActiveWindowTitle, before.ActiveProcessName, "KONTROL", $"{workedAct} çalıştı (diff={verifySnap.ChangeRatioFromPrevious:P0})");
+                        }
                         consecutiveNoEffect = 0;
                         stepsWithoutRealProgress = 0;
                         if (continuousLoop) repeatedSignatureCount = 0;
@@ -2820,8 +2847,8 @@ public sealed class AgentOrchestrator : IDisposable
           * UNIVERSAL ADAPTIVE GAMEPLAY RULE (Works on ANY Steam, PC, or browser game without knowing its name!):
             1. ZERO WASTED DISCOVERY TURNS: Never spend a whole turn just looking — read visible HUD stats (HP, gold/troops/energy, score, objective, key hints) AND immediately execute your FIRST meaningful play/menu action on Turn 1!
             2. INSTANT CONTROL PIVOT: Discover which input layer drives the game (click/drag for RTS/strategy/cards, hold_keys for survival/platform/action, mouse_delta+mouse_hold for 3D/FPS, Enter/Space for game menus). If one input produces zero screen change, NEVER repeat it — immediately switch to an alternative input layer on the very next turn!
-            3. AUTONOMOUS 4-PHASE PROGRESSION: Track 'PHASE: MENU|SETUP|ACTION|MODAL|ENDGAME' + next tactical move concisely in progress_note. Priority order: (a) survive/dodge/defend threats first, (b) grab upgrades/perks/economy/resources second, (c) attack/expand/advance objective third. Whenever a modal pops up (Level-Up, Perk, Shop, Dialog, Game Over), stop old movement immediately, pick the best option, and seamlessly resume play!
-            4. REAL-TIME SPEED & MACRO BATCHING: In real-time strategy, RTS, .io, and action games (TerraFront, AoE, Vampire Survivors, Minecraft, etc.), NEVER play timidly with 1 single click per 4s turn! Batch 3-6 coordinated macro clicks/hotkeys OR 3-5 smooth hold_keys arcs (~1.5-2.5s total) per turn so gameplay flows continuously at near-human speed!
+            3. AUTONOMOUS 4-PHASE PROGRESSION & ZERO ROBOTIC PATTERNS: NEVER fall into repetitive fixed loops in ANY game (no blind W+D/W+A/S+A/S+D circles, no mindless same-spot clicking!). On EVERY turn actively evaluate: (a) Position & terrain/open escape lanes, (b) Enemy clusters/strength & immediate threats, (c) Own HP/resources/pickups/XP/chests/upgrades, (d) Win condition ('how do we improve our position and win right now?'), and (e) ACTIVE_USER_DIRECTIVES. Track 'PHASE: MENU|SETUP|ACTION|MODAL|ENDGAME' concisely in progress_note; on Game Over/Defeat note the 1-line cause so future runs avoid it. Whenever a modal pops up (Level-Up, Perk, Shop, Dialog, Game Over), stop old movement immediately, pick the best synergistic option, and seamlessly resume play!
+            4. REAL-TIME SPEED & MACRO BATCHING: In real-time strategy, RTS, .io, and action games (TerraFront, AoE, Vampire Survivors, Minecraft, etc.), NEVER play timidly with 1 single click per 4s turn! Batch 3-6 coordinated macro clicks/hotkeys OR 3-5 varied, situation-driven hold_keys maneuvers (~1.5-2.5s total) per turn targeting actual open lanes, pickups, weak enemies, or strategic objectives!
             5. OBEY LIVE USER COACHING: Whenever ACTIVE_USER_DIRECTIVES appears below, treat every user coaching tip as your TOP tactical rule on EVERY turn until changed!
           * TURN-BASED STRATEGY & BOARD GAME RULE (Chess/Lichess/Chess.com, Checkers, Go, Sudoku, Minesweeper, Logic Boards):
             1. COLOR & ORIENTATION FIRST: The pieces at the BOTTOM edge of the board are ALWAYS YOUR pieces (in chess, bottom-left rank '1' & file 'a' = White; bottom-left rank '8' & file 'h' = Black). Record your exact color & board orientation in progress_note on Turn 1 and NEVER try to move the opponent's pieces!
@@ -2950,10 +2977,11 @@ public sealed class AgentOrchestrator : IDisposable
         int repeatedSignatureCount = 0,
         bool isReadingOrVisualReasoning = false,
         bool isTurnBasedStrategy = false,
-        bool isTerraActive = false)
+        bool isTerraActive = false,
+        bool isTacticalOrModalDecision = false)
     {
-        if (isTurnBasedStrategy)
-            return null; // v1.8.2: stay at fast, sharp Medium (~3-4s/move, never drops to "low" and never stalls 14-21s in "high"!)
+        if (isTurnBasedStrategy || isTacticalOrModalDecision)
+            return null; // Stay at fast, sharp Medium (~2.5-4s) for strategy boards, modals/perks, and periodic tactical refresh!
         return (step > 1 && turboMode && !isReadingOrVisualReasoning && consecutiveNoEffect == 0 && consecutiveFailures == 0 && repeatedSignatureCount == 0) ? "low" : null;
     }
 
@@ -3090,29 +3118,117 @@ public sealed class AgentOrchestrator : IDisposable
         catch { return null; }
     }
 
-    private void SaveGamePlaybookInsight(string? windowTitle, string? procName, string insight)
+    internal static bool IsTacticalOrPostMatchLessonNote(string? progressNote)
+    {
+        if (string.IsNullOrWhiteSpace(progressNote)) return false;
+        return Regex.IsMatch(progressNote,
+            @"(?i)\b(game\s*over|defeat|victory|yenild|öldü|kazand|endgame|learn:|lesson:|ders:|perk|upgrade|level\s*up|strategy|taktik|çalışıyor|çalışmadı)\b");
+    }
+
+    internal static string FormatPlaybookActionSummary(IReadOnlyList<DesktopAction>? actions)
+    {
+        if (actions == null || actions.Count == 0) return string.Empty;
+        var primary = actions.FirstOrDefault(a => a.Type is not ("wait" or "wait_for_screen_change"));
+        if (primary == null) return string.Empty;
+        return primary.Type switch
+        {
+            "hotkey" or "hold_keys" when primary.Keys is { Count: > 0 } => $"{primary.Type}({string.Join("+", primary.Keys)})",
+            "click" or "double_click" or "right_click" when !string.IsNullOrWhiteSpace(primary.TargetName) => $"{primary.Type}('{primary.TargetName}')",
+            "click" when primary.X.HasValue && primary.Y.HasValue => $"click({primary.X},{primary.Y})",
+            "mouse_delta" or "mouse_hold" => primary.Type,
+            _ => string.Empty
+        };
+    }
+
+    /// <summary>
+    /// Merges a learned game insight into a compact, 4-category structured playbook ([KULLANICI], [KONTROL], [TAKTİK], [KAÇIN])
+    /// capped per category (<=3 items) and total length (<=680 chars) so prompts NEVER bloat and cost stays $0!
+    /// </summary>
+    internal static string MergeStructuredGamePlaybook(
+        string? existing,
+        string categoryTag,
+        string insight,
+        int maxPerCategory = 3,
+        int maxTotalChars = 680)
+    {
+        var tag = (categoryTag ?? "TAKTİK").Trim().Trim('[', ']').ToUpperInvariant();
+        var clean = Regex.Replace((insight ?? string.Empty).Trim(), @"\s+", " ");
+        if (clean.Length == 0) return existing ?? string.Empty;
+        if (clean.Length > 130) clean = clean[..129] + "…";
+
+        var buckets = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["KULLANICI"] = new(),
+            ["KONTROL"] = new(),
+            ["TAKTİK"] = new(),
+            ["KAÇIN"] = new()
+        };
+
+        if (!string.IsNullOrWhiteSpace(existing))
+        {
+            foreach (var rawPart in existing.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+            {
+                var m = Regex.Match(rawPart.Trim(), @"^\[([A-ZÇĞİÖŞÜ]+)\]\s*(.+)$");
+                if (m.Success)
+                {
+                    var bKey = m.Groups[1].Value.ToUpperInvariant();
+                    if (!buckets.ContainsKey(bKey)) buckets[bKey] = new();
+                    foreach (var item in m.Groups[2].Value.Split(" ; ", StringSplitOptions.RemoveEmptyEntries))
+                    {
+                        var it = item.Trim();
+                        if (it.Length > 0 && !buckets[bKey].Contains(it, StringComparer.OrdinalIgnoreCase))
+                            buckets[bKey].Add(it);
+                    }
+                }
+                else
+                {
+                    var legacy = rawPart.Trim();
+                    if (legacy.Length > 0 && !buckets["TAKTİK"].Contains(legacy, StringComparer.OrdinalIgnoreCase))
+                        buckets["TAKTİK"].Add(legacy);
+                }
+            }
+        }
+
+        if (!buckets.ContainsKey(tag)) buckets[tag] = new();
+        buckets[tag].RemoveAll(x => string.Equals(x, clean, StringComparison.OrdinalIgnoreCase));
+        buckets[tag].Add(clean);
+        while (buckets[tag].Count > Math.Clamp(maxPerCategory, 1, 5))
+            buckets[tag].RemoveAt(0);
+
+        var lines = new List<string>();
+        foreach (var orderedTag in new[] { "KULLANICI", "KONTROL", "TAKTİK", "KAÇIN" })
+        {
+            if (buckets.TryGetValue(orderedTag, out var list) && list.Count > 0)
+                lines.Add($"[{orderedTag}] {string.Join(" ; ", list)}");
+        }
+        var merged = string.Join("\n", lines);
+        return merged.Length <= maxTotalChars ? merged : merged[..maxTotalChars];
+    }
+
+    private void SaveGamePlaybookInsightAsync(string? windowTitle, string? procName, string categoryTag, string insight)
     {
         var key = NormalizeGamePlaybookKey(windowTitle, procName);
         if (string.IsNullOrWhiteSpace(key) || string.IsNullOrWhiteSpace(insight)) return;
-        try
+        // Fire-and-forget background SQLite update -> 0ms blocking on live gameplay loop!
+        _ = Task.Run(() =>
         {
-            var existing = TryLoadGamePlaybook(key) ?? string.Empty;
-            var cleanInsight = insight.Trim();
-            if (cleanInsight.Length > 180) cleanInsight = cleanInsight[..180] + "…";
-            if (existing.Contains(cleanInsight, StringComparison.OrdinalIgnoreCase)) return;
-            var merged = string.IsNullOrWhiteSpace(existing) ? cleanInsight : $"{existing} | {cleanInsight}";
-            if (merged.Length > 680) merged = merged[^680..];
-            _memory.UpsertMemory(new MemoryEntry
+            try
             {
-                Category = "game_playbook",
-                Topic = key,
-                Keywords = $"{key} game playbook strategy controls",
-                Content = merged,
-                Source = "adaptive_game_learner",
-                Importance = 4
-            });
-        }
-        catch { }
+                var existing = TryLoadGamePlaybook(key);
+                var merged = MergeStructuredGamePlaybook(existing, categoryTag, insight);
+                if (string.Equals(existing, merged, StringComparison.Ordinal)) return;
+                _memory.UpsertMemory(new MemoryEntry
+                {
+                    Category = "game_playbook",
+                    Topic = key,
+                    Keywords = $"{key} game playbook controls tactics",
+                    Content = merged,
+                    Source = "adaptive_game_learner",
+                    Importance = 4
+                });
+            }
+            catch { }
+        });
     }
 
     /// <summary>

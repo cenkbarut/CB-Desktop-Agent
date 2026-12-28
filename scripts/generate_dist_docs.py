@@ -1,12 +1,12 @@
 import os
 
-dist_dir = os.path.join("dist", "CB Desktop Agent v1.9.0")
+dist_dir = os.path.join("dist", "CB Desktop Agent v1.9.1")
 os.makedirs(dist_dir, exist_ok=True)
 
 files = {
     "VERSION.txt": """CB Desktop Agent
-Version: 1.9.0
-Build Number: 1.9.0.20261229
+Version: 1.9.1
+Build Number: 1.9.1.20261229
 Build Date: 2026-12-29
 Target Platform: Windows 10 (19041+) & Windows 11 x64
 Runtime: .NET 10.0 (Self-Contained win-x64)
@@ -15,6 +15,12 @@ Developer: Cenk Barut
 
     "CHANGELOG.txt": """CB Desktop Agent — Changelog
 Developed by Cenk Barut
+
+[v1.9.1] — 2026-12-29
+Evrensel Dinamik Oyun Taktiği, Aksiyon<->Karar Oto-Vitesi, 2 sn Menü Bekleme Tavanı, Ani Modal Kesicisi ve 4-Kategorili Otomatik Oyun Öğrenme Belleği:
+- Evrensel Dinamik Taktik & Aksiyon<->Karar Oto-Vitesi: Tüm oyunlarda robotik/sabit döngü yasağı (konum, düşman yoğunluğu, kaynak/can, kazanma hedefi ve kullanıcı talimatlarına göre dinamik hamle); ekran akarken hızlı 'low' vitesi + her 3 turda 1 'medium' taktik yenileme; Level-Up/Perk/Mağaza/Menü gibi durağan karar anlarında otomatik 'medium' vitesiyle en mantıklı seçim.
+- Ani Modal / Game Over Kesicisi (<50 ms) & 2 sn Menü Bekleme Tavanı: Uzun hold_keys/makro akarken ekran aniden >=%35 değişirse (Level-Up/Perk/Game Over) kalan hareketler anında kesilir; sıra-tabanlı rakip bekleme hariç tıklama sonrası wait_for_screen_change 2000 ms ile sınırlanarak çalışmayan menü tıklamalarındaki 10 sn donma bitirildi.
+- Otomatik 4-Kategorili game_playbook Öğrenme Belleği (Arka Planda 0 ms / $0): Her oyun için [KULLANICI], [KONTROL], [TAKTİK] (maç sonu dersleri dahil) ve [KAÇIN] kategorilerinde en fazla 3 madde / toplam <=680 karakter sınırı ile arka planda asenkron SQLite kaydı ve sonraki açılışta 1. turda otomatik yükleme.
 
 [v1.9.0] — 2026-12-29
 Sıfır Fare Takılması, Anlık Kalıcı Canlı Koçluk, Oyun-Bağımsız Adaptif Oyun Motoru, Tek-Satır Canlı Sohbet Akışı ve Akıcı Sesli Komut Güncellemesi:

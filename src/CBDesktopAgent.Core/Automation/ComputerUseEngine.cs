@@ -88,6 +88,7 @@ public sealed class ComputerUseEngine
         var expected = referenceSnapshot?.ActiveWindowHandle ?? ScreenCaptureEngine.GetActiveWindowInfo().Hwnd;
         bool batchAllowedWindowTransition = false;
         bool priorInputActionInBatch = false;
+        ScreenSnapshot? lastHoldMotionSnap = referenceSnapshot;
         _takeover.UserTakeoverDetected += OnTakeover;
         _takeover.SetAgentExecuting(true, _settings.PauseOnUserInput);
 
@@ -428,6 +429,34 @@ public sealed class ComputerUseEngine
                 if (userTookOver || !singleResult.Success)
                     break;
 
+                // Sudden Modal / Level-Up / Game Over Aborter (v1.9.1):
+                // Between consecutive real-time movement actions (hold_keys / mouse_delta / mouse_hold), check if a sudden
+                // >=35% screen transition occurred (Level-Up modal, Perk picker, Chest, Dialog, Game Over). If so, stop
+                // remaining movement immediately (<50ms) so the agent responds to the modal instead of holding old keys!
+                if (i + 1 < actions.Count &&
+                    _settings.ScreenTrackingEnabled &&
+                    action.Type is "hold_keys" or "mouse_delta" or "mouse_hold" &&
+                    actions[i + 1].Type is "hold_keys" or "mouse_delta" or "mouse_hold")
+                {
+                    var probeModal = await _screen.CaptureNowAsync(includeOcr: false, ct: inputStop.Token).ConfigureAwait(false);
+                    if (probeModal != null)
+                    {
+                        double modalDiff = ComputeThumbnailDiffRatio(lastHoldMotionSnap, probeModal);
+                        lastHoldMotionSnap = probeModal;
+                        if (ShouldAbortMovementOnSuddenModal(modalDiff))
+                        {
+                            results.Add(new ActionExecutionResult
+                            {
+                                Success = true,
+                                AbortedByScreenChange = true,
+                                LayerUsed = ActionExecutionLayer.LocalSystemCommand,
+                                Message = $"Sudden modal/menu/game-over transition detected (diff={modalDiff:P0}); stopped remaining movement to inspect immediately."
+                            });
+                            break;
+                        }
+                    }
+                }
+
                 if (i + 1 < actions.Count)
                     await Task.Delay(turboMode ? 3 : 10, inputStop.Token).ConfigureAwait(false);
             }
@@ -682,6 +711,34 @@ public sealed class ComputerUseEngine
 
     internal static (int InitialDelayMs, int QuietStableMs, int MaxSettleMs, int PollMs) ComputePostMoveStabilityParams()
         => (180, 220, 680, 90);
+
+    /// <summary>
+    /// Caps post-click/menu wait_for_screen_change timeouts to 2000ms on non-turn-based apps/menus so a dead
+    /// menu click NEVER stalls for 10 seconds, while preserving up to 15000ms for turn-based opponent waits (e.g. Chess).
+    /// </summary>
+    internal static int ResolveWaitForScreenChangeTimeoutMs(
+        int requestedTimeoutMs,
+        bool priorInputActionInBatch,
+        string? activeWindowTitle,
+        string? userTaskContext)
+    {
+        if (priorInputActionInBatch && !Orchestration.AgentOrchestrator.IsTurnBasedStrategyOrBoardGame(activeWindowTitle, userTaskContext))
+            return Math.Clamp(requestedTimeoutMs, 200, 2000);
+        return Math.Clamp(requestedTimeoutMs, 200, 15000);
+    }
+
+    internal static bool ShouldAbortMovementOnSuddenModal(double diffRatio)
+        => diffRatio >= 0.35;
+
+    internal static double ComputeThumbnailDiffRatio(ScreenSnapshot? a, ScreenSnapshot? b)
+    {
+        if (a?.Thumbnail is not { Length: > 0 } at || b?.Thumbnail is not { Length: > 0 } bt || at.Length != bt.Length)
+            return b?.ChangeRatioFromPrevious ?? 0.0;
+        int changed = 0;
+        for (int idx = 0; idx < at.Length; idx++)
+            if (Math.Abs(at[idx] - bt[idx]) > 18) changed++;
+        return (double)changed / at.Length;
+    }
 
     private async Task<ActionExecutionResult> ExecuteSingleActionAsync(DesktopAction action, ScreenSnapshot? snapshot, CancellationToken ct, bool turboMode = false, string? userTaskContext = null, bool priorInputActionInBatch = false)
     {
@@ -1606,7 +1663,11 @@ public sealed class ComputerUseEngine
                 case "wait_for_screen_change":
                 {
                     // $0 local reactive trigger: watches screen at ~7 FPS and wakes the millisecond the screen or window changes!
-                    int timeoutMs = Math.Clamp(action.TimeoutMs ?? action.WaitMs ?? 2000, 200, 15000);
+                    int timeoutMs = ResolveWaitForScreenChangeTimeoutMs(
+                        action.TimeoutMs ?? action.WaitMs ?? 2000,
+                        priorInputActionInBatch,
+                        snapshot?.ActiveWindowTitle,
+                        userTaskContext);
                     var startSw = Stopwatch.StartNew();
                     // CRITICAL (v1.9.0): When batched right after our own move/click in the SAME turn (e.g. chess [click(from), click(to), wait_for_screen_change]),
                     // wait until our OWN piece-slide animation settles (quiet for 220ms, max 680ms) before locking the post-move baseline!
