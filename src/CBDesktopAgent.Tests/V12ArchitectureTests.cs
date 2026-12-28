@@ -1140,4 +1140,168 @@ public sealed class V12ArchitectureTests : IDisposable
         Assert.All(effList, e => Assert.Equal("medium", e)); // Strictly preserves medium reasoning!
         Assert.Equal(2, turn);
     }
+
+    // ─── v1.2.5: Event-Driven Lightweight Watcher, Pre-Action Stale Guard, Smart UIA & Live-Test Bug Fixes ───
+
+    [Fact]
+    public void V125_LightweightWatcherMode_ActivatesDuringActingAndThinkingOnly()
+    {
+        Assert.True(ScreenCaptureEngine.ShouldUseLightweightWatcher(AgentVisualState.Acting));
+        Assert.True(ScreenCaptureEngine.ShouldUseLightweightWatcher(AgentVisualState.Thinking));
+        Assert.False(ScreenCaptureEngine.ShouldUseLightweightWatcher(AgentVisualState.Idle));
+        Assert.False(ScreenCaptureEngine.ShouldUseLightweightWatcher(AgentVisualState.Listening));
+    }
+
+    [Fact]
+    public void V125_PreActionStaleGuard_DetectsRealPageNavigationWhileIgnoringUnreadBadgeTicks()
+    {
+        // Unchanged or unread badge counter tick -> NEVER false-aborts!
+        Assert.False(ComputerUseEngine.IsSignificantTitleChange(
+            "(1) Hastaneye Gitmeyelim - YouTube - Brave",
+            "(2) Hastaneye Gitmeyelim - YouTube - Brave"));
+        Assert.False(ComputerUseEngine.IsSignificantTitleChange(
+            "Sigorta Çalışma Planı - Brave",
+            "Sigorta Çalışma Planı - Brave"));
+
+        // Actual page navigation or tab switch while model was thinking -> caught BEFORE clicking stale coordinates!
+        Assert.True(ComputerUseEngine.IsSignificantTitleChange(
+            "(1) Hastaneye Gitmeyelim - YouTube - Brave",
+            "Mr. Beast YouTube'u Nasıl Değiştirdi? - YouTube - Brave"));
+        Assert.True(ComputerUseEngine.IsSignificantTitleChange(
+            "Sigorta Çalışma Planı - Brave",
+            "DeepSeek - Brave"));
+    }
+
+    [Fact]
+    public void V125_SmartUiaPrioritization_SurfacesAllBrowserTabsFirstAndDeduplicatesNoise()
+    {
+        var raw = new List<UiElementSummary>
+        {
+            new("Feed Item 1", "", "ListItem", 100, 300, 400, 40, true),
+            new("Play", "btn1", "Button", 200, 500, 40, 40, true),
+            new("Play", "btn1", "Button", 202, 501, 40, 40, true), // duplicate within 10px bucket
+            new("Search", "sb", "Edit", 300, 60, 400, 32, true),
+            new("Sigorta Çalışma Planı", "", "TabItem", 40, 10, 160, 32, true, "[selected]"),
+            new("YouTube", "", "TabItem", 210, 10, 160, 32, true, ""),
+            new("GitHub", "", "TabItem", 380, 10, 160, 32, true, "")
+        };
+
+        var ranked = UiAutomationEngine.PrioritizeAndDeduplicateControls(raw, 6);
+        Assert.Equal(6, ranked.Count); // duplicate "Play" collapsed
+        Assert.Equal("TabItem", ranked[0].ControlType);
+        Assert.Equal("[selected]", ranked[0].StateTag);
+        Assert.Equal("TabItem", ranked[1].ControlType);
+        Assert.Equal("TabItem", ranked[2].ControlType);
+        Assert.Equal("Edit", ranked[3].ControlType); // inputs precede generic buttons/lists
+        Assert.Equal("Button", ranked[4].ControlType);
+        Assert.Equal("ListItem", ranked[5].ControlType);
+    }
+
+    [Fact]
+    public async Task V125_LiveTestFixes_ReadOnlyScreenQuestionsRouteToChat_And_LowConfSteerIgnored()
+    {
+        var replay = new MockReplayHandler();
+        using var http = new HttpClient(replay) { Timeout = TimeSpan.FromSeconds(10) };
+        var settings = new AppSettings { MicrophoneEnabled = false, EnableLocalOcr = false, SaveDiagnosticLogs = false };
+        var secrets = new DpapiSecretStore(_dir.FullName);
+        secrets.SaveApiKey("local-test-only");
+        using var memory = new MemoryStore(_dir.FullName);
+        using var budget = new CostBudgetTracker(settings, _dir.FullName);
+        var decisions = new DecisionsClient(http, settings, secrets, budget);
+        var router = new AdaptiveModelRouter(settings, new LocalFastPathExecutor(), decisions, memory);
+
+        int decisionCalls = 0;
+        replay.Reply = (_, _) =>
+        {
+            decisionCalls++;
+            // Simulate real 15:03:00 low-confidence STT glitch ("Biraz daha iyi.", conf=0.33)
+            return Task.FromResult("""{"answers":[{"name":"is_garbled_noise","probability":0.25},{"name":"mid_task_action","choice":"steer_active_task","confidence":0.33}]}""");
+        };
+
+        // 1. Pure screen-reading questions MUST route to read-only Q&A (0 Decisions calls, no desktop tool bloat!)
+        foreach (var q in new[] { "Şu an Brave tarayıcısında ne var?", "ChatGPT ne yazmış?", "Ne yorumlar gelmiş?" })
+        {
+            var r = await router.RouteAsync(q, InputOrigin.Voice, null, 0, "t-q");
+            Assert.False(r.AllowDesktopActions, $"Read-only question should NOT open desktop tools: {q}");
+            Assert.Equal(ModelTier.LunaMedium, r.PrimaryModel);
+        }
+        Assert.Equal(0, decisionCalls);
+
+        // 2. Question that ALSO asks for a click ("Emojiler kısmına tıklar mısın? Bir emojilerde ne var?") MUST keep desktop actions!
+        var rAct = await router.RouteAsync("Emojiler kısmına tıklar mısın? Bir emojilerde ne var?", InputOrigin.Voice, null, 0, "t-act");
+        Assert.True(rAct.AllowDesktopActions);
+        Assert.Equal(0, decisionCalls);
+
+        // 3. Low-confidence STT glitch ("Biraz daha iyi.", conf=0.33) MUST be ignored instead of steering/breaking active task!
+        var (midAction, _) = await router.ClassifyMidTaskSpeechAsync("Biraz daha iyi.", "Yorumlara gel.", "t-mid");
+        Assert.Equal(MidTaskSpeechAction.IgnoreNoise, midAction);
+    }
+
+    [Fact]
+    public void V125_LiveTestFix_NegationWithAbandonmentAndFollowUp_PreservesActionableCommand()
+    {
+        // Exact 15:02:06 real live utterance — previously swallowed "Geri gel. Aşağı in biraz bildirimlerde."!
+        var extracted = AgentOrchestrator.ExtractPositiveActionWithProhibitionConstraint(
+            "Sen tıklama, tıklama ona, boş ver. Geri gel. Aşağı in biraz bildirimlerde.");
+        Assert.NotNull(extracted);
+        Assert.Equal("Geri gel. Aşağı in biraz bildirimlerde", extracted);
+
+        // Pure prohibition without positive follow-up still stops cleanly (returns null)!
+        Assert.Null(AgentOrchestrator.ExtractPositiveActionWithProhibitionConstraint("Tıklama ona, boş ver."));
+        Assert.Null(AgentOrchestrator.ExtractPositiveActionWithProhibitionConstraint("Gönderme, sakın basma."));
+    }
+
+    [Fact]
+    public void V125_LiveTestFix_OpenReplyBoxOnly_AllowsSocialReplyButton_WhileKeepingSendStrictlyGated()
+    {
+        var policy = new ActionSafetyPolicy();
+
+        // 1. Opening the empty reply box on YouTube when explicitly told ONLY to click Reply button -> SafeAuto (no nagging!)
+        var openReply = policy.EvaluateAction(
+            new DesktopAction { Type = "click", TargetName = "Yanıtla" },
+            activeWindowTitle: "Daha 17 - Büyük Oyun - YouTube - Brave",
+            userTaskContext: "Ardından altına yanıtla butonuna basar mısın?",
+            activeProcessName: "brave");
+        Assert.Equal(ActionRiskLevel.SafeAuto, openReply.Risk);
+
+        var openReplyConstrained = policy.EvaluateAction(
+            new DesktopAction { Type = "click", TargetName = "Yanıtla" },
+            activeWindowTitle: "Daha 17 - Büyük Oyun - YouTube - Brave",
+            userTaskContext: "Şu an mesaj paylaşmayacağız. Sadece yanıtla butonuna basacaksın.",
+            activeProcessName: "brave");
+        Assert.Equal(ActionRiskLevel.SafeAuto, openReplyConstrained.Risk);
+
+        // 2. Writing & sending/posting a reply or messaging on WhatsApp/Instagram -> STILL 100% RequiresConfirmation!
+        var sendReply = policy.EvaluateAction(
+            new DesktopAction { Type = "click", TargetName = "Yanıtla" },
+            activeWindowTitle: "Daha 17 - Büyük Oyun - YouTube - Brave",
+            userTaskContext: "Bu yoruma teşekkür yaz ve gönder",
+            activeProcessName: "brave");
+        Assert.Equal(ActionRiskLevel.RequiresConfirmation, sendReply.Risk);
+
+        var instaReply = policy.EvaluateAction(
+            new DesktopAction { Type = "click", TargetName = "Yanıtla" },
+            activeWindowTitle: "Instagram • Sohbetler - Google Chrome",
+            userTaskContext: "Instagramdan yanıtla",
+            activeProcessName: "chrome");
+        Assert.Equal(ActionRiskLevel.RequiresConfirmation, instaReply.Risk);
+    }
+
+    [Theory]
+    [InlineData("geri gel", "Alt+Left")]
+    [InlineData("önceki sayfaya dön", "Alt+Left")]
+    [InlineData("ileri git", "Alt+Right")]
+    [InlineData("sayfayı yenile", "F5")]
+    [InlineData("yeni sekme aç", "Ctrl+T")]
+    [InlineData("pencereyi sola yasla", "Win+Left")]
+    [InlineData("sağa yasla", "Win+Right")]
+    public void V125_NewZeroCostLocalFastPaths_MatchUnambiguousBrowserAndWindowShortcuts(string command, string expectedKeys)
+    {
+        var match = new LocalFastPathExecutor().TryMatch(command);
+        Assert.True(match.Matched, $"Expected $0 local fast-path match for: {command}");
+        var act = Assert.Single(match.Actions);
+        Assert.Equal("hotkey", act.Type);
+        Assert.Equal(expectedKeys, string.Join("+", act.Keys ?? []));
+        Assert.Contains("GROUNDING & MULTI-TAB RULE", AgentOrchestrator.DesktopInstructions);
+    }
 }

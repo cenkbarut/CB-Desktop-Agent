@@ -175,6 +175,18 @@ public sealed class LocalFastPathExecutor
             return new LocalFastMatch(true, "Tümü seçiliyor (Ctrl+A).", new() { new DesktopAction { Type = "select_all" } });
         if (lower is "geri al" or "undo")
             return new LocalFastMatch(true, "Geri alınıyor (Ctrl+Z).", new() { new DesktopAction { Type = "hotkey", Keys = new() { "Ctrl", "Z" } } });
+        if (lower is "geri gel" or "geri dön" or "geri git" or "önceki sayfaya dön" or "önceki sayfaya git" or "go back")
+            return new LocalFastMatch(true, "Önceki sayfaya dönülüyor (Alt+Left).", new() { new DesktopAction { Type = "hotkey", Keys = new() { "Alt", "Left" }, Description = "Önceki sayfaya dönülüyor" } });
+        if (lower is "ileri git" or "sonraki sayfaya git" or "go forward")
+            return new LocalFastMatch(true, "Sonraki sayfaya gidiliyor (Alt+Right).", new() { new DesktopAction { Type = "hotkey", Keys = new() { "Alt", "Right" }, Description = "Sonraki sayfaya gidiliyor" } });
+        if (lower is "sayfayı yenile" or "yenile" or "refresh" or "refresh page" or "reload page")
+            return new LocalFastMatch(true, "Sayfa yenileniyor (F5).", new() { new DesktopAction { Type = "hotkey", Keys = new() { "F5" }, Description = "Sayfa yenileniyor" } });
+        if (lower is "yeni sekme aç" or "yeni sekme" or "new tab" or "open new tab")
+            return new LocalFastMatch(true, "Yeni sekme açılıyor (Ctrl+T).", new() { new DesktopAction { Type = "hotkey", Keys = new() { "Ctrl", "T" }, Description = "Yeni sekme açılıyor" } });
+        if (lower is "pencereyi sola yasla" or "sola yasla" or "snap left")
+            return new LocalFastMatch(true, "Pencere sola yaslanıyor (Win+Left).", new() { new DesktopAction { Type = "hotkey", Keys = new() { "Win", "Left" }, Description = "Pencere sola yaslanıyor" } });
+        if (lower is "pencereyi sağa yasla" or "sağa yasla" or "snap right")
+            return new LocalFastMatch(true, "Pencere sağa yaslanıyor (Win+Right).", new() { new DesktopAction { Type = "hotkey", Keys = new() { "Win", "Right" }, Description = "Pencere sağa yaslanıyor" } });
         if (lower is "tam ekran" or "tam ekrana" or "tam ekran yap" or "tam ekrana al" or "tam ekran yapar mısın"
             or "ekranı büyüt" or "ekranı büyütür müsün" or "pencereyi büyüt" or "pencereyi büyütür müsün" or "büyüt" or "büyütür müsün" or "maximize")
             return new LocalFastMatch(true, "Aktif pencere büyütülüyor (sekmeler görünür).", new() { new DesktopAction { Type = "maximize_window", Description = "Maximize active window without hiding tabs" } });

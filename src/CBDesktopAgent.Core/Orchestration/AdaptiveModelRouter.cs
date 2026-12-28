@@ -52,6 +52,27 @@ public sealed class AdaptiveModelRouter
         return AffirmativeContinuationRegex.IsMatch(clean);
     }
 
+    private static readonly Regex ReadOnlyScreenQuestionRegex = new(
+        @"(?i)\b(ne\s+var|neler\s+var|ne\s+yazmış|ne\s+yazıyor|ne\s+diyor|kim\s+yazmış|hangi\s+sekmeler|kaç\s+tane|ne\s+yorumlar(?:\s+gelmiş)?|yorumlarda\s+ne\s+var|ekranda\s+ne|what\s+is\s+on|what\s+did\s+\w+\s+write|what\s+does\s+it\s+say|what\s+comments?)\b",
+        RegexOptions.Compiled);
+
+    private static readonly Regex ExplicitImperativeActionRegex = new(
+        @"(?i)\b(tıkla\w*|click\w*|aç(?:ar\s*mısın|abilir\s*misin|ıp|\s|$)|open|kapat\w*|close|kaydır\w*|scroll|doldur\w*|fill|sil(?:er|in|\s|$)|delete|gönder\w*|send|bas(?:ar\s*mısın|\s|$)|press|seç\w*|select|düzenle\w*|edit|güncelle\w*|update|sırala\w*|sort|filtrele\w*|filter|oynat\w*|durdur\w*|yapıştır\w*|paste|kopyala\w*|copy|sürükle\w*|taşı\w*|oluştur\w*|kur\w*|yükle\w*|yazar\s*mısın|yaz(?:sana|abilir\s*misin|ıp)|type|write|gelir\s*misin|geç\w*|git)\b",
+        RegexOptions.Compiled);
+
+    internal static bool IsReadOnlyScreenQuestion(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return false;
+        var trimmed = text.Trim();
+        if (!ReadOnlyScreenQuestionRegex.IsMatch(trimmed)) return false;
+        if (ExplicitImperativeActionRegex.IsMatch(trimmed)) return false;
+        return true;
+    }
+
+    private static readonly Regex ExplicitMidTaskSteerKeywords = new(
+        @"(?i)\b(hızlı|hızlan|yavaş|sağ\w*|sol\w*|yukarı|aşağı|sadece|yalnızca|tıkla\w*|bas\w*|yaz\w*|gönderme|paylaşma|alt\w*|üst\w*|buton\w*|sekme\w*|faster|slower|left|right|up|down|only)\b",
+        RegexOptions.Compiled);
+
     private static readonly Regex LiveWebLookupIndicators = new(
         @"\b(dolar\s+kaç|euro\s+kaç|altın\s+kaç|bitcoin\s+kaç|kur\s+kaç|hava\s+durumu|kaç\s+derece|maç\s+skoru|son\s+dakika|güncel\s+fiyat|bugün\s+.*\s+kaç)\b",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
@@ -131,6 +152,10 @@ public sealed class AdaptiveModelRouter
             if (noiseProb >= 0.72 || chosen == "ignore_noise")
                 return (MidTaskSpeechAction.IgnoreNoise, $"Decisions mid-task noise={noiseProb:F2}, conf={conf:F2}, choice={chosen}.");
 
+            // Drop very-low-confidence (<0.45) ambiguous STT glitches (e.g., "Biraz daha iyi." conf=0.33) so they never pollute an active batch!
+            if (chosen == "steer_active_task" && conf < 0.45 && !ExplicitMidTaskSteerKeywords.IsMatch(lower))
+                return (MidTaskSpeechAction.IgnoreNoise, $"Decisions low-confidence steering glitch ignored (conf={conf:F2}).");
+
             return chosen switch
             {
                 "replace_new_task" => (MidTaskSpeechAction.ReplaceNewTask, $"Decisions ({dec.LatencyMs}ms, conf={conf:F2}) -> replace_new_task."),
@@ -188,10 +213,11 @@ public sealed class AdaptiveModelRouter
         }
 
         bool isText = origin == InputOrigin.Text;
-        bool hasComplexSignal = ComplexIndicators.Matches(userCommand).Select(m => m.Value).Distinct().Count() >= 2;
+        bool isReadOnlyQuestion = IsReadOnlyScreenQuestion(userCommand);
+        bool hasComplexSignal = !isReadOnlyQuestion && ComplexIndicators.Matches(userCommand).Select(m => m.Value).Distinct().Count() >= 2;
         bool hasLiveLookupSignal = LiveWebLookupIndicators.IsMatch(userCommand);
-        bool hasRoutineSignal = RoutineDesktopIndicators.IsMatch(userCommand) || hasLiveLookupSignal;
-        bool hasChatSignal = ChatOnlyIndicators.IsMatch(userCommand) && !hasRoutineSignal;
+        bool hasRoutineSignal = !isReadOnlyQuestion && (RoutineDesktopIndicators.IsMatch(userCommand) || hasLiveLookupSignal);
+        bool hasChatSignal = isReadOnlyQuestion || (ChatOnlyIndicators.IsMatch(userCommand) && !hasRoutineSignal);
         if (Regex.IsMatch(userCommand, @"(?i)\b(şimdi buraya ne yazmak istersin|ne düşünüyorsun|ne görüyorsun|what do you see|ne yazmamı önerirsin)\b") &&
             !Regex.IsMatch(userCommand, @"(?i)\b(sonra|ardından|then|ve|and)\b"))
             hasChatSignal = true;

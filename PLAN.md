@@ -154,3 +154,15 @@ Durum: **Uygulandı ve Doğrulandı**
 2. **Batch & Wait Hijyeni (`AgentOrchestrator.cs`):** Aynı ekranda görünen ardışık alanları tek turda batch'leme ve yerel yazma/tıklama/scroll sonrası gereksiz `wait` kullanmama kuralı (statik cache'li, \$0 ek maliyet).
 3. **Paralel Algı + Akıllı OCR + Hafif Rutin JPEG (`ScreenCaptureEngine.cs`, `AgentOrchestrator.cs`):** Ekran yakalama ile `OPEN WINDOWS` paralel çalışır; zengin UIA pencerelerinde gereksiz `~140 ms` OCR atlanır (seyrek UIA/Canvas/oyunlarda korunur); rutin turlarda hızlı `Bilinear` + hafif JPEG kullanılır.
 4. **HTTP/2 Keep-Alive + Sıkıştırmalı Akış & Hızlı Yönlendirme (`ResponsesClient.cs`, `App.xaml.cs`, `AdaptiveModelRouter.cs`):** `SocketsHttpHandler` ile HTTP/2 çoklu bağlantı, keep-alive ve `gzip`/`brotli` sıkıştırma etkinleştirildi; açık düzenleme/güncelleme/sıralama fiilleri doğrudan `Luna Medium`'a yönlenir.
+
+---
+
+# CB Desktop Agent v1.2.5 — Hafif Olay-Güdümlü Gözcü, Bayat-Plan Koruması, Akıllı UIA & Canlı Test Düzeltmeleri
+
+Tarih: 2026-12-28 | Geliştirici: Cenk Barut  
+Durum: **Uygulandı ve Doğrulandı**
+
+1. **Hafif Olay-Güdümlü Gözcü (`ScreenCaptureEngine.cs`):** `Acting`/`Thinking` sırasında 15 FPS boş JPEG/OCR yerine hafif başlık+dHash gözcüsü (`ScreenEpoch`, ~4 FPS) ile arka plan CPU tüketimi %60–80 azaltıldı.
+2. **Eylem Öncesi Bayat-Plan Koruması (`ComputerUseEngine.cs`):** Model düşünürken aynı pencerede sayfa/sekme değiştiyse ilk görsel aksiyon öncesi tıklamadan iptal edilip taze ekranla devam edilir (`(1)` → `(2)` okunmamış sayaçları yanlış iptal tetiklemez).
+3. **Etkileşim-Öncelikli & Durum-Farkında UIA (`UiAutomationEngine.cs`, `AgentOrchestrator.cs`):** `TabItem` sekmeleri ve `[selected]`/`[checked]`/`[expanded]` durumları öncelikli ve tekilleştirilmiş olarak (36 öğe) modele sunulur.
+4. **Asenkron Log I/O + Canlı Sesli Test Düzeltmeleri + Yeni `$0` Hızlı Yollar (`AgentOrchestrator.cs`, `AdaptiveModelRouter.cs`, `ActionSafetyPolicy.cs`, `LocalFastPathExecutor.cs`):** Sınırlı arka plan `diagnostics.log` kuyruğu, negasyon+takip komutu ayrıştırması, salt okuma soru yönlendirmesi (`PathB` + `OK=True`), `<0.45` düşük güvenli STT steering filtresi, sosyal medyada yalnızca boş yanıt kutusu açma ayrımı ve yeni `<20 ms` / `\$0` kısayollar (`Alt+Left/Right`, `F5`, `Ctrl+T`, `Win+Left/Right`).

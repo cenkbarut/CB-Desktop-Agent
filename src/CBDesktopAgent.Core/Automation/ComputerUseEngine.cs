@@ -181,6 +181,21 @@ public sealed class ComputerUseEngine
                     results.Add(new() { AbortedByScreenChange = true, Message = "Foreground target changed. Inspect again." });
                     break;
                 }
+                // Pre-Action Stale Guard: before the FIRST coordinate/UIA action of a batch runs, verify the page/tab title
+                // did not navigate away while the model was thinking (~2.5s) inside the same browser/editor window!
+                if (i == 0 && requiresFocus &&
+                    action.Type is "click" or "double_click" or "right_click" or "drag" or "ui_invoke" or "ui_set_value" &&
+                    referenceSnapshot != null && !string.IsNullOrWhiteSpace(referenceSnapshot.ActiveWindowTitle) &&
+                    !string.IsNullOrWhiteSpace(fgTitle) && expected == fgHwnd &&
+                    IsSignificantTitleChange(referenceSnapshot.ActiveWindowTitle, fgTitle))
+                {
+                    results.Add(new()
+                    {
+                        AbortedByScreenChange = true,
+                        Message = $"Foreground page/tab changed while planning ('{referenceSnapshot.ActiveWindowTitle}' -> '{fgTitle}'). Inspect fresh screen first."
+                    });
+                    break;
+                }
                 if (requiresFocus && _elevation.IsWindowElevatedBeyondCurrentProcess(fgHwnd))
                 {
                     results.Add(new ActionExecutionResult
@@ -391,6 +406,23 @@ public sealed class ComputerUseEngine
         }
 
         return results;
+    }
+
+    /// <summary>
+    /// Detects meaningful page/tab/document navigation inside the same window handle while ignoring benign
+    /// unread notification counter ticks like "(1) YouTube" vs "(2) YouTube" or playing video states.
+    /// </summary>
+    internal static bool IsSignificantTitleChange(string? expectedTitle, string? currentTitle)
+    {
+        if (string.IsNullOrWhiteSpace(expectedTitle) || string.IsNullOrWhiteSpace(currentTitle))
+            return false;
+        static string NormalizeTitle(string t)
+            => System.Text.RegularExpressions.Regex.Replace(t.Trim(), @"^\(\d+\+?\)\s*", "").Trim();
+        var normExpected = NormalizeTitle(expectedTitle);
+        var normCurrent = NormalizeTitle(currentTitle);
+        if (normExpected.Length == 0 || normCurrent.Length == 0)
+            return false;
+        return !string.Equals(normExpected, normCurrent, StringComparison.OrdinalIgnoreCase);
     }
 
     internal static bool ShouldGoBackInsteadOfClose(string? activeProcess, string? userTaskContext)

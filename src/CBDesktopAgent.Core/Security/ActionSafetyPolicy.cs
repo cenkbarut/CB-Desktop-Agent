@@ -349,11 +349,18 @@ public sealed class ActionSafetyPolicy
                     return Deny("possible submit");
             }
         }
+        // Clicking a social comment's "Yanıtla" / "Reply" button ONLY opens the empty reply input box when the user
+        // explicitly asked to press that button without writing/sending a message (never allow sending/posting without confirmation!).
+        bool isOpenReplyBoxOnly = control && isSocialApp && !isMessagingApp && !isEmailClient && !isAiAssistantApp &&
+            Match(label, @"^(yanıtla|reply)\b") &&
+            Asked(@"\b(?:yanıtla\s+buton\w*|yanıtla(?:ya|'ya)?\s+(?:bas\w*|tıkla\w*)|reply\s+button|click\s+reply)\b") &&
+            !Asked(@"\b(yaz(?!ma)\w*|gönder(?!me)\w*|paylaş(?!ma)\w*|mesaj\s+at|send|post|type)\b");
+
         if (control && Match(label, @"^(send|gönder|submit|publish|yayınla|paylaş|post|yorum yap|abone ol|like|beğen)\b")
             && (IsExplicitNegationCommand(userCmd) || hasDraftOrNegation))
             return Deny("prohibited action");
         if (control && Match(label, @"^(send|gönder|submit|publish|yayınla|paylaş|post|yorum yap|yanıtla|reply|tweet|senden|envoyer|enviar|отправить|发送|送信)\b") &&
-            (sensitiveField || !isLocalEditorOrOffice))
+            (sensitiveField || !isLocalEditorOrOffice) && !isOpenReplyBoxOnly)
             return RequireConfirmation("outbound_communication",
                 "3. taraf platforma gönderim, mesaj veya paylaşım işlemi için açık onayınız gerekiyor.");
 
@@ -385,13 +392,13 @@ public sealed class ActionSafetyPolicy
                 "Outbound sharing of sensitive credentials or private data detected.");
         }
 
-        if (!isLocalEditorOrOffice && (PublicPostPattern.IsMatch(combined) || IsLikelyPublicPostClick(action, title)))
+        if (!isLocalEditorOrOffice && !isOpenReplyBoxOnly && (PublicPostPattern.IsMatch(combined) || IsLikelyPublicPostClick(action, title)))
         {
             return RequireConfirmation("public_post_comment",
                 "Posting a public comment or social media reply requires explicit confirmation.");
         }
 
-        if (!isLocalEditorOrOffice && (SendMessagePattern.IsMatch(combined) ||
+        if (!isLocalEditorOrOffice && !isOpenReplyBoxOnly && (SendMessagePattern.IsMatch(combined) ||
             IsLikelyFinalSendClick(action, title)))
         {
             return RequireConfirmation("outbound_communication",

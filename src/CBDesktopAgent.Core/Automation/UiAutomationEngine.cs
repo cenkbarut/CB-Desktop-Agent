@@ -13,7 +13,8 @@ public sealed record UiElementSummary(
     int Top,
     int Width,
     int Height,
-    bool IsEnabled);
+    bool IsEnabled,
+    string StateTag = "");
 
 /// <summary>
 /// Tier-1 Windows UI Automation engine.
@@ -22,16 +23,82 @@ public sealed record UiElementSummary(
 /// </summary>
 public sealed class UiAutomationEngine
 {
+    internal static int GetControlTypePriority(string ctrlType) => ctrlType switch
+    {
+        "TabItem" => 0,
+        "Edit" or "ComboBox" or "CheckBox" or "RadioButton" or "Slider" => 1,
+        "Button" or "SplitButton" or "MenuItem" or "Hyperlink" => 2,
+        "ListItem" or "TreeItem" or "DataItem" or "Menu" or "Document" => 3,
+        _ => 4
+    };
+
+    internal static List<UiElementSummary> PrioritizeAndDeduplicateControls(IEnumerable<UiElementSummary> rawItems, int maxItems)
+    {
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var unique = new List<UiElementSummary>();
+        foreach (var item in rawItems)
+        {
+            int cxBucket = (item.Left + item.Width / 2) / 10;
+            int cyBucket = (item.Top + item.Height / 2) / 10;
+            var key = $"{item.ControlType}|{item.Name}|{cxBucket}|{cyBucket}";
+            if (seen.Add(key))
+                unique.Add(item);
+        }
+
+        // Preserve tab-strip visibility first, then interactive inputs/buttons, then list/page items (stable order within priority)
+        return unique
+            .Select((item, idx) => (Item: item, Priority: GetControlTypePriority(item.ControlType), Index: idx))
+            .OrderBy(x => x.Priority)
+            .ThenBy(x => x.Index)
+            .Take(maxItems)
+            .Select(x => x.Item)
+            .ToList();
+    }
+
+    private static string ReadCompactStateTag(AutomationElement el, string ctrlType)
+    {
+        try
+        {
+            if (ctrlType is "TabItem" or "ListItem" or "RadioButton" &&
+                el.TryGetCurrentPattern(SelectionItemPattern.Pattern, out object selObj) &&
+                selObj is SelectionItemPattern sel && sel.Current.IsSelected)
+                return "[selected]";
+
+            if (ctrlType is "CheckBox" or "Button" &&
+                el.TryGetCurrentPattern(TogglePattern.Pattern, out object togObj) &&
+                togObj is TogglePattern tog)
+                return tog.Current.ToggleState switch
+                {
+                    ToggleState.On => "[checked]",
+                    ToggleState.Off => "[unchecked]",
+                    _ => ""
+                };
+
+            if (ctrlType is "ComboBox" or "MenuItem" &&
+                el.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out object expObj) &&
+                expObj is ExpandCollapsePattern exp)
+                return exp.Current.ExpandCollapseState switch
+                {
+                    ExpandCollapseState.Expanded => "[expanded]",
+                    ExpandCollapseState.Collapsed => "[collapsed]",
+                    _ => ""
+                };
+        }
+        catch { }
+        return string.Empty;
+    }
+
     public List<UiElementSummary> InspectForegroundWindowControls(int maxItems = 48, IntPtr? targetWindowOverride = null)
     {
-        var results = new List<UiElementSummary>();
+        var rawResults = new List<UiElementSummary>();
+        int scanCap = Math.Max(maxItems * 2, 80);
         try
         {
             var hwnd = targetWindowOverride is { } ov && ov != IntPtr.Zero ? ov : GetForegroundWindow();
-            if (hwnd == IntPtr.Zero) return results;
+            if (hwnd == IntPtr.Zero) return rawResults;
 
             var root = AutomationElement.FromHandle(hwnd);
-            if (root == null) return results;
+            if (root == null) return rawResults;
 
             var rootRect = root.Current.BoundingRectangle;
             double rootArea = (!rootRect.IsEmpty && rootRect.Width > 0 && rootRect.Height > 0)
@@ -41,7 +108,7 @@ public sealed class UiAutomationEngine
             var queue = new Queue<(AutomationElement El, int Depth)>();
             queue.Enqueue((root, 0));
 
-            while (queue.Count > 0 && results.Count < maxItems)
+            while (queue.Count > 0 && rawResults.Count < scanCap)
             {
                 var (el, depth) = queue.Dequeue();
                 if (depth > 7) continue;
@@ -61,15 +128,17 @@ public sealed class UiAutomationEngine
                             ctrlType is "Button" or "Edit" or "MenuItem" or "TabItem" or "ListItem" or "CheckBox" or "ComboBox" or
                                         "Hyperlink" or "Document" or "TreeItem" or "Slider" or "RadioButton" or "SplitButton" or "DataItem" or "Menu")
                         {
-                            results.Add(new UiElementSummary(
-                                name.Length > 50 ? name[..50] : name,
+                            var stateTag = ReadCompactStateTag(el, ctrlType);
+                            rawResults.Add(new UiElementSummary(
+                                name.Length > 54 ? name[..54] : name,
                                 autoId,
                                 ctrlType,
                                 (int)rect.Left,
                                 (int)rect.Top,
                                 (int)rect.Width,
                                 (int)rect.Height,
-                                el.Current.IsEnabled));
+                                el.Current.IsEnabled,
+                                stateTag));
                         }
                     }
 
@@ -86,7 +155,7 @@ public sealed class UiAutomationEngine
             }
         }
         catch { }
-        return results;
+        return PrioritizeAndDeduplicateControls(rawResults, maxItems);
     }
 
     public string FormatForegroundTreeForPrompt(int maxItems = 45, IntPtr? targetWindowOverride = null, ScreenSnapshot? snapshot = null)
@@ -100,6 +169,8 @@ public sealed class UiAutomationEngine
         foreach (var item in items)
         {
             sb.Append($"[{item.ControlType}] \"{item.Name}\"");
+            if (!string.IsNullOrEmpty(item.StateTag))
+                sb.Append($" {item.StateTag}");
             if (!string.IsNullOrEmpty(item.AutomationId))
                 sb.Append($" id={item.AutomationId}");
             int physCx = item.Left + item.Width / 2;

@@ -1,9 +1,16 @@
-# CB Desktop Agent v1.2.4
+# CB Desktop Agent v1.2.5
 
 **Developed by Cenk Barut**  
 Target Platform: Windows 10 (Build 19041+) & Windows 11 x64 (.NET 10 / WPF)
 
 Modern, multilingual, economical, adaptive Windows AI Computer Use Agent powered by your own OpenAI API key (BYOK), with **text-only animated streaming responses** (AI voice output / TTS permanently disabled).
+
+## What's New in v1.2.5
+
+- **Event-Driven Lightweight Watcher & Pre-Action Stale Guard:** Replaces 15 FPS redundant JPEG/OCR background captures during `Acting`/`Thinking` with a lightweight title+dHash watcher (`ScreenEpoch`, cutting background CPU by ~60–80%) and aborts stale visual clicks before moving the cursor if the page/tab navigated while the model was thinking (while safely ignoring unread badge ticks like `(1)` → `(2)`).
+- **Interaction-Prioritized, State-Aware UIA:** Ranks browser `TabItem`s first (with `[selected]` state tags), adds `[checked]`/`[unchecked]`/`[expanded]`/`[collapsed]` states, deduplicates overlapping controls, and raises prompt control visibility to 36 items — dramatically speeding up multi-tab and complex-UI workflows.
+- **Async Diagnostics Writer & Grounding Discipline:** Moves `diagnostics.log` disk I/O to a bounded background channel and reinforces zero-hallucination grounding + UIA-first tab control rules.
+- **Live Voice UX Fixes & New \$0 Local Fast-Paths:** Preserves actionable follow-ups after repeated negations/abandonment (`"tıklama ona, boş ver. Geri gel..."`), routes read-only screen questions (`"Brave'de ne var?"`, `"ChatGPT ne yazmış?"`) straight to lightweight Q&A (`OK=True`, 0 Decisions overhead), filters low-confidence (`<0.45`) STT steering glitches, distinguishes opening an empty social reply box from sending a message (all real sends/posts remain 100% confirmation-gated), and adds instant `<20 ms` / `\$0` fast paths (`Alt+Left/Right`, `F5`, `Ctrl+T`, `Win+Left/Right`).
 
 ## What's New in v1.2.4
 

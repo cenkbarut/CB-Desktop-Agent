@@ -45,6 +45,13 @@ public sealed class AgentOrchestrator : IDisposable
     private readonly SemaphoreSlim _desktopActionGate = new(1, 1);
     private readonly SemaphoreSlim _dispatch = new(1, 1);
     private readonly Channel<(byte[] Pcm, double Duration, long Epoch)> _speech = Channel.CreateBounded<(byte[], double, long)>(8);
+    private readonly Channel<string> _diagLogQueue = Channel.CreateBounded<string>(new BoundedChannelOptions(256)
+    {
+        SingleReader = true,
+        SingleWriter = false,
+        FullMode = BoundedChannelFullMode.DropOldest
+    });
+    private readonly Task _diagWriterTask;
     private readonly CancellationTokenSource _lifetime = new();
     private CancellationTokenSource? _batchCts;
     private CancellationTokenSource? _routingCts;
@@ -134,7 +141,28 @@ public sealed class AgentOrchestrator : IDisposable
         _metrics = metrics;
 
         WireEvents();
+        _diagWriterTask = Task.Run(DrainDiagnosticsLogAsync);
         _ = DrainSpeechAsync();
+    }
+
+    private async Task DrainDiagnosticsLogAsync()
+    {
+        var logPath = Path.Combine(AppSettings.GetAppDataRoot(), "diagnostics.log");
+        var sb = new StringBuilder();
+        try
+        {
+            while (await _diagLogQueue.Reader.WaitToReadAsync().ConfigureAwait(false))
+            {
+                sb.Clear();
+                while (_diagLogQueue.Reader.TryRead(out var line))
+                    sb.AppendLine(line);
+                if (sb.Length > 0)
+                {
+                    try { await File.AppendAllTextAsync(logPath, sb.ToString()).ConfigureAwait(false); } catch { }
+                }
+            }
+        }
+        catch { }
     }
 
     private void LogDiag(string msg)
@@ -147,13 +175,7 @@ public sealed class AgentOrchestrator : IDisposable
         }
         DiagnosticLogged?.Invoke(line);
         if (_settings.SaveDiagnosticLogs)
-        {
-            try
-            {
-                File.AppendAllText(Path.Combine(AppSettings.GetAppDataRoot(), "diagnostics.log"), line + Environment.NewLine);
-            }
-            catch { }
-        }
+            _diagLogQueue.Writer.TryWrite(line);
     }
 
     private void WireEvents()
@@ -671,7 +693,15 @@ public sealed class AgentOrchestrator : IDisposable
         if (!allowed.Success)
             allowed = Regex.Match(userCommand, @"(?i)^(.+?\b(?:yaz\w*|hazırla\w*|aktar\w*|kopyala\w*|koy\w*|ekle\w*|doldur\w*|yapıştır\w*|bırak\w*|aç\w*|göster\w*|seç\w*|write|draft|paste|type|open)\b.*?)\s*(?:[.,;?!]+\s*(?:ama|fakat|but)?|(?:,|ve|de|da|ama|fakat|but))\s*(?:hemen\s+|sakın\s+|ama\s+|böyle\s+|karşı\s+tarafa\s+)*?(?:gönderme|iletme|silme|paylaşma|yayınlama|basma|don'?t\s+send)\b.*$");
         if (!allowed.Success)
-            allowed = Regex.Match(userCommand, @"(?i)\b(?:beğenme|yapma|yazma|silme|gönderme|ayıklama|kapatma|tıklama|istemedim|demedim|don't\s+\w+)\s*(?:[.,;]|ama|yerine|but|instead)\s+(.+)$");
+        {
+            // Take the LAST negation/abandonment separator so repeated phrases like
+            // "Sen tıklama, tıklama ona, boş ver. Geri gel. Aşağı in biraz bildirimlerde." cleanly extract the follow-up!
+            var matches = Regex.Matches(
+                userCommand,
+                @"(?i)\b(?:beğenme|yapma|yazma|silme|gönderme|ayıklama|kapatma|tıklama|basma|paylaşma|istemedim|demedim|boş\s*ver|boşver|vazgeç(?:tim)?|forget\s+it|never\s*mind|don't\s+\w+)\b[^.!?;]*?(?:[.!?;]|(?:\s+(?:ama|yerine|but|instead)))\s+(.+)$");
+            if (matches.Count > 0)
+                allowed = matches[^1];
+        }
         if (!allowed.Success) return null;
         var candidate = allowed.Groups[1].Value.Trim().TrimEnd(',', ';', '?', '.');
         if (string.IsNullOrWhiteSpace(candidate) || ActionSafetyPolicy.IsExplicitNegationCommand(candidate))
@@ -891,6 +921,9 @@ public sealed class AgentOrchestrator : IDisposable
             var extracted = ExtractPositiveActionWithProhibitionConstraint(userCommand);
             if (extracted != null)
             {
+                // If user abandoned the active task ("tıklama ona, boş ver. Geri gel...") pivot cleanly by stopping old task first!
+                if (_isDesktopTaskActive && Regex.IsMatch(userCommand, @"(?i)\b(boş\s*ver|boşver|tıklama|vazgeç|bırak|forget\s+it|never\s*mind)\b"))
+                    StopCurrentTaskGracefully(quiet: true);
                 _memory.AddSessionTurn("user", userCommand);
                 userCommand = extracted + "\nUser constraint: " + history.UserCommand;
             }
@@ -1415,7 +1448,7 @@ public sealed class AgentOrchestrator : IDisposable
                         if (_uiaCache.Hwnd != currentSnap.ActiveWindowHandle || _uiaCache.Title != currentSnap.ActiveWindowTitle ||
                             Environment.TickCount64 - _uiaCache.At > 1800 || currentSnap.ChangeRatioFromPrevious > 0.035)
                             _uiaCache = (currentSnap.ActiveWindowHandle, currentSnap.ActiveWindowTitle, Environment.TickCount64,
-                                _uia.FormatForegroundTreeForPrompt(28, currentSnap.ActiveWindowHandle, currentSnap));
+                                _uia.FormatForegroundTreeForPrompt(36, currentSnap.ActiveWindowHandle, currentSnap));
                     }
                     bool richUia = HasRichUiaTree(_uiaCache.Tree);
                     if (ShouldRunHeavyOcrForWindow(_settings.EnableLocalOcr, step, richUia))
@@ -1692,7 +1725,10 @@ public sealed class AgentOrchestrator : IDisposable
                 }
 
                 bool unverifiedZeroProgress = verificationPending && successfulStepsInTask == 0 && lastBatchHadHardError;
-                history.Succeeded = turn.TaskCompleted && !unverifiedZeroProgress;
+                bool answeredPureQuestion = !turn.TaskCompleted && !unverifiedZeroProgress &&
+                    history.StepsExecuted.Count == 0 && !string.IsNullOrWhiteSpace(turn.AssistantText) &&
+                    (AdaptiveModelRouter.IsReadOnlyScreenQuestion(originalGoal) || originalGoal.TrimEnd().EndsWith('?'));
+                history.Succeeded = (turn.TaskCompleted || answeredPureQuestion) && !unverifiedZeroProgress;
                 history.StatusSummary = history.Succeeded
                     ? (turn.CompletionSummary ?? (turn.AssistantText.Length > 0 ? turn.AssistantText : "Görev tamamlandı."))
                     : (turn.TaskCompleted && !string.IsNullOrWhiteSpace(turn.CompletionSummary)
@@ -2301,6 +2337,7 @@ public sealed class AgentOrchestrator : IDisposable
         - On multi-item tasks (e.g., reading several emails/pages then writing a report), ALWAYS pass a concise progress_note in execute_desktop_actions capturing the key facts you already extracted so your working memory stays 100% intact across turns!
         - SECTION COMPLETENESS RULE: On any multi-item page, form, checklist, wizard, or practice suite, BEFORE clicking a page-advance button ('Next', 'Save & Next', 'Continue', 'İleri', 'Sonraki'), scroll through the ENTIRE current view/section and complete every actionable unfinished item shown (check any visible progress bar/counter or 'To do' markers first). Only skip a genuinely non-GUI item (e.g. external code/DevTools-only task), record why in progress_note, and then advance.
         - LIVE STATUS RULE: Set a brief 3-6 word user-language description on the first action of each turn (e.g. 'Gmail açılıyor', 'Rapor dosyası güncelleniyor' in Turkish or matching the user's language) so the compact live step strip stays clear.
+        - GROUNDING & MULTI-TAB RULE: Never invent or guess text, numbers, or UI elements not visible in the screenshot or tool outputs; when switching or closing specific browser tabs, read exact TabItem names, [selected] states, and click=(x,y) coordinates from UIA CONTROLS first instead of clicking tabs blindly.
         - Use copy_latest_download when copying a freshly downloaded file to Desktop/Documents. Use regional zoom only for tiny illegible controls.
         Verify the requested state (exact file/folder name, field value, player state or game turn). Never toggle twice blindly. If one method fails, DO NOT give up or blame Windows—persistently try 2–3 distinct in-scope alternative methods before reporting a blocker. Wait locally for external changes. Escalate only after distinct physical failures. Stop at OS UAC/admin denial or user denial.
         Call mark_task_complete with a concise summary only after verifying the goal. Otherwise ask a question or report the specific blocker. No filler or promises. Save memory only on explicit request.
@@ -2541,7 +2578,7 @@ public sealed class AgentOrchestrator : IDisposable
             {
                 if (_uiaCache.Hwnd != hwnd || _uiaCache.Title != snap!.ActiveWindowTitle ||
                     Environment.TickCount64 - _uiaCache.At > 1800 || snap.ChangeRatioFromPrevious > 0.035)
-                    _uiaCache = (hwnd, snap!.ActiveWindowTitle, Environment.TickCount64, _uia.FormatForegroundTreeForPrompt(28, hwnd, snap));
+                    _uiaCache = (hwnd, snap!.ActiveWindowTitle, Environment.TickCount64, _uia.FormatForegroundTreeForPrompt(36, hwnd, snap));
 
                 if (!isChainedTurn || !string.Equals(_uiaCache.Tree, lastSentUiaTree, StringComparison.Ordinal))
                 {
@@ -2593,6 +2630,12 @@ public sealed class AgentOrchestrator : IDisposable
     public void Dispose()
     {
         try { StopAllAsync().GetAwaiter().GetResult(); } catch { }
+        try
+        {
+            _diagLogQueue.Writer.TryComplete();
+            _diagWriterTask.Wait(TimeSpan.FromMilliseconds(500));
+        }
+        catch { }
         // Running operations release their own tokens and semaphores on exit.
     }
 }

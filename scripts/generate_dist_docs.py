@@ -1,12 +1,12 @@
 import os
 
-dist_dir = os.path.join("dist", "CB Desktop Agent v1.2.4")
+dist_dir = os.path.join("dist", "CB Desktop Agent v1.2.5")
 os.makedirs(dist_dir, exist_ok=True)
 
 files = {
     "VERSION.txt": """CB Desktop Agent
-Version: 1.2.4
-Build Number: 1.2.4.20261228
+Version: 1.2.5
+Build Number: 1.2.5.20261228
 Build Date: 2026-12-28
 Target Platform: Windows 10 (19041+) & Windows 11 x64
 Runtime: .NET 10.0 (Self-Contained win-x64)
@@ -15,6 +15,15 @@ Developer: Cenk Barut
 
     "CHANGELOG.txt": """CB Desktop Agent — Changelog
 Developed by Cenk Barut
+
+[v1.2.5] — 2026-12-28
+Olay-Güdümlü Hafif Gözcü, Eylem Öncesi Bayat-Plan Koruması, Akıllı UIA & Canlı Sesli Test Düzeltmeleri:
+- Hafif olay-güdümlü ekran gözcüsü: Acting/Thinking modlarında 15 FPS boş JPEG/OCR yerine hafif pencere+başlık+dHash gözcüsü (ScreenEpoch) çalışır; arka plan CPU tüketimi %60-80 azalır.
+- Eylem öncesi bayat-plan koruması (Pre-Action Stale Guard): Model düşünürken aynı tarayıcı/editör penceresi içinde sayfa veya sekme değiştiyse eski plana ait tıklama yapılmadan önce iptal edilip taze ekranla yeniden planlanır (okunmamış sayaç değişimleri yanlış iptal tetiklemez).
+- Etkileşim-öncelikli & durum-farkında UIA: TabItem sekmeleri ([selected] etiketiyle) her zaman listenin başında görünür; CheckBox/ComboBox durum etiketleri ([checked]/[unchecked]/[expanded]/[collapsed]) eklenir, yinelenen kontroller tekilleştirilir ve limit 36'ya yükseltildi.
+- Asenkron diagnostics.log yazıcısı: Disk loglama sınırlı arka plan kanalından akarak görev yürütme hattını bloklamaz.
+- Canlı sesli test iyileştirmeleri: 'tıklama ona, boş ver. Geri gel. Aşağı in...' gibi negasyon+takip komutları artık takip emrini yutmadan eski görevi durdurup yenisini yürütür; 'Brave'de ne var?' / 'ChatGPT ne yazmış?' gibi salt okuma soruları hafif Q&A yolundan OK olarak yanıtlanır; düşük güvenli (<0.45) STT gürültüleri çalışan görevi bozmaz; YouTube yorum altındaki boş 'Yanıtla' kutusunu açma talebi (mesaj gönderimi olmadan) gereksiz onaya takılmaz (gerçek gönderim/paylaşımlar %100 onaylı kalır).
+- Yeni $0 / <20 ms yerel hızlı yollar: 'geri gel/dön' (Alt+Left), 'ileri git' (Alt+Right), 'sayfayı yenile' (F5), 'yeni sekme aç' (Ctrl+T), 'pencereyi sola/sağa yasla' (Win+Left/Right) + halüsinasyon önleyici grounding kuralı.
 
 [v1.2.4] — 2026-12-28
 Tepkime Süresi ve Gecikme Optimizasyonu (reasoning = medium %100 korunur):
