@@ -30,10 +30,10 @@ public sealed class TranscribeClient
     private readonly CostBudgetTracker _budget;
 
     private const string DomainPromptHint =
-        "Windows bilgisayar komutları: Chrome, YouTube, Chess.com, 2048, Not Defteri, Dosya Gezgini, " +
-        "New Game, Restart, Try Again, Play, Pause, Tam ekran, kendini kapat, asistanı kapat, onaylıyorum, " +
-        "dur, durdur, iptal, kapat, aç, tıkla, aşağı kaydır, yukarı kaydır, sesi yükselt, sesi kıs, " +
-        "beğen, yorum yapma, silme, hafıza, saniyede bir.";
+        "Windows bilgisayar komutları: Chrome, Brave, YouTube, Kanal D, Chess.com, Human Benchmark, Aim Trainer, " +
+        "Sequence Memory, Reaction Time, Typing Test, Click Speed, Color Match, Save score, Try again, Start, " +
+        "New Game, Restart, Play, Pause, Tam ekran, yeni sekme, geri gel, aşağı in, imleci çek, kendini kapat, " +
+        "onaylıyorum, dur, durdur, yeterli, iptal, kapat, aç, tıkla, sesi yükselt, sesi kıs, silme, hafıza.";
 
     public TranscribeClient(HttpClient http, AppSettings settings, DpapiSecretStore secrets, CostBudgetTracker budget)
     {
@@ -99,7 +99,7 @@ public sealed class TranscribeClient
         if (string.IsNullOrWhiteSpace(dynamicContextHints))
             return DomainPromptHint;
         var merged = $"{DomainPromptHint} Ekrandaki/hafızadaki isimler: {dynamicContextHints.Trim()}";
-        return merged.Length <= 460 ? merged : merged[..460];
+        return merged.Length <= 580 ? merged : merged[..580];
     }
 
     private async Task<(bool Success, string Text, string ModelUsed, int HttpCode, string? Error)> SendTranscribeRequestAsync(

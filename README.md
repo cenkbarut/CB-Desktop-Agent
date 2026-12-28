@@ -1,9 +1,18 @@
-# CB Desktop Agent v1.4.0
+# CB Desktop Agent v1.5.0
 
 **Developed by Cenk Barut**  
 Target Platform: Windows 10 (Build 19041+) & Windows 11 x64 (.NET 10 / WPF)
 
 Modern, multilingual, economical, adaptive Windows AI Computer Use Agent powered by your own OpenAI API key (BYOK), with **text-only animated streaming responses** (AI voice output / TTS permanently disabled).
+
+## What's New in v1.5.0
+
+- **Smooth, Tab-Preserving Browser Research Engine (`navigate_url` & Clean UIA Tab Strip, Q1):** Adds a dedicated zero-race `navigate_url(url, new_tab)` action using atomic clipboard Omnibox pasting (strictly blocking `javascript:`, `data:`, `file:`, `shell:` schemes), filters `EnumerateBrowserTabs` strictly to the top browser tab strip (excluding in-page DOM tabs like `"İngilizce"`, `"Türkçe"`, `"Desktop"`, `"Mobile"`), adds exact 1-based `browser_tabs(mode="switch", tab_index=N)`, preserves user tabs via `new_tab=true` during web research, and enforces a 12/18-step web-search budget guard so dead-end searches pause cleanly instead of looping for 90 steps.
+- **Zero-Gap Temporal Sequence & Double-Count Lock (`click_sequence_before_watch`, Q2):** Executes the previous level's answer clicks locally (`75 ms`/click) and transitions with `0 ms` cloud gap straight into recording the next level's flashes; adds spatial+timing fade-out lock (`ShouldRecordTemporalFlashEvent`) so white→gray tile decay never double-counts a single flash as two events.
+- **Local High-Speed Burst Clicker & Stroop/Visual-Reasoning Guard (`rapid_click`, Q3):** Adds `rapid_click` (`~45–50 CPS` local `$0` burst clicking with instant stop on User Takeover, window switch, or results-screen transition), preserves `reasoning.effort = "medium"` on Stroop/Color Match, Verbal Memory, quiz, and survey pages (and whenever actions repeat), and trims routine Step 2+ capture latency via `960 px` routine scaling and smart `2600 ms` UIA cache TTL.
+- **Explicit User Obedience & `$0` Cursor-Aside Move (Q4):** Explicit user requests to move the cursor aside (`"İmreci çek bakayım bir, boş yere"`, `"İmleci boş bir yere götür sadece"`, `"Fareyi kenara çek"`) are honored in `<10 ms` at `$0` via `move(empty_margin)` instead of being refused by generic efficiency rules; YouTube volume adjustments use native `ArrowDown`/`ArrowUp` directly.
+- **Instant `$0` Stops, Polite Turkish Fast-Paths & Mid-Task Status ParallelChat (Q5):** Catches emphatic natural Turkish stops (`"Tamam, yeterli diyorum. Yeterli, yapmana gerek yok."`, `"Neyse dur bekle."`, `"Neyse dur dur dur..."`) in `<1 ms` at `$0`; adds `<5 ms` / `$0` fast-paths for `"Bir de bir yeni sekme açar mısın?"`, `"Bir videuyu durdur"`, `"Bir aşağı in bakayım"`, `"Bi yukarı çık"`, and Turkish `'İ'`-initial commands; routes mid-task check-ins (`"Bulamadın mı?"`, `"Bitti mi?"`, `"Ne durumdasın?"`) to instant `ParallelChat` without interrupting active work; routes pure read-only/capability/opinion questions directly to lightweight chat (`0` Decisions calls).
+- **Live UIA-Aware Dynamic STT Hints (Q6):** Extracts visible foreground button and tab labels locally at `$0` into the `gpt-transcribe` domain hint prompt, reducing real-world voice mishearings (e.g., `"Save score"`, `"Try again"`, `"Aim Trainer"`, `"Sequence Memory"`, `"Click Speed"`, `"Kanal D"`).
 
 ## What's New in v1.4.0
 

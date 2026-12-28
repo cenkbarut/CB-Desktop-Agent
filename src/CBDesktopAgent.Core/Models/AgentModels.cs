@@ -58,8 +58,20 @@ public sealed class DesktopAction
     [JsonPropertyName("timeout_ms")]
     public int? TimeoutMs { get; set; }
 
+    [JsonPropertyName("duration_ms")]
+    public int? DurationMs { get; set; }
+
     [JsonPropertyName("interval_ms")]
     public int? IntervalMs { get; set; }
+
+    [JsonPropertyName("url")]
+    public string? Url { get; set; }
+
+    [JsonPropertyName("new_tab")]
+    public bool? NewTab { get; set; }
+
+    [JsonPropertyName("tab_index")]
+    public int? TabIndex { get; set; }
 
     [JsonPropertyName("width")]
     public int? Width { get; set; }

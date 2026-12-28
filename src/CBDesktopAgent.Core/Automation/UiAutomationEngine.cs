@@ -670,8 +670,17 @@ public sealed class UiAutomationEngine
         return width > 0 && height > 0;
     }
 
+    internal static bool IsTopBrowserTabStripRect(int tabTop, int tabHeight, int windowTop)
+    {
+        int relTop = tabTop - windowTop;
+        // Real browser tab strip sits at the very top of the browser window (0..78px across 100%-200% DPI),
+        // strictly ABOVE the address bar & webpage DOM content (excludes in-page "İngilizce"/"Türkçe"/"Desktop"/"Mobile" tabs!).
+        return relTop >= -8 && relTop <= 86 && tabHeight >= 10 && tabHeight <= 68;
+    }
+
     /// <summary>
-    /// Enumerates ALL visible browser tabs (TabItem) in the target browser window via UIA,
+    /// Enumerates ALL visible TOP-STRIP browser tabs (TabItem) in the target browser window via UIA,
+    /// filtering out in-page web tabs (e.g. Google Translate "İngilizce"/"Türkçe", preview "Desktop"/"Mobile"),
     /// including each tab's selection state, exact center, and optional child Close ('Kapat'/'Close') button.
     /// Ordered left-to-right by screen X so closing right-to-left never shifts remaining tab coordinates!
     /// </summary>
@@ -683,6 +692,7 @@ public sealed class UiAutomationEngine
         {
             var root = AutomationElement.FromHandle(hwnd);
             if (root == null) return tabs;
+            bool hasWinBounds = TryGetWindowBounds(hwnd, out _, out int winTop, out _, out _);
 
             var tabCond = new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.TabItem);
             var rawTabs = root.FindAll(TreeScope.Descendants, tabCond);
@@ -696,6 +706,8 @@ public sealed class UiAutomationEngine
                     var cur = el.Current;
                     var rect = cur.BoundingRectangle;
                     if (rect.IsEmpty || rect.Width < 12 || rect.Height < 10 || cur.IsOffscreen) continue;
+                    if (hasWinBounds && !IsTopBrowserTabStripRect((int)rect.Top, (int)rect.Height, winTop))
+                        continue;
                     var name = (cur.Name ?? string.Empty).Trim();
                     if (name.Length == 0) continue;
 
@@ -749,11 +761,15 @@ public sealed class UiAutomationEngine
         {
             var root = AutomationElement.FromHandle(hwnd);
             if (root == null) return false;
+            bool hasWinBounds = TryGetWindowBounds(hwnd, out _, out int winTop, out _, out _);
             var tabCond = new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.TabItem);
             foreach (AutomationElement el in root.FindAll(TreeScope.Descendants, tabCond))
             {
                 try
                 {
+                    var rect = el.Current.BoundingRectangle;
+                    if (hasWinBounds && !rect.IsEmpty && !IsTopBrowserTabStripRect((int)rect.Top, (int)rect.Height, winTop))
+                        continue;
                     var name = (el.Current.Name ?? string.Empty).Trim();
                     if (name.Length == 0 || el.Current.IsOffscreen) continue;
                     if (!DoesBrowserTabMatchQuery(name, query)) continue;

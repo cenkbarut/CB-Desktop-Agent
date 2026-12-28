@@ -13,6 +13,17 @@ namespace CBDesktopAgent.Core.OpenAI;
 
 public sealed record ToolCallOutputItem(string CallId, string Output, bool Native = false);
 
+public sealed record TemporalCaptureRequest(
+    int X,
+    int Y,
+    int W,
+    int H,
+    int DurationMs,
+    int MaxFrames,
+    int? ClickFirstX,
+    int? ClickFirstY,
+    List<(int X, int Y)>? ClickSequenceBeforeWatch = null);
+
 public sealed class ResponsesTurnResult
 {
     public bool Success { get; init; }
@@ -26,7 +37,7 @@ public sealed class ResponsesTurnResult
     public bool RequestEscalationToTerra { get; init; }
     public string? EscalationReason { get; init; }
     public (int X, int Y, int W, int H)? RequestedCropRegion { get; init; }
-    public (int X, int Y, int W, int H, int DurationMs, int MaxFrames, int? ClickFirstX, int? ClickFirstY)? RequestedTemporalCapture { get; init; }
+    public TemporalCaptureRequest? RequestedTemporalCapture { get; init; }
     public List<(string Topic, string Content, string Keywords)> MemorySaves { get; init; } = new();
     public string? ProgressNote { get; init; }
     public UsageRecord? Usage { get; init; }
@@ -301,7 +312,7 @@ public sealed class ResponsesClient
                 string? escalationReason = null;
                 string? progressNote = null;
                 (int X, int Y, int W, int H)? cropReq = null;
-                (int X, int Y, int W, int H, int DurationMs, int MaxFrames, int? ClickFirstX, int? ClickFirstY)? temporalReq = null;
+                TemporalCaptureRequest? temporalReq = null;
                 string responseId = string.Empty;
                 UsageRecord? usageRecord = null;
 
@@ -523,6 +534,27 @@ public sealed class ResponsesClient
         int maxActionsPerTurn,
         ref (int X, int Y, int W, int H, int DurationMs, int MaxFrames, int? ClickFirstX, int? ClickFirstY)? temporalReq)
     {
+        TemporalCaptureRequest? parsedTemp = null;
+        ParseCompletedOutputItem(item, screenshot, actions, toolCallIds, memorySaves,
+            ref taskCompleted, ref escalateToTerra, ref escalationReason, ref cropReq, ref progressNote, maxActionsPerTurn, ref parsedTemp);
+        if (parsedTemp != null)
+            temporalReq = (parsedTemp.X, parsedTemp.Y, parsedTemp.W, parsedTemp.H, parsedTemp.DurationMs, parsedTemp.MaxFrames, parsedTemp.ClickFirstX, parsedTemp.ClickFirstY);
+    }
+
+    internal static void ParseCompletedOutputItem(
+        JsonNode item,
+        ScreenSnapshot? screenshot,
+        List<DesktopAction> actions,
+        List<string> toolCallIds,
+        List<(string Topic, string Content, string Keywords)> memorySaves,
+        ref bool taskCompleted,
+        ref bool escalateToTerra,
+        ref string? escalationReason,
+        ref (int X, int Y, int W, int H)? cropReq,
+        ref string? progressNote,
+        int maxActionsPerTurn,
+        ref TemporalCaptureRequest? temporalReq)
+    {
         var itemType = item["type"]?.GetValue<string>() ?? string.Empty;
         var callId = item["call_id"]?.GetValue<string>();
 
@@ -577,7 +609,7 @@ public sealed class ResponsesClient
                         }
                         NormalizeActionFields(a);
                         // UIA and keyboard actions must never inherit incidental visual coordinates.
-                        if (a.Type is not ("click" or "double_click" or "right_click" or "middle_click" or "move" or "drag" or "scroll" or
+                        if (a.Type is not ("click" or "double_click" or "right_click" or "middle_click" or "rapid_click" or "move" or "drag" or "scroll" or
                             "continuous_scroll" or "window_move" or "window_resize" or "watch_and_click_change"))
                             a.X = a.Y = null;
                         if (string.IsNullOrWhiteSpace(a.TargetAutomationId)) a.TargetAutomationId = null;
@@ -649,7 +681,22 @@ public sealed class ResponsesClient
                     cfx = null;
                     cfy = null;
                 }
-                temporalReq = (x, y, w, h, dur, maxF, cfx, cfy);
+                List<(int X, int Y)>? clickSeq = null;
+                if (args["click_sequence_before_watch"] is JsonArray seqArr && seqArr.Count > 0)
+                {
+                    clickSeq = new List<(int X, int Y)>();
+                    foreach (var pt in seqArr)
+                    {
+                        if (pt == null) continue;
+                        int? px = ReadRoundedNullableInt(pt["x"]);
+                        int? py = ReadRoundedNullableInt(pt["y"]);
+                        if (px is > 0 && py is > 0)
+                            clickSeq.Add((px.Value, py.Value));
+                        if (clickSeq.Count >= 16) break;
+                    }
+                    if (clickSeq.Count == 0) clickSeq = null;
+                }
+                temporalReq = new TemporalCaptureRequest(x, y, w, h, dur, maxF, cfx, cfy, clickSeq);
             }
             else if (fnName == "escalate_to_terra")
             {
@@ -828,6 +875,10 @@ public sealed class ResponsesClient
             a.ClickFirstY = null;
         }
 
+        // Normalize text -> url fallback for navigate_url
+        if (a.Type == "navigate_url" && string.IsNullOrWhiteSpace(a.Url))
+            a.Url = (a.AppOrPath ?? a.Text)?.Trim();
+
         // Normalize set_volume from text ("50%") if delta_y omitted
         if (a.Type == "set_volume" && !a.DeltaY.HasValue && !string.IsNullOrWhiteSpace(a.Text))
         {
@@ -839,12 +890,13 @@ public sealed class ResponsesClient
 
     internal static bool ValidAction(DesktopAction a) => a.Type switch
     {
-        "click" or "double_click" or "right_click" or "middle_click" or "move" => a.X >= 0 && a.Y >= 0,
+        "click" or "double_click" or "right_click" or "middle_click" or "rapid_click" or "move" => a.X >= 0 && a.Y >= 0,
         "drag" => a.X >= 0 && a.Y >= 0 && a.EndX >= 0 && a.EndY >= 0,
         "ui_invoke" or "ui_set_value" => (!string.IsNullOrWhiteSpace(a.TargetName) ||
             !string.IsNullOrWhiteSpace(a.TargetAutomationId)) && (a.Type != "ui_set_value" || a.Text != null),
         "focus_window" or "close_all_windows" => !string.IsNullOrWhiteSpace(a.TargetName),
         "browser_tabs" => true,
+        "navigate_url" => !string.IsNullOrWhiteSpace(a.Url) || !string.IsNullOrWhiteSpace(a.AppOrPath) || !string.IsNullOrWhiteSpace(a.Text),
         "type_text" => !string.IsNullOrEmpty(a.Text),
         "hotkey" => a.Keys is { Count: > 0 and <= 5 } && a.Keys.All(k => Automation.NativeInputEngine.TryMapVirtualKey(k, out _)),
         "open_app" => !string.IsNullOrWhiteSpace(a.AppOrPath),
@@ -898,9 +950,9 @@ public sealed class ResponsesClient
                                 {
                                     ["type"] = "string",
                                     ["enum"] = new JsonArray(
-                                        "ui_invoke", "ui_set_value", "click", "double_click", "right_click", "middle_click",
+                                        "ui_invoke", "ui_set_value", "click", "double_click", "right_click", "middle_click", "rapid_click",
                                         "move", "drag", "scroll", "continuous_scroll", "type_text", "hotkey", "select_all",
-                                        "copy", "paste", "delete_selection", "open_app", "copy_latest_download",
+                                        "copy", "paste", "delete_selection", "open_app", "navigate_url", "copy_latest_download",
                                         "list_directory", "read_text_file", "write_text_file", "read_clipboard",
                                         "focus_window", "browser_tabs", "maximize_window", "window_move", "window_resize",
                                         "close_window", "close_all_windows", "wait", "wait_for_screen_change",
@@ -932,6 +984,10 @@ public sealed class ResponsesClient
                                 ["wait_transitions"] = new JsonObject { ["type"] = "integer", ["description"] = "For watch_and_click_change mode='fixed': number of color/state transitions to wait for after click_first (default 1; Reaction Time blue->red settles automatically before watching red->green)." },
                                 ["keep_tabs"] = new JsonObject { ["type"] = "array", ["items"] = new JsonObject { ["type"] = "string" }, ["description"] = "For browser_tabs mode='keep_only': list of tab title keywords to KEEP (e.g. ['Daha 17', 'Kanal D']); surgically closes all other tabs ONLY after verifying every keep target exists!" },
                                 ["target_tabs"] = new JsonObject { ["type"] = "array", ["items"] = new JsonObject { ["type"] = "string" }, ["description"] = "For browser_tabs mode='close_matching': list of tab title keywords to close." },
+                                ["tab_index"] = new JsonObject { ["type"] = "integer", ["description"] = "For browser_tabs mode='switch': exact 1-based tab number from OPEN_TABS list (e.g. 5) so similar titles never collide!" },
+                                ["url"] = new JsonObject { ["type"] = "string", ["description"] = "For navigate_url: direct URL (https://...) OR plain search query (automatically opens Google search cleanly without Omnibox race conditions!)." },
+                                ["new_tab"] = new JsonObject { ["type"] = "boolean", ["description"] = "For navigate_url: set true when searching/opening a new site so the user's current content tab is NEVER overwritten!" },
+                                ["duration_ms"] = new JsonObject { ["type"] = "integer", ["description"] = "For rapid_click: local burst-click duration in ms (200..10000, e.g. 5200 for 5-second Click Speed CPS test; ~45-50 CPS at $0 cost)." },
                                 ["find_text"] = new JsonObject { ["type"] = "string", ["description"] = "Exact substring to replace when write_text_file mode='replace'." },
                                 ["start_line"] = new JsonObject { ["type"] = "integer", ["description"] = "1-based start line for read_text_file." },
                                 ["max_lines"] = new JsonObject { ["type"] = "integer", ["description"] = "Max lines to read for read_text_file (default 140)." },
@@ -984,7 +1040,22 @@ public sealed class ResponsesClient
                     ["duration_ms"] = new JsonObject { ["type"] = "integer", ["description"] = "Watch duration in ms (600..8000, default 3500)." },
                     ["max_frames"] = new JsonObject { ["type"] = "integer", ["description"] = "Max distinct flash/change key frames to record (2..9, default 6)." },
                     ["click_first_x"] = new JsonObject { ["type"] = "integer", ["description"] = "Optional screenshot X (>0) to click immediately before starting recording (e.g. Start button). OMIT completely if no pre-click is needed — NEVER pass 0." },
-                    ["click_first_y"] = new JsonObject { ["type"] = "integer", ["description"] = "Optional screenshot Y (>0) to click immediately before starting recording. OMIT completely if no pre-click is needed — NEVER pass 0." }
+                    ["click_first_y"] = new JsonObject { ["type"] = "integer", ["description"] = "Optional screenshot Y (>0) to click immediately before starting recording. OMIT completely if no pre-click is needed — NEVER pass 0." },
+                    ["click_sequence_before_watch"] = new JsonObject
+                    {
+                        ["type"] = "array",
+                        ["description"] = "For multi-level sequence memory: click this ordered list of [{x,y}, ...] answer tiles locally (~75ms apart) and IMMEDIATELY start recording the next level's flashes with 0ms cloud gap!",
+                        ["items"] = new JsonObject
+                        {
+                            ["type"] = "object",
+                            ["properties"] = new JsonObject
+                            {
+                                ["x"] = new JsonObject { ["type"] = "integer" },
+                                ["y"] = new JsonObject { ["type"] = "integer" }
+                            },
+                            ["required"] = new JsonArray("x", "y")
+                        }
+                    }
                 },
                 ["required"] = new JsonArray("x", "y", "width", "height")
             }

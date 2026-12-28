@@ -339,23 +339,43 @@ public sealed class AgentOrchestrator : IDisposable
         await _realtime.ConnectAsync(BuildRealtimeInstructions()).ConfigureAwait(false);
     }
 
+    internal static List<string> ExtractSttHintsFromUiaTree(string? uiaTree, int maxItems = 6)
+    {
+        var list = new List<string>();
+        if (string.IsNullOrWhiteSpace(uiaTree)) return list;
+        foreach (Match m in Regex.Matches(uiaTree, @"\[(?:Button|TabItem|Hyperlink|MenuItem)\]\s+""([^""]{2,28})"""))
+        {
+            var label = m.Groups[1].Value.Trim();
+            label = Regex.Replace(label, @"\s*-\s*Bellek kullanımı.*$", "", RegexOptions.IgnoreCase).Trim();
+            if (label.Length is >= 2 and <= 28 && !list.Contains(label, StringComparer.OrdinalIgnoreCase))
+            {
+                list.Add(label);
+                if (list.Count >= maxItems) break;
+            }
+        }
+        return list;
+    }
+
     public string BuildDynamicSttHints()
     {
         var terms = new List<string> { "Cenk Barut" };
         try
         {
-            foreach (var m in _memory.GetAllMemories(6))
-            {
-                if (!string.IsNullOrWhiteSpace(m.Topic) && m.Topic.Length <= 32)
-                    terms.Add(m.Topic);
-            }
             if (_settings.ScreenTrackingEnabled && !string.IsNullOrWhiteSpace(_screen.LastExternalWindowTitle))
                 terms.Add(_screen.LastExternalWindowTitle.Length > 45 ? _screen.LastExternalWindowTitle[..45] : _screen.LastExternalWindowTitle);
 
+            foreach (var uiLabel in ExtractSttHintsFromUiaTree(_uiaCache.Tree, 6))
+                terms.Add(uiLabel);
+
+            foreach (var m in _memory.GetAllMemories(6))
+            {
+                if (!MemoryStore.IsLegacyPixelRecipe(m) && !string.IsNullOrWhiteSpace(m.Topic) && m.Topic.Length <= 32)
+                    terms.Add(m.Topic);
+            }
         }
         catch { }
 
-        return string.Join(", ", terms.Distinct(StringComparer.OrdinalIgnoreCase).Take(14));
+        return string.Join(", ", terms.Distinct(StringComparer.OrdinalIgnoreCase).Take(18));
     }
 
     internal void QueueSpeech(byte[] pcm, double duration)
@@ -715,19 +735,20 @@ public sealed class AgentOrchestrator : IDisposable
         var raw = (cmd ?? string.Empty).Trim();
         var lower = raw.ToLowerInvariant().TrimEnd('.', '!', '?');
 
-        // Pure stop phrases (including polite Turkish "Tamam, durur musun?" / "Durabilir misin?")
-        var normStop = System.Text.RegularExpressions.Regex.Replace(lower, @"[,;]+", " ");
+        // Pure stop phrases (including polite Turkish "Tamam, durur musun?", "Neyse dur bekle", "Tamam, yeterli diyorum. Yeterli, yapmana gerek yok.")
+        var normStop = System.Text.RegularExpressions.Regex.Replace(lower, @"[.,;!?]+", " ");
         normStop = System.Text.RegularExpressions.Regex.Replace(normStop, @"\s+", " ").Trim();
         if (normStop is "bunu bırak" or "bunu iptal et" or "dur" or "durdur" or "durur musun" or "durabilir misin" or "durdurur musun"
             or "görevi durdur" or "görevi durdurur musun" or "görevi bırak" or "işlemi durdur" or "işlemi durdurur musun"
             or "iptal" or "iptal et" or "görevi iptal et" or "yeter" or "yeter artık" or "yeterli" or "tam yeterli"
             or "bırak" or "vazgeç" or "vazgeçtim" or "kes" or "dur artık"
             or "tamam dur" or "tamam durur musun" or "tamam durabilir misin" or "tamam durdur" or "tamam bırak" or "tamam yeter"
+            or "tamam yeterli" or "tamam gerek yok" or "yeterli gerek yok" or "yapmana gerek yok"
             or "stop" or "please stop" or "cancel" or "abort" or "stop task" or "stop it" or "enough")
             return (true, null);
 
-        // Urgent repeated stop phrases ("Dur dur.", "Dur dur dur dur.", "Hayır, hayır, dur dur dur.", "Tamam dur bekle.") -> instant <1ms stop!
-        if (Regex.IsMatch(normStop, @"^(?:(?:tamam|tam|hayır|hayir|lütfen|kanka|abi|hadi)\s+){0,3}(?:dur|durdur|bekle|bırak|yeter|yeterli|iptal|vazgeç(?:tim)?|stop|cancel|abort)(?:\s+(?:dur|durdur|bekle|bırak|yeter|artık|lütfen|stop|cancel)){0,8}$"))
+        // Urgent repeated / emphatic multi-phrase stop ("Dur dur.", "Neyse dur bekle.", "Neyse dur dur dur, kendine dur dur.", "Tamam, yeterli diyorum. Yeterli, yapmana gerek yok.") -> instant <1ms $0 stop!
+        if (Regex.IsMatch(normStop, @"^(?:(?:tamam|tam|hayır|hayir|neyse|lütfen|kanka|abi|hadi|kendine|artık|diyorum|yapmana|gerek|yok|bunu)\s+){0,5}(?:dur|durdur|bekle|bırak|yeter|yeterli|iptal|vazgeç(?:tim)?|stop|cancel|abort)(?:\s+(?:dur|durdur|bekle|bırak|yeter|yeterli|artık|lütfen|kanka|diyorum|yapmana|gerek|yok|kendine|tamam|neyse|stop|cancel)){0,12}$"))
             return (true, null);
 
         // Compound stop + follow-up (e.g. "satranç görevini bırak ve kapat", "bunu iptal et sonra youtube aç", "dur dur, yukarı in")
@@ -1328,6 +1349,8 @@ public sealed class AgentOrchestrator : IDisposable
         bool lastBatchHadHardError = false;
         int consecutiveFailures = 0;
         int consecutiveNoEffect = 0;
+        int searchNavTurns = 0;
+        bool isWebSearchGoal = IsWebSearchOrFindGoal(originalGoal);
         int terraConsecutiveSuccesses = 0;
         int narrationNudgeCount = 0;
         int consecutiveToolFormatErrors = 0;
@@ -1455,12 +1478,20 @@ public sealed class AgentOrchestrator : IDisposable
                     catch { }
                 }
             }
+            if (!continuousLoop && ShouldPauseExcessiveWebSearch(continuousLoop, isWebSearchGoal, searchNavTurns))
+            {
+                history.Succeeded = false;
+                RecordInterruptedSummary($"İnternette {searchNavTurns} gezinme/arama adımı sonunda doğrudan çalışan hedef sayfa doğrulanamadığı için boşa döngü önlendi. Başka bir site veya doğrudan adres vermemi istersen söylemen yeterli.", emitToUi: true);
+                LogDiag($"[Guard] Web search loop guard paused task cleanly at step {step} (searchNavTurns={searchNavTurns}).");
+                return;
+            }
             string? precomputedOpenWindows = null;
             bool wantHighQualityCapture = consecutiveNoEffect > 0 || consecutiveFailures > 0;
+            int? routineMaxEdge = (!wantHighQualityCapture && step > 1 && (turboMode || continuousLoop)) ? 960 : null;
             if (!hasFreshSnapFromVerify || currentSnap == null)
             {
                 // Parallel Perception: capture screenshot and enumerate OPEN WINDOWS simultaneously!
-                var captureTask = _screen.CaptureNowAsync(includeOcr: false, ct: ct, highQuality: wantHighQualityCapture);
+                var captureTask = _screen.CaptureNowAsync(includeOcr: false, ct: ct, highQuality: wantHighQualityCapture, maxLongEdgeOverride: routineMaxEdge);
                 var openWinTask = Task.Run(() => _uia.FormatOpenWindowsForPrompt(10), ct);
                 await Task.WhenAll(captureTask, openWinTask).ConfigureAwait(false);
                 currentSnap = captureTask.Result;
@@ -1472,7 +1503,7 @@ public sealed class AgentOrchestrator : IDisposable
                     if (currentSnap.ActiveWindowHandle != IntPtr.Zero)
                     {
                         if (_uiaCache.Hwnd != currentSnap.ActiveWindowHandle || _uiaCache.Title != currentSnap.ActiveWindowTitle ||
-                            Environment.TickCount64 - _uiaCache.At > 1800 || currentSnap.ChangeRatioFromPrevious > 0.035)
+                            Environment.TickCount64 - _uiaCache.At > 2600 || currentSnap.ChangeRatioFromPrevious > 0.08)
                             _uiaCache = (currentSnap.ActiveWindowHandle, currentSnap.ActiveWindowTitle, Environment.TickCount64,
                                 _uia.FormatForegroundTreeForPrompt(36, currentSnap.ActiveWindowHandle, currentSnap));
                     }
@@ -1571,7 +1602,8 @@ public sealed class AgentOrchestrator : IDisposable
             bool resetNext = true;
             bool firstChunk = true;
 
-            string? effortOverride = ComputeStepReasoningEffortOverride(step, turboMode, consecutiveNoEffect, consecutiveFailures);
+            bool isReadingOrStroopTask = IsReadingOrVisualReasoningWindow(currentSnap.ActiveWindowTitle, originalGoal);
+            string? effortOverride = ComputeStepReasoningEffortOverride(step, turboMode, consecutiveNoEffect, consecutiveFailures, repeatedSignatureCount, isReadingOrStroopTask);
             int maxTurnActions = (turboMode || continuousLoop) ? 16 : 12;
             // Cost + Precision Sweet Spot: use fast economical "auto" (~750 image tokens, ~600ms faster) by default since
             // 1:1 UIA click=(x,y) already gives 0px precision; automatically boost to "high" ONLY on miss/obstacle/crop or low-UIA canvas apps!
@@ -1713,7 +1745,39 @@ public sealed class AgentOrchestrator : IDisposable
                 var roiRect = new System.Drawing.Rectangle(sLeft, sTop, roiW, roiH);
 
                 Func<Task>? preTrigger = null;
-                if (IsValidTemporalClickFirst(treq.ClickFirstX, treq.ClickFirstY))
+                if (treq.ClickSequenceBeforeWatch is { Count: > 0 } rawSeq)
+                {
+                    var mappedSeq = new List<(int X, int Y)>();
+                    bool hasWinRect = UiAutomationEngine.TryGetWindowBounds(currentSnap.ActiveWindowHandle, out int wl, out int wt, out int ww, out _);
+                    foreach (var pt in rawSeq)
+                    {
+                        if (!IsValidTemporalClickFirst(pt.X, pt.Y)) continue;
+                        var actPt = new DesktopAction { Type = "click", X = pt.X, Y = pt.Y, Description = "Temporal sequence answer click" };
+                        var (ptRisk, _, _) = _safety.EvaluateAction(actPt, currentSnap.ActiveWindowTitle, userCommand, currentSnap.ActiveProcessName);
+                        var (tx, ty) = _input.MapImageToScreen(pt.X, pt.Y, currentSnap, edgeTolerancePx: 16);
+                        bool hitsTab = hasWinRect && ComputerUseEngine.IsAccidentalBrowserTabStripClick(currentSnap.ActiveProcessName, tx, ty, wl, wt, ww, userCommand, null);
+                        if (ptRisk == ActionRiskLevel.SafeAuto && !hitsTab)
+                            mappedSeq.Add((tx, ty));
+                    }
+                    if (mappedSeq.Count > 0)
+                    {
+                        preTrigger = async () =>
+                        {
+                            using (ComputerUseEngine.EnterOverlayClickThrough())
+                            {
+                                for (int si = 0; si < mappedSeq.Count; si++)
+                                {
+                                    var (tx, ty) = mappedSeq[si];
+                                    await _input.ClickAsync(tx, ty, MouseSpeedMode.Instant, ct: ct, expectedWindow: currentSnap.ActiveWindowHandle, turbo: true).ConfigureAwait(false);
+                                    if (si + 1 < mappedSeq.Count)
+                                        await Task.Delay(75, ct).ConfigureAwait(false);
+                                }
+                            }
+                            LogDiag($"[Temporal] Pre-trigger sequence ({mappedSeq.Count} click(s)) executed before recording.");
+                        };
+                    }
+                }
+                else if (IsValidTemporalClickFirst(treq.ClickFirstX, treq.ClickFirstY))
                 {
                     var triggerAct = new DesktopAction { Type = "click", X = treq.ClickFirstX!.Value, Y = treq.ClickFirstY!.Value, Description = "Start temporal recording trigger" };
                     var (trigRisk, _, trigReason) = _safety.EvaluateAction(triggerAct, currentSnap.ActiveWindowTitle, userCommand, currentSnap.ActiveProcessName);
@@ -1973,7 +2037,7 @@ public sealed class AgentOrchestrator : IDisposable
                     AppendTaskNote($"S{step}: {batchResults[rIdx].Message}");
                 else if (actType == "read_text_file")
                     AppendTaskNote($"S{step}: Read '{turn.PlannedActions[rIdx].AppOrPath}' (lines {turn.PlannedActions[rIdx].StartLine ?? 1}+).");
-                else if (actType == "browser_tabs")
+                else if (actType == "browser_tabs" || actType == "navigate_url")
                     AppendTaskNote($"S{step}: {batchResults[rIdx].Message}");
                 else if (actType is "focus_window" or "open_app" or "close_window")
                 {
@@ -1981,6 +2045,22 @@ public sealed class AgentOrchestrator : IDisposable
                     if (newHwnd != IntPtr.Zero && !newProc.Equals("CBDesktopAgent", StringComparison.OrdinalIgnoreCase) &&
                         !IsBlockingWindowsShellFlyout(newProc, string.Empty))
                         lockedTaskHwnd = newHwnd;
+                }
+            }
+
+            if (isWebSearchGoal && !continuousLoop)
+            {
+                bool isSearchOrNavStep = turn.PlannedActions.Any(a =>
+                    a.Type is "navigate_url" or "browser_tabs" ||
+                    (a.Type == "hotkey" && a.Keys != null && a.Keys.Any(k => k.Equals("L", StringComparison.OrdinalIgnoreCase)) &&
+                     a.Keys.Any(k => k.Equals("Ctrl", StringComparison.OrdinalIgnoreCase) || k.Equals("Control", StringComparison.OrdinalIgnoreCase)))) ||
+                    (currentSnap.ActiveWindowTitle.Contains("Google", StringComparison.OrdinalIgnoreCase) &&
+                     turn.PlannedActions.All(a => a.Type is "click" or "scroll" or "wait" or "wait_for_screen_change" or "type_text" or "hotkey" or "select_all"));
+                if (isSearchOrNavStep)
+                {
+                    searchNavTurns++;
+                    if (searchNavTurns == 12 && obstacleNote == null)
+                        obstacleNote = "SEARCH_BUDGET_WARNING: You already ran 12 web searches/navigations without finishing. Immediately open ONE concrete working target URL via navigate_url(url=..., new_tab=true) OR stop and honestly report the best options found instead of looping more Google queries!";
                 }
             }
 
@@ -2445,7 +2525,8 @@ public sealed class AgentOrchestrator : IDisposable
         BACK vs CLOSE RULE: Inside YouTube or any website, 'videodan çık / geri çık / geri dön' means navigate BACK (Alt+Left or Back button)—NEVER close the tab (Ctrl+W)!
         DRAFT & CONTEXT CONTINUITY RULE: When LAST_ASSISTANT_DRAFT is provided below and the user says 'oraya yaz / bunu yaz / evet / aynen yaz / yapıştır', ALWAYS use that EXACT drafted text directly—NEVER claim you forgot or ask the user to repeat it! And if user said 'gönderme', ONLY paste/type into the box and NEVER press Enter or Send!
         FIRST-TRY SURGICAL CLICK PRECISION RULE: UIA CONTROLS listed below ALREADY have exact screenshot image coordinates click=(x,y) matching the attached image 1:1! When a target button/tab/link/menu/dropdown/email/slider appears in UIA CONTROLS, ALWAYS use its exact click=(x,y) (and include target_name) or ui_invoke on the VERY FIRST try—never guess rough coordinates and correct by trial-and-error!
-        PURPOSEFUL CURSOR RULE: NEVER move the mouse to empty/random areas or click blank space! Move the cursor ONLY directly onto the exact target button, control, link, input, or an in-path obstacle close button (X / Kapat / Skip / Sessize al). Once a keyboard-driven game or editor is focused, keep the mouse completely still and use pure keyboard actions!
+        PURPOSEFUL CURSOR RULE: Do NOT move the mouse aimlessly to empty areas on your own; move directly onto the exact target button, control, link, input, or in-path obstacle close button. HOWEVER, if the user EXPLICITLY asks to move the cursor away/aside/to an empty area ('imleci çek', 'boş yere götür', 'yazıyı okuyamıyorum'), ALWAYS obey immediately on Step 1 using move(x, y)! Once a keyboard-driven game or editor is focused, keep the mouse still and use keyboard actions.
+        YOUTUBE PLAYER VOLUME & CONTENT BUTTON RULE: On YouTube, to raise/lower video volume by 1 tick ('bir tık kıs/aç'), click the video area once (or focus player) and press ArrowDown / ArrowUp (exact 5% steps) — NEVER click the Mute speaker icon! On web test/app pages, click the main page's Start/Action button — NEVER click top-right header navbar links ('Tests', 'All Tests', 'Home') by mistake!
         Distinguish viewing, drafting and committing. Never send, post, like, extract, move, delete, overwrite, close other windows or search without that intent in the CURRENT goal. 'Çık / çıkar mısın / exit / leave' means back/close, NEVER 'Hedefe Ayıkla / Extract' unless explicitly commanded ('ayıkla / zipten çıkar / extract'). Clarify ambiguous risky targets once.
         Use execute_desktop_actions with surgical precision: click ONLY the exact target once (never spam redundant clicks). BATCH & WAIT HYGIENE RULE: Batch up to 12 smooth sequential actions visible on the SAME screen into ONE call (e.g. clicking & filling multiple visible inputs, ticking multiple checkboxes, typing + Enter, formatting) to minimize round-trips and latency! Do NOT append wait(...) after local typing, key presses, checkbox clicks, or scrolling—ONLY use wait when triggering a real network load, animation, or dialog transition!
         WINDOW SWITCHING & LOCAL FILE EFFICIENCY RULE:
@@ -2460,13 +2541,17 @@ public sealed class AgentOrchestrator : IDisposable
           * STRICT GOAL LOCK: Execute ONLY what CURRENT USER GOAL asks — NEVER stray to unrelated tabs, apps, sidebars, settings, or buttons outside the task!
           * PROACTIVE OBSTACLE CLEARING: Whenever a real in-path obstacle physically blocks the current goal (cookie banner, ad/promo modal, login nudge, popup dialog, Windows notification/calendar flyout, wrong tab/window on top), dismiss ONLY that obstacle directly (ESC, click its X/Kapat/Atla/Reddet button, focus_window, or browser_tabs) and immediately resume the exact goal!
           * LOOP ESCAPE: If an action fails or has zero effect, NEVER repeat the same failing step — immediately pivot to an alternative in-scope tool (browser_tabs, ui_invoke, keyboard shortcut, focus_window, scroll, or request_regional_zoom).
-        - DETERMINISTIC BROWSER TAB RULE:
-          * Whenever switching tabs, listing tabs, closing specific tabs, or keeping 1+ specific tabs ("X ve Y hariç hepsini kapat"), ALWAYS use browser_tabs(mode='list'|'switch'|'close_matching'|'keep_only', keep_tabs=[...], target_tabs=[...]) or middle_click on a tab!
+        - DETERMINISTIC BROWSER TAB & SMOOTH WEB RESEARCH RULE:
+          * To open a URL or run a Google web search, ALWAYS prefer navigate_url(url='https://... or search query', new_tab=true/false) instead of fragile Ctrl+L + type_text + Enter sequences!
+          * TAB PRESERVATION: When researching/searching for a new website, survey, or info, ALWAYS set new_tab=true (or reuse YOUR OWN search tab) — NEVER overwrite the user's existing video/document tab (e.g. YouTube, Kanal D, Docs)!
+          * Whenever switching tabs, listing tabs, closing specific tabs, or keeping 1+ specific tabs ("X ve Y hariç hepsini kapat"), ALWAYS use browser_tabs(mode='list'|'switch'|'close_matching'|'keep_only', tab_index=N, keep_tabs=[...], target_tabs=[...]) or middle_click on a tab! Use exact tab_index from OPEN_TABS when switching among similar titles.
           * NEVER use right-click 'Diğer sekmeleri kapat' / 'Close other tabs' when the user asks to keep 2 or more tabs — that context menu mathematically destroys every kept tab except one!
+          * RESEARCH DISCIPLINE: Do NOT loop 15+ fruitless Google searches; if 2-3 searches don't yield a direct interactive page, navigate directly to a known working site OR concisely report what you found!
         - LIVE VISION, REFLEX & KEYSTROKE RULE:
-          * For Aim Trainer / rapid spawning targets inside a region: ALWAYS call watch_and_click_change(x, y, width, height, mode='centroid', repeat_count=30, click_first_x=..., click_first_y=...) in ONE single call (it clicks Target #1 and chains all remaining targets locally at ~50-110ms at $0 cost, stopping cleanly on the results screen)! NEVER click 30 targets one-by-one from the cloud!
+          * For Aim Trainer / rapid spawning targets inside a region: ALWAYS call watch_and_click_change(x, y, width, height, mode='centroid', repeat_count=30, click_first_x=..., click_first_y=...) in ONE single call (clicks Target #1 and chains all remaining targets locally at ~40-110ms at $0 cost, stopping cleanly on results)! NEVER click 30 targets one-by-one from the cloud!
+          * For Click Speed / CPS / rapid repeated clicking on one spot: ALWAYS call rapid_click(x, y, duration_ms=5200, interval_ms=18) in ONE single call (~45-50 CPS locally at $0 cost, auto-stops on results screen)! NEVER send 12 slow cloud clicks!
           * For Reaction Time / color-flip wait: call watch_and_click_change(x, y, width, height, mode='fixed', repeat_count=1, click_first_x=..., click_first_y=...) — clicks Start and reacts on green in ~35-60ms!
-          * For Sequence Memory / fleeting flashes / disappearing Windows toasts or error pop-ups: call capture_temporal_events(x, y, width, height, duration_ms=..., max_frames=...) (pass click_first_x/y ONLY when clicking a Start button; OMIT click_first_x/y completely otherwise — NEVER pass 0!). All returned click=(x,y) coordinates are ALREADY in full screenshot 1:1 space; click them directly!
+          * For Sequence Memory / multi-level flashing tiles: Level 1 -> capture_temporal_events(roi, click_first_x/y=Start). Level 2+ -> ALWAYS pass click_sequence_before_watch=[{x,y}, ...] containing Level N's answer clicks inside capture_temporal_events so Level N completes and Level N+1's flashes record IMMEDIATELY with 0ms cloud gap! (OMIT click_first_x/y otherwise — NEVER pass 0!).
           * For typing tests, games, terminals, or web forms that block Ctrl+V paste: use type_text(mode='keystrokes').
         - Use copy_latest_download when copying a freshly downloaded file to Desktop/Documents. Use regional zoom only for tiny illegible controls.
         Verify the requested state (exact file/folder name, field value, player state or game turn). Never toggle twice blindly. If one method fails, DO NOT give up or blame Windows—persistently try 2–3 distinct in-scope alternative methods before reporting a blocker. Wait locally for external changes. Escalate only after distinct physical failures. Stop at OS UAC/admin denial or user denial.
@@ -2504,6 +2589,8 @@ public sealed class AgentOrchestrator : IDisposable
         return primary.Type switch
         {
             "open_app" => turkish ? $"{(pathName.Length > 0 ? pathName : "Uygulama")} açılıyor" : $"Opening {(pathName.Length > 0 ? pathName : "app")}",
+            "navigate_url" => turkish ? "Sayfa/arama açılıyor" : "Navigating in browser",
+            "rapid_click" => turkish ? "Hızlı seri tıklama yürütülüyor" : "Running local rapid clicks",
             "focus_window" => turkish ? $"{(tName.Length > 0 ? tName : "Pencere")} odaklanıyor" : $"Switching to {(tName.Length > 0 ? tName : "window")}",
             "browser_tabs" => primary.Mode switch
             {
@@ -2546,8 +2633,30 @@ public sealed class AgentOrchestrator : IDisposable
     internal static bool ShouldCompactResponseChain(int step, int stepsSinceCompaction, int compactEvery, long lastTurnInputTokens, bool hasPrevResponseId)
         => step > 1 && hasPrevResponseId && (stepsSinceCompaction >= compactEvery || lastTurnInputTokens >= 18_000);
 
-    internal static string? ComputeStepReasoningEffortOverride(int step, bool turboMode, int consecutiveNoEffect, int consecutiveFailures = 0)
-        => (step > 1 && turboMode && consecutiveNoEffect == 0 && consecutiveFailures == 0) ? "low" : null;
+    internal static string? ComputeStepReasoningEffortOverride(
+        int step,
+        bool turboMode,
+        int consecutiveNoEffect,
+        int consecutiveFailures = 0,
+        int repeatedSignatureCount = 0,
+        bool isReadingOrVisualReasoning = false)
+        => (step > 1 && turboMode && !isReadingOrVisualReasoning && consecutiveNoEffect == 0 && consecutiveFailures == 0 && repeatedSignatureCount == 0) ? "low" : null;
+
+    internal static bool IsReadingOrVisualReasoningWindow(string? windowTitle, string? goal)
+    {
+        var combined = $"{windowTitle} {goal}";
+        return Regex.IsMatch(combined, @"(?i)\b(color\s*match|stroop|verbal\s*memory|number\s*memory|chimp\s*test|quiz|anket|survey|form)\b");
+    }
+
+    internal static bool IsWebSearchOrFindGoal(string? goal)
+    {
+        if (string.IsNullOrWhiteSpace(goal)) return false;
+        return Regex.IsMatch(goal, @"(?i)\b(bul\w*|araştır\w*|arat\w*|internetten|anket\s+form\w*|form\s+sitesi|site\s+bul|find\s+a|search\s+for)\b") &&
+               !Regex.IsMatch(goal, @"(?i)\b(tüm\s+test\w*|bütün\s+test\w*|hepsini\s+yap|dur\s+diyene\s+kadar|all\s+challenges)\b");
+    }
+
+    internal static bool ShouldPauseExcessiveWebSearch(bool continuousLoop, bool isWebSearchGoal, int searchNavTurns)
+        => !continuousLoop && isWebSearchGoal && searchNavTurns >= 18;
 
     internal static bool IsValidTemporalClickFirst(int? x, int? y)
         => x.HasValue && y.HasValue && x.Value > 0 && y.Value > 0;

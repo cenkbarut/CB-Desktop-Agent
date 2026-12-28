@@ -53,7 +53,15 @@ public sealed class AdaptiveModelRouter
     }
 
     private static readonly Regex ReadOnlyScreenQuestionRegex = new(
-        @"(?i)\b(ne\s+var|neler\s+var|ne\s+yazmış|ne\s+yazıyor|ne\s+diyor|kim\s+yazmış|hangi\s+sekmeler|kaç\s+tane|ne\s+yorumlar(?:\s+gelmiş)?|yorumlarda\s+ne\s+var|ekranda\s+ne|what\s+is\s+on|what\s+did\s+\w+\s+write|what\s+does\s+it\s+say|what\s+comments?)\b",
+        @"(?i)\b(ne\s+var|neler\s+var|ne\s+yazmış|ne\s+yazıyor|ne\s+diyor|kim\s+yazmış|hangi\s+sekmeler|hangi\s+tarayıcı\w*|hangi\s+sekmedeyiz|hangi\s+sayfadayız|hangi\s+uygulama\w*|kaç\s+tane|ne\s+yorumlar(?:\s+gelmiş)?|yorumlarda\s+ne\s+var|ekranda\s+ne|what\s+is\s+on|what\s+did\s+\w+\s+write|what\s+does\s+it\s+say|what\s+comments?)\b",
+        RegexOptions.Compiled);
+
+    private static readonly Regex PureCapabilityOrOpinionQuestionRegex = new(
+        @"(?i)(?:\b[a-zçğıöşü]{2,}(?:abiliyor|ebiliyor)\s+muyuz\b|\b(?:hızlı|güzel|iyi|doğru|yavaş)\s+mı\s+\w+\s+sence\b|\b(?:niye|neden)\b.*\balgılanıyor\b)",
+        RegexOptions.Compiled);
+
+    private static readonly Regex MidTaskStatusQuestionRegex = new(
+        @"(?i)^(?:(?:hâlâ|hala|ee|e|kanka)\s+)?(?:bulamadın\s*mı|bulamadım\s*mı|bitti\s*mi|oldu\s*mu|yaptın\s*mı|neredesin|ne\s+durumdasın|ne\s+yapıyorsun|niye\s+yapamıyorsun|did\s+you\s+find|are\s+you\s+done|what\s+are\s+you\s+doing)\b",
         RegexOptions.Compiled);
 
     private static readonly Regex ExplicitImperativeActionRegex = new(
@@ -130,6 +138,9 @@ public sealed class AdaptiveModelRouter
     {
         if (string.IsNullOrWhiteSpace(text)) return false;
         var trimmed = text.Trim();
+        if (PureCapabilityOrOpinionQuestionRegex.IsMatch(trimmed) &&
+            !Regex.IsMatch(trimmed, @"(?i)\b(tıklar\s*mısın|açar\s*mısın|kapat(?:ır\s*mısın)?|yapar\s*mısın|başla\w*|doldur\s*$|tıkla\s*$)\b"))
+            return true;
         if (!ReadOnlyScreenQuestionRegex.IsMatch(trimmed)) return false;
         if (ExplicitImperativeActionRegex.IsMatch(trimmed)) return false;
         return true;
@@ -180,9 +191,10 @@ public sealed class AdaptiveModelRouter
         if (InstantMidTaskSwitchRegex.IsMatch(lower))
             return (MidTaskSpeechAction.ReplaceNewTask, "Immediate mid-task exit/switch command detected -> replacing active task.");
 
-        // 2. Instant <1ms fast-check for unmistakable parallel chat/questions (never interrupts desktop task!)
-        if (ChatOnlyIndicators.IsMatch(lower) && !RoutineDesktopIndicators.IsMatch(lower) && !LiveWebLookupIndicators.IsMatch(lower))
-            return (MidTaskSpeechAction.ParallelChat, "Unmistakable parallel chat/question while task runs.");
+        // 2. Instant <1ms fast-check for unmistakable parallel chat / live status questions (never swallowed into SteerActiveTask!)
+        if (MidTaskStatusQuestionRegex.IsMatch(lower) ||
+            (ChatOnlyIndicators.IsMatch(lower) && !RoutineDesktopIndicators.IsMatch(lower) && !LiveWebLookupIndicators.IsMatch(lower)))
+            return (MidTaskSpeechAction.ParallelChat, "Unmistakable parallel chat/status question while task runs.");
 
         // 3. Use Decisions API (~200ms, $0.00003) with full recent conversation + dedicated noise predicate!
         var evidence =

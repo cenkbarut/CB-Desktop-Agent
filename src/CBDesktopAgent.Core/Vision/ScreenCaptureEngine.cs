@@ -222,7 +222,7 @@ public sealed class ScreenCaptureEngine : IDisposable
         return (InterpolationMode.Bilinear, SmoothingMode.HighSpeed, PixelOffsetMode.HighSpeed, Math.Clamp(configuredQuality - 4, 65, 85));
     }
 
-    public async Task<ScreenSnapshot?> CaptureNowAsync(bool includeOcr = true, CancellationToken ct = default, bool highQuality = false)
+    public async Task<ScreenSnapshot?> CaptureNowAsync(bool includeOcr = true, CancellationToken ct = default, bool highQuality = false, int? maxLongEdgeOverride = null)
     {
         if (!_settings.ScreenTrackingEnabled || new Security.ElevationService().IsSecureDesktopActive()) return null;
         var sw = Stopwatch.StartNew();
@@ -239,7 +239,8 @@ public sealed class ScreenCaptureEngine : IDisposable
         var (hash, diffRatio, thumb) = ComputeHashAndDiff(rawBmp);
 
         // Downscale proportionally if larger than MaxImageLongEdge while preserving crisp text readability
-        int maxEdge = Math.Clamp(_settings.MaxImageLongEdge, 800, 2560);
+        int configuredMaxEdge = maxLongEdgeOverride.HasValue ? Math.Min(_settings.MaxImageLongEdge, maxLongEdgeOverride.Value) : _settings.MaxImageLongEdge;
+        int maxEdge = Math.Clamp(configuredMaxEdge, 800, 2560);
         int outW = rawBmp.Width;
         int outH = rawBmp.Height;
         if (Math.Max(outW, outH) > maxEdge)
@@ -716,6 +717,27 @@ public sealed class ScreenCaptureEngine : IDisposable
     }
 
     /// <summary>
+    /// Spatial stability lock for temporal flash detection:
+    /// - From dark baseline (!inActiveFlash): always records a new flash (supports the SAME tile flashing twice with a dark gap!).
+    /// - While a tile is already lit (inActiveFlash): NEVER double-counts a single tile's white->gray fade-out!
+    ///   Only records a new consecutive event if the dominant cluster jumped to a DIFFERENT tile (>=45px away) after >=180ms.
+    /// </summary>
+    internal static bool ShouldRecordTemporalFlashEvent(
+        bool inActiveFlash,
+        int newCenterX,
+        int newCenterY,
+        int lastCenterX,
+        int lastCenterY,
+        long elapsedMs,
+        long lastEventMs)
+    {
+        if (!inActiveFlash) return true;
+        if (lastCenterX < 0 || lastCenterY < 0) return true;
+        if ((elapsedMs - lastEventMs) < 180) return false;
+        return double.Hypot(newCenterX - lastCenterX, newCenterY - lastCenterY) >= 45.0;
+    }
+
+    /// <summary>
     /// Watches a screen ROI locally at ~18-20 FPS ($0 API cost, ~3-6% CPU on laptops) for durationMs,
     /// capturing ONLY distinct visual-change key frames (e.g. flashing memory tiles, fleeting Windows toast/error pop-ups)
     /// into ONE numbered Storyboard image + exact chronological click=(x,y) coordinate list!
@@ -749,7 +771,9 @@ public sealed class ScreenCaptureEngine : IDisposable
             if (triggerActionBeforeWatch != null)
             {
                 await triggerActionBeforeWatch().ConfigureAwait(false);
-                await Task.Delay(75, ct).ConfigureAwait(false);
+                // Wait 240ms so Start->grid fade-in OR Level N completion flash settles cleanly before anchoring baseline
+                // (still well ahead of Level N+1's ~450ms first tile flash!)
+                await Task.Delay(240, ct).ConfigureAwait(false);
 
                 var (postHwnd, postTitle, _) = GetActiveWindowInfo();
                 if ((initialHwnd != IntPtr.Zero && postHwnd != initialHwnd) ||
@@ -760,16 +784,12 @@ public sealed class ScreenCaptureEngine : IDisposable
                 }
                 else
                 {
-                    // Re-anchor baseline right after trigger click settles (e.g., Start button disappears -> empty 3x3 grid)
+                    // Re-anchor baseline right after trigger/sequence settles to the clean empty grid!
                     using var postTrigger = CaptureRoiBitmap(roiScreenBounds);
                     if (postTrigger != null)
                     {
-                        var triggerDiff = AnalyzeBitmapPixelDiff(baseline, postTrigger, pixelDeltaThreshold: 26, sampleStep: 4);
-                        if (triggerDiff.Changed && triggerDiff.DiffRatio > 0.04)
-                        {
-                            baseline.Dispose();
-                            baseline = (Bitmap)postTrigger.Clone();
-                        }
+                        baseline.Dispose();
+                        baseline = (Bitmap)postTrigger.Clone();
                     }
                 }
             }
@@ -777,6 +797,7 @@ public sealed class ScreenCaptureEngine : IDisposable
             var sw = Stopwatch.StartNew();
             int sampled = 0;
             long lastEventMs = -500;
+            int lastEventLocalX = -1, lastEventLocalY = -1;
             long lastReturnedToBaselineMs = -1;
             bool inActiveFlash = false;
 
@@ -807,15 +828,7 @@ public sealed class ScreenCaptureEngine : IDisposable
                     if (significantVsBase)
                     {
                         lastReturnedToBaselineMs = -1;
-                        bool distinctFromLast = lastCaptured == null;
-                        if (lastCaptured != null)
-                        {
-                            var diffPrev = AnalyzeDominantDiffCluster(lastCaptured, probe, pixelDeltaThreshold: 28, sampleStep: 4);
-                            distinctFromLast = diffPrev.Changed && diffPrev.ClusterChangedSamples >= 8 &&
-                                               diffPrev.GlobalDiffRatio >= 0.008 && (sw.ElapsedMilliseconds - lastEventMs) >= 180;
-                        }
-
-                        if (!inActiveFlash || distinctFromLast)
+                        if (ShouldRecordTemporalFlashEvent(inActiveFlash, diffBase.CenterX, diffBase.CenterY, lastEventLocalX, lastEventLocalY, sw.ElapsedMilliseconds, lastEventMs))
                         {
                             // Wait one crisp 35ms peak-settle tick so animations/flashes are captured at peak brightness!
                             await Task.Delay(35, ct).ConfigureAwait(false);
@@ -847,6 +860,8 @@ public sealed class ScreenCaptureEngine : IDisposable
                             keyFrames.Add((cloned, meta));
                             lastCaptured = cloned;
                             lastEventMs = sw.ElapsedMilliseconds;
+                            lastEventLocalX = peakDiff.CenterX;
+                            lastEventLocalY = peakDiff.CenterY;
                             inActiveFlash = true;
                         }
                     }
@@ -857,6 +872,8 @@ public sealed class ScreenCaptureEngine : IDisposable
                             lastReturnedToBaselineMs = sw.ElapsedMilliseconds;
                         inActiveFlash = false;
                         lastCaptured = null;
+                        lastEventLocalX = -1;
+                        lastEventLocalY = -1;
 
                         // Early-exit once >=1 flash finished and ROI stays completely quiet for 1150ms (saves 2-4s/level!)
                         if (keyFrames.Count > 0 && lastReturnedToBaselineMs > 0 &&
@@ -865,7 +882,7 @@ public sealed class ScreenCaptureEngine : IDisposable
                     }
                 }
 
-                await Task.Delay(40, ct).ConfigureAwait(false);
+                await Task.Delay(35, ct).ConfigureAwait(false);
             }
 
             sw.Stop();

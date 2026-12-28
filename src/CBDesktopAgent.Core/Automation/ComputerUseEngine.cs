@@ -156,7 +156,7 @@ public sealed class ComputerUseEngine
                     break;
                 }
                 var (fgHwnd, fgTitle, fgProc) = ScreenCaptureEngine.GetActiveWindowInfo();
-                bool requiresFocus = action.Type is not ("open_app" or "copy_latest_download" or "read_text_file" or "write_text_file" or "list_directory" or "read_clipboard" or "wait" or "focus_window" or "volume_up" or "volume_down" or "volume_mute" or "set_volume" or "media_state" or "wait_for_screen_change");
+                bool requiresFocus = action.Type is not ("open_app" or "navigate_url" or "copy_latest_download" or "read_text_file" or "write_text_file" or "list_directory" or "read_clipboard" or "wait" or "focus_window" or "volume_up" or "volume_down" or "volume_mute" or "set_volume" or "media_state" or "wait_for_screen_change");
                 // Self-heal if CB Desktop Agent's own overlay temporarily holds focus (e.g., user typed a command or scrolled the card):
                 // cleanly return foreground focus to the still-visible target window instead of deadlocking!
                 if (requiresFocus && fgProc.Equals("CBDesktopAgent", StringComparison.OrdinalIgnoreCase) &&
@@ -218,7 +218,7 @@ public sealed class ComputerUseEngine
                 }
                 var actionSnap = referenceSnapshot;
                 var (risk, category, reason) = _safety.EvaluateAction(action, fgTitle, userTaskContext, fgProc);
-                if (action.Type is "click" or "double_click" or "right_click" or "middle_click" or "drag" or "ui_invoke" &&
+                if (action.Type is "click" or "double_click" or "right_click" or "middle_click" or "rapid_click" or "drag" or "ui_invoke" &&
                     action.X is int x && action.Y is int y)
                 {
                     if (referenceSnapshot == null || !_settings.ScreenTrackingEnabled)
@@ -384,7 +384,7 @@ public sealed class ComputerUseEngine
                 var singleResult = await ExecuteSingleActionAsync(action, actionSnap, inputStop.Token, turboMode, userTaskContext).ConfigureAwait(false);
                 if (singleResult.Success)
                 {
-                    if (action.Type is "focus_window" or "open_app" || (action.Type == "write_text_file" && action.OpenAfter == true))
+                    if (action.Type is "focus_window" or "open_app" or "navigate_url" || (action.Type == "write_text_file" && action.OpenAfter == true))
                     {
                         var (afterHwnd, _, afterProc) = ScreenCaptureEngine.GetActiveWindowInfo();
                         if (afterHwnd != IntPtr.Zero && !afterProc.Equals("CBDesktopAgent", StringComparison.OrdinalIgnoreCase))
@@ -454,14 +454,17 @@ public sealed class ComputerUseEngine
         if (!UiAutomationEngine.IsBrowserProcess(activeProcess)) return false;
         int relX = screenX - winLeft;
         int relY = screenY - winTop;
+        // Always guard accidental (0,0) corner clicks on browser Tab #1!
+        if (relX >= 0 && relX <= 4 && relY >= 0 && relY <= 4)
+            return true;
         // Top browser tab strip band (excluding top-right Minimize/Maximize/Close buttons)
         if (relY < 0 || relY >= 40 || relX < 0 || relX >= Math.Max(120, winWidth - 155))
             return false;
 
         var goal = userTaskContext ?? string.Empty;
-        // Allow freely when the user's goal mentions tabs, switching sites/pages, closing/opening tabs, or named websites
+        // Allow freely when the user's goal mentions tabs, switching sites/pages, closing/opening tabs, or web research/search
         if (System.Text.RegularExpressions.Regex.IsMatch(goal,
-            @"(?i)\b(sekme\w*|tab\w*|yeni\s+sekme|kapat\w*|close|geç\w*|dön\w*|switch|youtube|gmail|whatsapp|chatgpt|kanal|site\w*|sayfa\w*|tarayıcı\w*|brave|chrome|edge|firefox|human\s+benchmark)\b"))
+            @"(?i)\b(sekme\w*|tab\w*|yeni\s+sekme|kapat\w*|close|geç\w*|dön\w*|switch|youtube|gmail|whatsapp|chatgpt|kanal|site\w*|sayfa\w*|tarayıcı\w*|brave|chrome|edge|firefox|human\s+benchmark|ara\b|arat\w*|araştır\w*|bul\w*|anket\w*|form\w*|internet\w*|web|search|find|browse|survey)\b"))
             return false;
 
         var t = (targetName ?? string.Empty).Trim();
@@ -470,6 +473,25 @@ public sealed class ComputerUseEngine
 
         return true;
     }
+
+    internal static string ResolveNavigationUrl(string rawUrlOrQuery)
+    {
+        var raw = (rawUrlOrQuery ?? string.Empty).Trim().Trim('"');
+        if (raw.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+            raw.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            return raw;
+
+        if (!raw.Contains(' ') &&
+            System.Text.RegularExpressions.Regex.IsMatch(raw, @"^[a-z0-9-]+(?:\.[a-z0-9-]+)+(?::\d+)?(?:/.*)?$", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+            return "https://" + raw;
+
+        return "https://www.google.com/search?q=" + Uri.EscapeDataString(raw);
+    }
+
+    internal static (int DurationMs, int MaxClicks, int IntervalMs) NormalizeRapidClickParams(int? durationMs, int? repeatCount, int? intervalMs)
+        => (Math.Clamp(durationMs ?? 5000, 200, 10000),
+            Math.Clamp(repeatCount ?? 250, 1, 300),
+            Math.Clamp(intervalMs ?? 18, 10, 120));
 
     /// <summary>
     /// Detects when the user asked to keep 2+ browser tabs ("X hariç ... Y hariç", "X ve Y hariç", "Kanal D, Daha 17 hariç").
@@ -644,11 +666,93 @@ public sealed class ComputerUseEngine
 
                 case "move":
                 {
-                    if (!action.X.HasValue || !action.Y.HasValue)
-                        return new ActionExecutionResult { Success = false, Message = "Missing x/y for move." };
-                    var (sx, sy) = _input.MapImageToScreen(action.X.Value, action.Y.Value, snapshot, action.SourceImageWidth, action.SourceImageHeight, clampToBounds: true);
+                    int sx, sy;
+                    if (string.Equals(action.TargetName, "empty_margin", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var bounds = System.Windows.Forms.Screen.PrimaryScreen?.Bounds ?? new System.Drawing.Rectangle(0, 0, 1920, 1080);
+                        if (snapshot != null && snapshot.VirtualWidth > 0 && snapshot.VirtualHeight > 0)
+                            bounds = new System.Drawing.Rectangle(snapshot.VirtualLeft, snapshot.VirtualTop, snapshot.VirtualWidth, snapshot.VirtualHeight);
+                        sx = bounds.Left + (int)Math.Round(bounds.Width * 0.94);
+                        sy = bounds.Top + (int)Math.Round(bounds.Height * 0.24);
+                    }
+                    else
+                    {
+                        if (!action.X.HasValue || !action.Y.HasValue)
+                            return new ActionExecutionResult { Success = false, Message = "Missing x/y for move." };
+                        (sx, sy) = _input.MapImageToScreen(action.X.Value, action.Y.Value, snapshot, action.SourceImageWidth, action.SourceImageHeight, clampToBounds: true);
+                    }
                     await _input.MoveMouseAsync(sx, sy, speed, ct).ConfigureAwait(false);
                     return new ActionExecutionResult { Success = true, LayerUsed = ActionExecutionLayer.NativeSendInput, Message = $"Moved cursor to ({sx},{sy})." };
+                }
+
+                case "rapid_click":
+                {
+                    if (!action.X.HasValue || !action.Y.HasValue)
+                        return new ActionExecutionResult { Success = false, Message = "Missing x/y coordinates for rapid_click." };
+
+                    var (sx, sy) = _input.MapImageToScreen(action.X.Value, action.Y.Value, snapshot, action.SourceImageWidth, action.SourceImageHeight, edgeTolerancePx: 16);
+                    var (durationMs, maxClicks, intervalMs) = NormalizeRapidClickParams(action.DurationMs ?? action.TimeoutMs, action.RepeatCount, action.IntervalMs);
+                    var (initialHwnd, initialTitle, _) = ScreenCaptureEngine.GetActiveWindowInfo();
+                    var expectedHwnd = snapshot?.ActiveWindowHandle is { } sh && sh != IntPtr.Zero ? sh : initialHwnd;
+
+                    // Capture small local ROI around click area so we stop cleanly if a full Results screen replaces the click pad!
+                    var padRect = new System.Drawing.Rectangle(Math.Max(0, sx - 140), Math.Max(0, sy - 90), 280, 180);
+                    using var basePad = _settings.ScreenTrackingEnabled ? _screen.CaptureRoiBitmap(padRect) : null;
+
+                    int clicksDone = 0;
+                    bool stoppedOnTransition = false;
+                    var swBurst = Stopwatch.StartNew();
+
+                    using (EnterOverlayClickThrough())
+                    {
+                        while (!ct.IsCancellationRequested && clicksDone < maxClicks && swBurst.ElapsedMilliseconds < durationMs)
+                        {
+                            if (!_settings.ComputerControlEnabled || _elevation.IsSecureDesktopActive())
+                                break;
+                            var (curHwnd, curTitle, _) = ScreenCaptureEngine.GetActiveWindowInfo();
+                            if (expectedHwnd != IntPtr.Zero && curHwnd != expectedHwnd)
+                                break;
+                            if (clicksDone >= 5 && IsSignificantTitleChange(initialTitle, curTitle))
+                            {
+                                stoppedOnTransition = true;
+                                break;
+                            }
+
+                            long tickStart = swBurst.ElapsedMilliseconds;
+                            await _input.ClickAsync(sx, sy, MouseSpeedMode.Instant, ct: ct, expectedWindow: expectedHwnd, turbo: true).ConfigureAwait(false);
+                            clicksDone++;
+
+                            // Periodically check if click pad transitioned to a completely different Results panel
+                            if (basePad != null && clicksDone >= 16 && clicksDone % 16 == 0)
+                            {
+                                using var probePad = _screen.CaptureRoiBitmap(padRect);
+                                if (probePad != null)
+                                {
+                                    var d = ScreenCaptureEngine.AnalyzeBitmapPixelDiff(basePad, probePad, pixelDeltaThreshold: 32, sampleStep: 6);
+                                    if (d.Changed && d.DiffRatio >= 0.55)
+                                    {
+                                        stoppedOnTransition = true;
+                                        break;
+                                    }
+                                }
+                            }
+
+                            long spent = swBurst.ElapsedMilliseconds - tickStart;
+                            int sleepMs = (int)Math.Max(1, intervalMs - spent);
+                            if (swBurst.ElapsedMilliseconds + sleepMs < durationMs)
+                                await Task.Delay(sleepMs, ct).ConfigureAwait(false);
+                        }
+                    }
+
+                    swBurst.Stop();
+                    double cps = swBurst.ElapsedMilliseconds > 0 ? clicksDone / (swBurst.ElapsedMilliseconds / 1000.0) : clicksDone;
+                    string endNote = stoppedOnTransition ? " (stopped cleanly on results/page transition)." : ".";
+                    return new ActionExecutionResult
+                    {
+                        Success = clicksDone > 0,
+                        LayerUsed = ActionExecutionLayer.VisualComputerUse,
+                        Message = $"Rapid-clicked {clicksDone} times at ({sx},{sy}) in {swBurst.ElapsedMilliseconds}ms ({cps:F1} CPS){endNote}"
+                    };
                 }
 
                 case "drag":
@@ -1041,6 +1145,70 @@ public sealed class ComputerUseEngine
                     return new ActionExecutionResult { Success = ok, LayerUsed = ActionExecutionLayer.UiAutomation, Message = msg };
                 }
 
+                case "navigate_url":
+                {
+                    var raw = (action.Url ?? action.AppOrPath ?? action.Text ?? string.Empty).Trim();
+                    if (string.IsNullOrWhiteSpace(raw))
+                        return new ActionExecutionResult { Success = false, Message = "Missing url or search query for navigate_url." };
+
+                    string finalUrl = ResolveNavigationUrl(raw);
+                    var (curHwnd, initialTitle, curProc) = ScreenCaptureEngine.GetActiveWindowInfo();
+                    bool inBrowser = UiAutomationEngine.IsBrowserProcess(curProc);
+
+                    if (!inBrowser)
+                    {
+                        Process.Start(new ProcessStartInfo { FileName = finalUrl, UseShellExecute = true });
+                        var swLaunch = Stopwatch.StartNew();
+                        while (swLaunch.ElapsedMilliseconds < 2200 && !ct.IsCancellationRequested)
+                        {
+                            var (_, t, p) = ScreenCaptureEngine.GetActiveWindowInfo();
+                            if (UiAutomationEngine.IsBrowserProcess(p))
+                                return new ActionExecutionResult { Success = true, LayerUsed = ActionExecutionLayer.LocalSystemCommand, Message = $"Navigated in browser to '{finalUrl}' (active='{t}')." };
+                            await Task.Delay(70, ct).ConfigureAwait(false);
+                        }
+                        return new ActionExecutionResult { Success = true, LayerUsed = ActionExecutionLayer.LocalSystemCommand, Message = $"Launched '{finalUrl}' in browser." };
+                    }
+
+                    // Clean zero-race browser navigation: proper settle + clear + atomic clipboard paste + Enter!
+                    if (action.NewTab == true)
+                    {
+                        await _input.PressHotkeyAsync(new[] { "Ctrl", "T" }, ct).ConfigureAwait(false);
+                        await Task.Delay(135, ct).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        await _input.PressHotkeyAsync(new[] { "Ctrl", "L" }, ct).ConfigureAwait(false);
+                        await Task.Delay(85, ct).ConfigureAwait(false);
+                        await _input.PressHotkeyAsync(new[] { "Ctrl", "A" }, ct).ConfigureAwait(false);
+                        await Task.Delay(25, ct).ConfigureAwait(false);
+                        await _input.PressHotkeyAsync(new[] { "BackSpace" }, ct).ConfigureAwait(false);
+                        await Task.Delay(25, ct).ConfigureAwait(false);
+                    }
+
+                    var (navHwnd, _, _) = ScreenCaptureEngine.GetActiveWindowInfo();
+                    bool pasted = await _input.PasteTextAtomicallyAsync(finalUrl, navHwnd, ct).ConfigureAwait(false);
+                    if (!pasted)
+                        await _input.TypeUnicodeTextAsync(finalUrl, ct, forceKeystrokes: true).ConfigureAwait(false);
+                    await Task.Delay(35, ct).ConfigureAwait(false);
+                    await _input.PressHotkeyAsync(new[] { "Enter" }, ct).ConfigureAwait(false);
+
+                    // Brief early-wake settle so page starts loading cleanly before next screenshot
+                    var navSw = Stopwatch.StartNew();
+                    while (navSw.ElapsedMilliseconds < 1400 && !ct.IsCancellationRequested)
+                    {
+                        await Task.Delay(120, ct).ConfigureAwait(false);
+                        var (_, nowTitle, _) = ScreenCaptureEngine.GetActiveWindowInfo();
+                        if (IsSignificantTitleChange(initialTitle, nowTitle))
+                        {
+                            await Task.Delay(220, ct).ConfigureAwait(false);
+                            var (_, settledTitle, _) = ScreenCaptureEngine.GetActiveWindowInfo();
+                            return new ActionExecutionResult { Success = true, LayerUsed = ActionExecutionLayer.LocalSystemCommand, Message = $"Navigated ({(action.NewTab == true ? "new tab" : "current tab")}) to '{finalUrl}' -> '{settledTitle}'." };
+                        }
+                    }
+                    var (_, finalTitle, _) = ScreenCaptureEngine.GetActiveWindowInfo();
+                    return new ActionExecutionResult { Success = true, LayerUsed = ActionExecutionLayer.LocalSystemCommand, Message = $"Submitted navigation to '{finalUrl}' (win='{finalTitle}')." };
+                }
+
                 case "browser_tabs":
                 {
                     var (curHwnd, _, curProc) = ScreenCaptureEngine.GetActiveWindowInfo();
@@ -1048,7 +1216,7 @@ public sealed class ComputerUseEngine
                         return new ActionExecutionResult { Success = false, LayerUsed = ActionExecutionLayer.UiAutomation, Message = $"Active window [{curProc}] is not a supported browser. Focus the browser window first." };
 
                     var openTabs = _uia.EnumerateBrowserTabs(curHwnd);
-                    var tabMode = (action.Mode ?? (action.KeepTabs is { Count: > 0 } ? "keep_only" : (action.TargetTabs is { Count: > 0 } ? "close_matching" : (!string.IsNullOrWhiteSpace(action.TargetName) ? "switch" : "list")))).Trim().ToLowerInvariant();
+                    var tabMode = (action.Mode ?? (action.KeepTabs is { Count: > 0 } ? "keep_only" : (action.TargetTabs is { Count: > 0 } ? "close_matching" : ((action.TabIndex.HasValue || !string.IsNullOrWhiteSpace(action.TargetName)) ? "switch" : "list")))).Trim().ToLowerInvariant();
 
                     if (tabMode == "list")
                     {
@@ -1060,9 +1228,24 @@ public sealed class ComputerUseEngine
 
                     if (tabMode == "switch")
                     {
+                        if (action.TabIndex is int tabIdx)
+                        {
+                            if (tabIdx < 1 || tabIdx > openTabs.Count)
+                            {
+                                var listing = string.Join(" | ", openTabs.Select(t => $"[{t.Index}] \"{t.Title}\""));
+                                return new ActionExecutionResult { Success = false, LayerUsed = ActionExecutionLayer.UiAutomation, Message = $"tab_index={tabIdx} out of range (1..{openTabs.Count}). Open tabs: {listing}" };
+                            }
+                            var targetTab = openTabs[tabIdx - 1];
+                            using (EnterOverlayClickThrough())
+                            {
+                                await _input.ClickAsync(targetTab.CenterX, targetTab.CenterY, MouseSpeedMode.Fast, ct: ct, expectedWindow: curHwnd, turbo: true).ConfigureAwait(false);
+                            }
+                            return new ActionExecutionResult { Success = true, LayerUsed = ActionExecutionLayer.UiAutomation, Message = $"Switched to browser tab [{targetTab.Index}] '{targetTab.Title}'." };
+                        }
+
                         var query = (action.TargetName ?? action.Text ?? action.KeepTabs?.FirstOrDefault() ?? action.TargetTabs?.FirstOrDefault() ?? string.Empty).Trim();
                         if (string.IsNullOrWhiteSpace(query))
-                            return new ActionExecutionResult { Success = false, LayerUsed = ActionExecutionLayer.UiAutomation, Message = "browser_tabs mode='switch' requires target_name." };
+                            return new ActionExecutionResult { Success = false, LayerUsed = ActionExecutionLayer.UiAutomation, Message = "browser_tabs mode='switch' requires tab_index or target_name." };
                         if (_uia.TrySelectBrowserTabByTitle(curHwnd, query, out var matchedTitle))
                             return new ActionExecutionResult { Success = true, LayerUsed = ActionExecutionLayer.UiAutomation, Message = $"Switched to browser tab '{matchedTitle}'." };
                         var hit = openTabs.FirstOrDefault(t => UiAutomationEngine.DoesBrowserTabMatchQuery(t.Title, query));

@@ -64,7 +64,7 @@ public sealed class LocalFastPathExecutor
             return new LocalFastMatch(false, "", new());
 
         var cmd = userCommand.Trim();
-        var lower = Regex.Replace(cmd.Replace('’', '\'').ToLowerInvariant().TrimEnd('.', '!', '?'), @"\s+", " ");
+        var lower = Regex.Replace(cmd.Replace('’', '\'').Replace('İ', 'i').ToLowerInvariant().TrimEnd('.', '!', '?'), @"\s+", " ");
         lower = Regex.Replace(lower, @"^(?:lütfen |please )| (?:lütfen|please)$", "");
         // Strip natural Turkish politeness suffixes ONLY on unambiguous imperative action verbs
         // (real yes/no questions like "açık mı", "kapalı mı", "var mı" are untouched and still blocked below!)
@@ -75,7 +75,23 @@ public sealed class LocalFastPathExecutor
         lower = Regex.Replace(lower, @"\b(git|gid)(?:er\s*misin|ebilir\s*misin|sene)\b", "git");
         lower = Regex.Replace(lower, @"\b(yenile)(?:r\s*misin|yebilir\s*misin|sene)\b", "$1");
         lower = Regex.Replace(lower, @"\b(geç)(?:er\s*misin|ebilir\s*misin|sene)\b", "$1");
-        lower = Regex.Replace(lower, @"\s+(?:bakayım|bakalım|kanka|abi)$", "").Trim();
+        lower = Regex.Replace(lower, @"\b(götür)(?:ür\s*müsün|ebilir\s*misin|sene)\b", "$1");
+        lower = Regex.Replace(lower, @"\b(çek)(?:er\s*misin|ebilir\s*misin|sene)\b", "$1");
+        lower = Regex.Replace(lower, @"\s+(?:bakayım|bakalım|kanka|abi|sadece)$", "").Trim();
+        lower = Regex.Replace(lower, @"\s+(?:bir|bi)$", "").Trim();
+        lower = Regex.Replace(lower, @"^(?:bir\s+de|bi\s+de)\s+", "").Trim();
+
+        // Instant cursor move aside ("İmreci çek bakayım bir, boş yere.", "İmleci boş bir yere götür sadece.", "Fareyi kenara çek.") -> <10ms $0!
+        // Checked before the generic comma gate because spoken Turkish inserts a comma before "boş yere", while strictly rejecting any multi-step/negation tokens.
+        var cursorNorm = Regex.Replace(lower, @"[,]", " ");
+        cursorNorm = Regex.Replace(cursorNorm, @"\s+", " ").Trim();
+        if (!Regex.IsMatch(cursorNorm, @"\b(ve|sonra|ama|fakat|yerine|değil|hariç|dışında|mu|mı|mi|mü|tıkla|aç|kapat|yaz|but|instead|except|and|then)\b")
+            && (Regex.IsMatch(cursorNorm,
+                @"^(?:(?:lütfen|hadi|tamam|şimdi|bir|bi)\s+){0,2}(?:imleci|imreci|fareyi|mouse'?u|cursor)\s+(?:(?:boş\s+(?:bir\s+)?yere|kenara|sağa|yana|dışarı|oradan|üzerinden|bir|bi)\s+){0,3}(?:çek|götür|kaydır|al|uzaklaştır)(?:\s+(?:bakayım|bakalım|bir|bi|sadece|boş\s+(?:bir\s+)?yere|kenara|sağa|yana|dışarı)){0,4}$")
+                || cursorNorm is "move cursor away" or "move mouse away" or "move mouse aside" or "move cursor aside"))
+            return new LocalFastMatch(true, "İmleç boş kenara çekiliyor.",
+                new() { new DesktopAction { Type = "move", TargetName = "empty_margin", X = 0, Y = 0, Description = "İmleç boş alana çekiliyor" } });
+
         if (lower.IndexOfAny([',', ';']) >= 0 || Regex.IsMatch(lower, @"\b(ama|fakat|yerine|değil|hariç|dışında|mu|mı|mi|mü|but|instead|except)\b"))
             return new(false, "", new());
 
@@ -98,9 +114,9 @@ public sealed class LocalFastPathExecutor
 
         // Instant media / video controls ($0 local, multi-session SMTC: pauses ALL playing background media cleanly without needing screen tracking!)
         if (Regex.IsMatch(lower,
-                @"^(?:(?:şu|bu|o)\s+)?(?:(?:arka\s*plan(?:da|daki)?|arkada(?:ki)?|şu\s*an(?:ki)?|çalan|oynayan|açık)\s+){0,3}(?:videoyu|video|müziği|müzik|şarkıyı|şarkı|medyayı|medya|oynatmayı)\s+(?:(?:tamamen|hemen|lütfen)\s+)*(?:durdur(?:ur\s*musun|abilir\s*misin|sana)?|duraklat(?:ır\s*mısın|abilir\s*misin|sana)?|kes(?:er\s*misin|ebilir\s*misin|sene)?|sustur(?:ur\s*musun|abilir\s*misin|sana)?|kapat(?:ır\s*mısın|abilir\s*misin|sana)?)(?:\s+(?:tamamen|hemen|bir\s+dakika|bi\s+dakika|lütfen|kanka))?$")
+                @"^(?:(?:şu|bu|o|bir|bi)\s+)?(?:(?:arka\s*plan(?:da|daki)?|arkada(?:ki)?|şu\s*an(?:ki)?|çalan|oynayan|açık)\s+){0,3}(?:videoyu|videuyu|video|müziği|müzik|şarkıyı|şarkı|medyayı|medya|oynatmayı)\s+(?:(?:tamamen|hemen|lütfen)\s+)*(?:durdur(?:ur\s*musun|abilir\s*misin|sana)?|duraklat(?:ır\s*mısın|abilir\s*misin|sana)?|kes(?:er\s*misin|ebilir\s*misin|sene)?|sustur(?:ur\s*musun|abilir\s*misin|sana)?|kapat(?:ır\s*mısın|abilir\s*misin|sana)?)(?:\s+(?:tamamen|hemen|bir\s+dakika|bi\s+dakika|lütfen|kanka))?$")
             || Regex.IsMatch(lower,
-                @"^(?:(?:şu|bu|o)\s+)?(?:(?:arka\s*plan(?:da|daki)?|arkada(?:ki)?)\s+)?(?:videoyu|video|müziği|müzik|şarkıyı|şarkı|medyayı|oynatmayı)\s+(?:başlat(?:ır\s*mısın|abilir\s*misin|sana)?|oynat(?:ır\s*mısın|abilir\s*misin|sana)?|devam\s+ettir(?:ir\s*misin|ebilir\s*misin|sene)?)(?:\s+(?:lütfen|kanka))?$")
+                @"^(?:(?:şu|bu|o|bir|bi)\s+)?(?:(?:arka\s*plan(?:da|daki)?|arkada(?:ki)?)\s+)?(?:videoyu|videuyu|video|müziği|müzik|şarkıyı|şarkı|medyayı|oynatmayı)\s+(?:başlat(?:ır\s*mısın|abilir\s*misin|sana)?|oynat(?:ır\s*mısın|abilir\s*misin|sana)?|devam\s+ettir(?:ir\s*misin|ebilir\s*misin|sene)?)(?:\s+(?:lütfen|kanka))?$")
             || Regex.IsMatch(lower, @"^(?:pause|stop)\s+(?:the\s+)?(?:background\s+)?(?:music|video|audio|media|playback|song)(?:\s+completely)?$")
             || Regex.IsMatch(lower, @"^(?:play|resume)\s+(?:the\s+)?(?:music|video|media|song)$")
             || lower is "duraklat" or "duraklatır mısın" or "pause video" or "play video" or "pause" or "resume video")
@@ -251,11 +267,11 @@ public sealed class LocalFastPathExecutor
     }
 
     private static readonly Regex ScrollDownFastRegex = new(
-        @"^(?:(?:sayfayı|ekranı|yorumlara|yorumları)\s+)?(?:biraz\s+|daha\s+|biraz\s+daha\s+|hızlı\s+|çok\s+)?(?:aşağı\s+)?(?:kaydır(?:ır\s*mısın|sana)?|in(?:er\s*misin|ebilir\s*misin|sene)?|indir(?:ir\s*misin|sene)?|scroll\s+down)$",
+        @"^(?:(?:bir|bi)\s+)?(?:(?:sayfayı|ekranı|yorumlara|yorumları)\s+)?(?:biraz\s+|daha\s+|biraz\s+daha\s+|hızlı\s+|çok\s+)?(?:aşağı\s+)?(?:kaydır(?:ır\s*mısın|sana)?|in(?:er\s*misin|ebilir\s*misin|sene)?|indir(?:ir\s*misin|sene)?|scroll\s+down)$",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex ScrollUpFastRegex = new(
-        @"^(?:(?:sayfayı|ekranı)\s+)?(?:biraz\s+|daha\s+|biraz\s+daha\s+|hızlı\s+|çok\s+)?(?:yukarı\s+)(?:kaydır(?:ır\s*mısın|sana)?|çık(?:ar\s*mısın|abilir\s*misin|sana)?|kaldır(?:ır\s*mısın)?)$|^scroll\s+up$",
+        @"^(?:(?:bir|bi)\s+)?(?:(?:sayfayı|ekranı)\s+)?(?:biraz\s+|daha\s+|biraz\s+daha\s+|hızlı\s+|çok\s+)?(?:yukarı\s+)(?:kaydır(?:ır\s*mısın|sana)?|çık(?:ar\s*mısın|abilir\s*misin|sana)?|kaldır(?:ır\s*mısın)?)$|^scroll\s+up$",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static bool TryMatchSingleScroll(string lower, out LocalFastMatch match)

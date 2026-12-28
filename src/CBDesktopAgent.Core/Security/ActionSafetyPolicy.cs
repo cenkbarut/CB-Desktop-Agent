@@ -277,6 +277,15 @@ public sealed class ActionSafetyPolicy
                 return Deny("unrequested tab close");
             return (ActionRiskLevel.SafeAuto, "routine", "Browser tab operation within active task scope.");
         }
+        if (action.Type == "navigate_url")
+        {
+            var rawUrl = (action.Url ?? action.AppOrPath ?? action.Text ?? string.Empty).Trim();
+            if (rawUrl.Length == 0) return Deny("empty url");
+            if (Match(rawUrl, @"^(?:javascript|data|shell|file|ms-msdt):|^\\\\") ||
+                IsSuspiciousScreenPromptInjection(rawUrl))
+                return Deny("unsafe url");
+            return (ActionRiskLevel.SafeAuto, "routine", "Browser navigation/search within active task scope.");
+        }
         if (action.Type == "close_all_windows" && (label.Length == 0 ||
             !Asked(@"\b(tüm|hepsi\w*|bütün|tamamen|all|every)\b") || !Asked(@"\b(kapat\w*|close)\b")))
             return Deny("bulk close");

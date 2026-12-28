@@ -722,6 +722,12 @@ public sealed class NativeInputEngine
     [DllImport("user32.dll")]
     private static extern IntPtr GetKeyboardLayout(uint idThread);
 
+    internal async Task<bool> PasteTextAtomicallyAsync(string text, IntPtr expectedHwnd, CancellationToken ct)
+    {
+        if (string.IsNullOrEmpty(text)) return false;
+        return await TryAtomicClipboardPasteAsync(text, expectedHwnd, ct).ConfigureAwait(false);
+    }
+
     private async Task<bool> TryAtomicClipboardPasteAsync(string text, IntPtr expectedHwnd, CancellationToken ct)
     {
         if (GetForegroundWindow() != expectedHwnd) return false;

@@ -1,12 +1,12 @@
 import os
 
-dist_dir = os.path.join("dist", "CB Desktop Agent v1.4.0")
+dist_dir = os.path.join("dist", "CB Desktop Agent v1.5.0")
 os.makedirs(dist_dir, exist_ok=True)
 
 files = {
     "VERSION.txt": """CB Desktop Agent
-Version: 1.4.0
-Build Number: 1.4.0.20261228
+Version: 1.5.0
+Build Number: 1.5.0.20261228
 Build Date: 2026-12-28
 Target Platform: Windows 10 (19041+) & Windows 11 x64
 Runtime: .NET 10.0 (Self-Contained win-x64)
@@ -15,6 +15,15 @@ Developer: Cenk Barut
 
     "CHANGELOG.txt": """CB Desktop Agent — Changelog
 Developed by Cenk Barut
+
+[v1.5.0] — 2026-12-28
+Akıcı Tarayıcı Araştırma Motoru, Sıfır-Boşluk Sekans/Tıklama Motoru, Tam İtaat, Akıl Yürütme Koruması ve Hız/STT İyileştirmeleri:
+- Akıcı & Sekme Koruyan Tarayıcı Navigasyon Motoru (Q1 — navigate_url & temiz UIA sekme şeridi): Yeni navigate_url(url, new_tab) aracı Ctrl+T/Ctrl+L yarışını tamamen ortadan kaldırarak atomik pano yapıştırma + Enter ile URL/arama sorgularını tek hamlede açar (tehlikeli javascript:/file:/shell: şemaları güvenlik politikasıyla engellenir); UIA sekme taraması artık sayfa içi DOM sekmelerini ('İngilizce', 'Türkçe', 'Desktop', 'Mobile') dışlayarak yalnızca gerçek üst tarayıcı sekme şeridini listeler; browser_tabs(mode='switch', tab_index=N) ile 1-tabanlı kesin sekme geçişi eklendi; web araştırmalarında kullanıcı sekmeleri new_tab=true ile korunur ve 90 adımlık sonsuz arama döngüsünü önleyen 12/18 adım arama bütçesi eklendi.
+- 0 ms Boşluksuz Sekans & Çift-Sayım Korumalı Görsel Yakalama (Q2 — click_sequence_before_watch): Sequence Memory gibi ardışık görsel testlerde önceki turun cevabını tıklayıp 0 ms bulut beklemesi olmadan anında yeni seviyenin yanıp sönmelerini kaydeder; mekansal+zaman kilidi (ShouldRecordTemporalFlashEvent) sönen karenin beyazdan griye dönüşümünü sahte 2. flaş saymasını kesin olarak önler.
+- Yerel Yüksek-Hızlı Tıklama Motoru & Stroop/Görsel Akıl Yürütme Koruması (Q3 — rapid_click): Yeni rapid_click aracı Click Speed / CPS gibi tekrarlı tıklama testlerini $0 maliyetle ~45-50 CPS yerel hızda, Takeover ve sonuç ekranı/pencere değişiminde anında durarak yürütür; Color Match (Stroop), Verbal Memory, quiz ve anket ekranlarında (veya tekrar eden eylem imzasında) reasoning.effort='medium' korunarak hız uğruna zekâ/doğruluk kaybı engellenir; Adım 2+ rutin karelerde 960px hızlı yakalama ve akıllı 2600ms UIA önbelleğiyle gecikme düşürülür.
+- Kullanıcı İtaati & Yerel $0 İmleç Çekme (Q4): 'İmleci boş yere götür / fareyi kenara çek' gibi açık kullanıcı komutlarında ajan artık kendi genel kuralına takılıp reddetmez; <10 ms ve $0 maliyetle yerel olarak imleci güvenli kenara (empty_margin) taşır ve YouTube ses kısma/açma için doğrudan ArrowDown/ArrowUp uygular.
+- Anlık $0 Durdurma, Doğal Türkçe Hızlı Yollar ve Paralel Durum Sohbeti (Q5): 'Tamam, yeterli diyorum. Yeterli, yapmana gerek yok.', 'Neyse dur bekle.' ve 'Neyse dur dur dur...' anında <1 ms / $0 durdurulur; 'İmreci çek bakayım bir, boş yere', 'İmleci boş bir yere götür sadece', 'Bir de bir yeni sekme açar mısın?', 'Bir videuyu durdur', 'Bir aşağı in bakayım', 'Bi yukarı çık' <5 ms / $0 yerel hızlı yolda çalışır; görev sırasında sorulan 'Bulamadın mı?', 'Bitti mi?', 'Ne durumdasın?' soruları çalışan görevi bozmadan anlık ParallelChat yanıtı verir; 'Şu an hangi tarayıcıdayız?', 'Biz bu anketi doldurabiliyor muyuz?', 'Hızlı mı yazdım sence?' soruları 0 Decisions turuyla hafif sohbete gider.
+- Canlı UIA Bağlamlı Dinamik STT İpuçları (Q6): Ekranda görünen gerçek düğme ve sekme başlıkları $0 yerel maliyetle gpt-transcribe ipucuna eklenerek 'Save score' -> 'Sayı skor' gibi yanlış duyumlar azaltıldı.
 
 [v1.4.0] — 2026-12-28
 Nihai Kararlılık, Görev Kilidi + Engel Temizleme, Deterministik Sekme Motoru ve Güçlendirilmiş Refleks Çekirdeği:
