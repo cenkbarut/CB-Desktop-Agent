@@ -1,9 +1,17 @@
-# CB Desktop Agent v1.2.5
+# CB Desktop Agent v1.3.0
 
 **Developed by Cenk Barut**  
 Target Platform: Windows 10 (Build 19041+) & Windows 11 x64 (.NET 10 / WPF)
 
 Modern, multilingual, economical, adaptive Windows AI Computer Use Agent powered by your own OpenAI API key (BYOK), with **text-only animated streaming responses** (AI voice output / TTS permanently disabled).
+
+## What's New in v1.3.0
+
+- **Hybrid Physical Keystroke Engine & Auto Paste-Block Recovery (M1):** Standard ASCII & punctuation (`,`, `.`, `;`, `'`, `?`, `!`) now emit genuine Windows virtual-key + Shift events via `VkKeyScanEx` (while Turkish diacritics & Unicode stay layout-independent via `KEYEVENTF_UNICODE`), eliminating dropped commas/periods in strict Chromium/React apps and typing tests. Supports explicit `type_text(mode='keystrokes')` AND automatically falls back to physical keystrokes when a target app ignores `Ctrl+V` clipboard paste.
+- **Temporal Event & Storyboard Vision Tool (M2 — `capture_temporal_events`):** Laptop-cool ROI-only ~20 FPS local capture (`\$0` API cost) records fleeting visual events — flashing memory tiles, disappearing Windows toasts/error pop-ups, quick UI transitions — into ONE numbered Storyboard grid + exact chronological 1:1 `click=(x,y)` coordinate ledger in a single turn (with optional `click_first_x/y` trigger right before recording starts).
+- **Zero-Cost Local Visual Reflex Engine (M3 — `watch_and_click_change`):** Executes `~50–180 ms` local reactions inside an authorized window ROI (`mode='fixed'` for color/state triggers, `mode='centroid'` with last-click exclusion radius for spawning targets/pop-ups) under strict `UserTakeoverMonitor` & foreground window locks; natural speed phrases (`seri`, `çabuk`, `anında`, `refleks`, `hızlıca`) enable `Instant` cursor moves cleanly.
+- **Short Visual Chain Compaction (M4):** Compacts continuous/turbo visual chains every 5 steps (8 steps / 18k tokens normally) while preserving `TASK_SCRATCHPAD`, eliminating multi-screenshot prefill bloat (`-350..500 ms`/turn).
+- **Turkish Conversational Commentary Routing (M5):** Separates 1st-person narration, praise, and commentary (`açacağım`, `geçemedik`, `helal olsun`, `güzel geçti`) cleanly into lightweight chat (`0` Decisions calls, `OK=True`) while keeping explicit imperatives (`hadi başla`) on direct desktop execution.
 
 ## What's New in v1.2.5
 

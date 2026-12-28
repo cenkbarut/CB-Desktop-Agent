@@ -1,12 +1,12 @@
 import os
 
-dist_dir = os.path.join("dist", "CB Desktop Agent v1.2.5")
+dist_dir = os.path.join("dist", "CB Desktop Agent v1.3.0")
 os.makedirs(dist_dir, exist_ok=True)
 
 files = {
     "VERSION.txt": """CB Desktop Agent
-Version: 1.2.5
-Build Number: 1.2.5.20261228
+Version: 1.3.0
+Build Number: 1.3.0.20261228
 Build Date: 2026-12-28
 Target Platform: Windows 10 (19041+) & Windows 11 x64
 Runtime: .NET 10.0 (Self-Contained win-x64)
@@ -15,6 +15,14 @@ Developer: Cenk Barut
 
     "CHANGELOG.txt": """CB Desktop Agent — Changelog
 Developed by Cenk Barut
+
+[v1.3.0] — 2026-12-28
+Hibrit Yerel Canlı Göz & Refleks Motoru, Gerçek Fiziksel Tuş Klavyesi ve Kısa Görsel Zincir:
+- Akıllı Gerçek-Tuş Klavye Motoru (M1): ASCII harf, rakam ve noktalama işaretleri (',', '.', ';', '!', '?') gerçek Windows sanal tuş + Shift (VkKeyScanEx) ile gönderilir (Türkçe harfler ve Unicode layout-bağımsız KEYEVENTF_UNICODE ile korunur); Ctrl+V yapıştırmayı engelleyen web formları/yazım testleri/terminallerde ekran değişimi algılanmazsa otomatik gerçek tuş vuruşuna düşer (ayrıca type_text mode='keystrokes' eklendi).
+- Canlı Olay & Film Şeridi Aracı (M2 — capture_temporal_events): Laptop dostu ROI odaklı ~20 FPS yerel izleme ($0 maliyet) ile yanıp sönen kareler, 1 saniyede kaybolan Windows toast/hata pop-up'ları ve kısa animasyonlar numaralı tek bir Storyboard görseli + tam ekran 1:1 click=(x,y) koordinat listesi olarak tek turda modele sunulur (isteğe bağlı click_first_x/y ile tetikleme anı 0 ms kaçırmadan yakalanır).
+- Yerel Görsel Refleks Aracı (M3 — watch_and_click_change): ~50-180 ms tepkiyle ($0 maliyet, aktif pencere + Takeover kilidiyle güvenli) ROI içindeki renk değişimlerini (mode='fixed') veya yeni beliren hedef/pop-up merkezlerini (mode='centroid', önceki tıklama bölgesini dışlayan akıllı küme merkezi ile) buluta gitmeden tıklar; doğal hız sözlerinde ('hızlıca', 'seri', 'çabuk', 'anında', 'refleks') Instant fare + Turbo hız profili devreye girer.
+- Kısa Görsel Zincir (M4): Sürekli/hızlı görsel döngülerde compaction 12 yerine 5 adımda (normal görevlerde 8 adım veya >=18k token) sıfırlanarak biriken ekran görüntüsü şişmesi (-350..500 ms) önlenir; TASK_SCRATCHPAD ile sıfır hafıza kaybı.
+- Türkçe Sohbet & Yorum Ayrımı (M5): 'helal olsun', 'açacağım', 'geçemedik', 'güzel geçti', 'anladığım kadarıyla' gibi 1. tekil/geçmiş/övgü cümleleri ajana emir sanılmadan doğrudan hafif sohbete yönlenir; 'hadi başla' gibi açık emirler doğrudan masaüstü görevini başlatır.
 
 [v1.2.5] — 2026-12-28
 Olay-Güdümlü Hafif Gözcü, Eylem Öncesi Bayat-Plan Koruması, Akıllı UIA & Canlı Sesli Test Düzeltmeleri:

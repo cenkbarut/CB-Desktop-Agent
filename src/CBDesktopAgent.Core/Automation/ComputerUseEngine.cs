@@ -468,7 +468,7 @@ public sealed class ComputerUseEngine
     private async Task<ActionExecutionResult> ExecuteSingleActionAsync(DesktopAction action, ScreenSnapshot? snapshot, CancellationToken ct, bool turboMode = false, string? userTaskContext = null)
     {
         var type = (action.Type ?? string.Empty).Trim().ToLowerInvariant();
-        var speed = _settings.MouseSpeed;
+        var speed = turboMode ? MouseSpeedMode.Instant : _settings.MouseSpeed;
 
         try
         {
@@ -674,8 +674,31 @@ public sealed class ComputerUseEngine
                 case "type_text":
                 case "type":
                 {
-                    await _input.TypeUnicodeTextAsync(action.Text ?? string.Empty, ct).ConfigureAwait(false);
-                    return new ActionExecutionResult { Success = true, LayerUsed = ActionExecutionLayer.NativeSendInput, Message = $"Typed {(action.Text?.Length ?? 0)} chars." };
+                    var textToType = action.Text ?? string.Empty;
+                    bool forceKeys = string.Equals(action.Mode, "keystrokes", StringComparison.OrdinalIgnoreCase);
+                    if (forceKeys)
+                    {
+                        await _input.TypeUnicodeTextAsync(textToType, ct, forceKeystrokes: true).ConfigureAwait(false);
+                        return new ActionExecutionResult { Success = true, LayerUsed = ActionExecutionLayer.NativeSendInput, Message = $"Typed {textToType.Length} chars (physical keystrokes)." };
+                    }
+
+                    // For long texts (>=80 chars), attempt fast atomic paste first, then verify visual change;
+                    // if the target web app/game/terminal blocked Ctrl+V paste (e.g. Typing Test), auto-fallback to physical keystrokes!
+                    ScreenSnapshot? prePasteSnap = (textToType.Length >= 80 && _settings.ScreenTrackingEnabled)
+                        ? (snapshot ?? _screen.LatestSnapshot)
+                        : null;
+                    await _input.TypeUnicodeTextAsync(textToType, ct, forceKeystrokes: false).ConfigureAwait(false);
+                    if (prePasteSnap != null)
+                    {
+                        await Task.Delay(75, ct).ConfigureAwait(false);
+                        var postPasteSnap = await _screen.CaptureNowAsync(includeOcr: false, ct: ct).ConfigureAwait(false);
+                        if (postPasteSnap != null && !ScreenCaptureEngine.HasChanged(prePasteSnap, postPasteSnap, []))
+                        {
+                            await _input.TypeUnicodeTextAsync(textToType, ct, forceKeystrokes: true).ConfigureAwait(false);
+                            return new ActionExecutionResult { Success = true, LayerUsed = ActionExecutionLayer.NativeSendInput, Message = $"Paste ignored by target; typed {textToType.Length} chars via physical keystrokes." };
+                        }
+                    }
+                    return new ActionExecutionResult { Success = true, LayerUsed = ActionExecutionLayer.NativeSendInput, Message = $"Typed {textToType.Length} chars." };
                 }
 
                 case "hotkey":
@@ -1061,6 +1084,125 @@ public sealed class ComputerUseEngine
                         Success = false,
                         LayerUsed = ActionExecutionLayer.LocalSystemCommand,
                         Message = $"No major screen change within {timeoutMs}ms; ready to re-inspect."
+                    };
+                }
+
+                case "watch_and_click_change":
+                {
+                    // Local zero-API-cost visual reflex engine (~50-180ms reaction, laptop-cool ROI capture, strict Takeover & window lock!):
+                    // - mode="fixed": clicks the ROI center the millisecond the region changes (e.g., Reaction Time green screen).
+                    // - mode="centroid" (default): computes the exact center of the newly changed cluster (excluding last click spot)
+                    //   and clicks immediately up to repeat_count times (e.g., Aim Trainer, appearing pop-ups/buttons).
+                    if (!_settings.ScreenTrackingEnabled || snapshot == null)
+                        return new ActionExecutionResult { Success = false, Message = "Screen tracking required for watch_and_click_change." };
+
+                    int rx = action.X ?? 0;
+                    int ry = action.Y ?? 0;
+                    int rw = action.Width ?? Math.Max(120, snapshot.Width - rx);
+                    int rh = action.Height ?? Math.Max(120, snapshot.Height - ry);
+                    var (sLeft, sTop) = _input.MapImageToScreen(rx, ry, snapshot, action.SourceImageWidth, action.SourceImageHeight, clampToBounds: true);
+                    var (sRight, sBottom) = _input.MapImageToScreen(rx + rw, ry + rh, snapshot, action.SourceImageWidth, action.SourceImageHeight, clampToBounds: true);
+                    int roiW = Math.Clamp(sRight - sLeft, 24, snapshot.VirtualWidth);
+                    int roiH = Math.Clamp(sBottom - sTop, 24, snapshot.VirtualHeight);
+                    var roiRect = new System.Drawing.Rectangle(sLeft, sTop, roiW, roiH);
+
+                    int maxClicks = Math.Clamp(action.RepeatCount ?? 1, 1, 35);
+                    int timeoutMs = Math.Clamp(action.TimeoutMs ?? action.WaitMs ?? (maxClicks > 1 ? 15000 : 10000), 400, 30000);
+                    bool fixedCenterMode = string.Equals(action.Mode, "fixed", StringComparison.OrdinalIgnoreCase);
+                    var expectedHwnd = snapshot.ActiveWindowHandle;
+                    var totalSw = Stopwatch.StartNew();
+                    int clicksDone = 0;
+                    long sumClickMs = 0;
+                    int? lastLocalClickX = null;
+                    int? lastLocalClickY = null;
+
+                    using var firstBaseline = _screen.CaptureRoiBitmap(roiRect);
+                    if (firstBaseline == null)
+                        return new ActionExecutionResult { Success = false, Message = "Failed to capture ROI baseline." };
+
+                    System.Drawing.Bitmap baseline = (System.Drawing.Bitmap)firstBaseline.Clone();
+                    try
+                    {
+                        var clickWaitSw = Stopwatch.StartNew();
+                        int perClickIdleBudget = maxClicks > 1 ? 2200 : timeoutMs;
+
+                        while (!ct.IsCancellationRequested && clicksDone < maxClicks && totalSw.ElapsedMilliseconds < timeoutMs)
+                        {
+                            if (!_settings.ComputerControlEnabled || _elevation.IsSecureDesktopActive())
+                                break;
+                            if (expectedHwnd != IntPtr.Zero && ScreenCaptureEngine.GetActiveWindowInfo().Hwnd != expectedHwnd)
+                                break;
+                            if (clicksDone > 0 && clickWaitSw.ElapsedMilliseconds >= perClickIdleBudget)
+                                break;
+
+                            using var probe = _screen.CaptureRoiBitmap(roiRect);
+                            if (probe != null)
+                            {
+                                var diff = ScreenCaptureEngine.AnalyzeBitmapPixelDiff(
+                                    baseline, probe,
+                                    pixelDeltaThreshold: 26,
+                                    sampleStep: 4,
+                                    excludeX: fixedCenterMode ? null : lastLocalClickX,
+                                    excludeY: fixedCenterMode ? null : lastLocalClickY,
+                                    excludeRadiusPx: fixedCenterMode ? 0 : 75);
+
+                                // Fallback without exclusion if a new target spawned overlapping the previous click spot
+                                if ((!diff.Changed || diff.DiffRatio < 0.006) && !fixedCenterMode && lastLocalClickX.HasValue)
+                                    diff = ScreenCaptureEngine.AnalyzeBitmapPixelDiff(baseline, probe, pixelDeltaThreshold: 26, sampleStep: 4);
+
+                                bool triggerReady = diff.Changed && diff.DiffRatio >= (fixedCenterMode ? 0.08 : 0.006) &&
+                                                    diff.BoxW >= 10 && diff.BoxH >= 10;
+                                if (triggerReady)
+                                {
+                                    int targetLocalX = fixedCenterMode ? roiRect.Width / 2 : diff.CenterX;
+                                    int targetLocalY = fixedCenterMode ? roiRect.Height / 2 : diff.CenterY;
+                                    int screenClickX = roiRect.Left + targetLocalX;
+                                    int screenClickY = roiRect.Top + targetLocalY;
+
+                                    using (EnterOverlayClickThrough())
+                                    {
+                                        ClickVisualFeedbackRequested?.Invoke(screenClickX, screenClickY, false);
+                                        await _input.ClickAsync(screenClickX, screenClickY, MouseSpeedMode.Instant, ct: ct, expectedWindow: expectedHwnd, turbo: true).ConfigureAwait(false);
+                                    }
+
+                                    clicksDone++;
+                                    sumClickMs += clickWaitSw.ElapsedMilliseconds;
+                                    lastLocalClickX = targetLocalX;
+                                    lastLocalClickY = targetLocalY;
+
+                                    if (clicksDone >= maxClicks)
+                                        break;
+
+                                    // Brief settle so click ripple clears, then capture fresh baseline for the next target
+                                    await Task.Delay(35, ct).ConfigureAwait(false);
+                                    using var nextBase = _screen.CaptureRoiBitmap(roiRect);
+                                    if (nextBase != null)
+                                    {
+                                        baseline.Dispose();
+                                        baseline = (System.Drawing.Bitmap)nextBase.Clone();
+                                    }
+                                    clickWaitSw.Restart();
+                                    continue;
+                                }
+                            }
+
+                            await Task.Delay(30, ct).ConfigureAwait(false);
+                        }
+                    }
+                    finally
+                    {
+                        baseline.Dispose();
+                    }
+
+                    if (clicksDone == 0)
+                        return new ActionExecutionResult { Success = false, LayerUsed = ActionExecutionLayer.LocalSystemCommand, Message = $"No target change detected in ROI within {totalSw.ElapsedMilliseconds}ms." };
+
+                    long avgMs = sumClickMs / clicksDone;
+                    return new ActionExecutionResult
+                    {
+                        Success = true,
+                        LayerUsed = ActionExecutionLayer.VisualComputerUse,
+                        Message = $"Clicked {clicksDone} visual change(s) in {totalSw.ElapsedMilliseconds}ms (avg {avgMs}ms/click)."
                     };
                 }
 

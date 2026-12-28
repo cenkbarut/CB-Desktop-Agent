@@ -26,6 +26,7 @@ public sealed class ResponsesTurnResult
     public bool RequestEscalationToTerra { get; init; }
     public string? EscalationReason { get; init; }
     public (int X, int Y, int W, int H)? RequestedCropRegion { get; init; }
+    public (int X, int Y, int W, int H, int DurationMs, int MaxFrames, int? ClickFirstX, int? ClickFirstY)? RequestedTemporalCapture { get; init; }
     public List<(string Topic, string Content, string Keywords)> MemorySaves { get; init; } = new();
     public string? ProgressNote { get; init; }
     public UsageRecord? Usage { get; init; }
@@ -300,6 +301,7 @@ public sealed class ResponsesClient
                 string? escalationReason = null;
                 string? progressNote = null;
                 (int X, int Y, int W, int H)? cropReq = null;
+                (int X, int Y, int W, int H, int DurationMs, int MaxFrames, int? ClickFirstX, int? ClickFirstY)? temporalReq = null;
                 string responseId = string.Empty;
                 UsageRecord? usageRecord = null;
 
@@ -393,7 +395,7 @@ public sealed class ResponsesClient
                         if (item["name"]?.GetValue<string>() == "mark_task_complete")
                             summary = ParseJsonLenient(item["arguments"]!.GetValue<string>())?["summary"]?.GetValue<string>();
                         ParseCompletedOutputItem(item, screenshot, actions, toolCallIds, memorySaves,
-                            ref taskCompleted, ref escalateToTerra, ref escalationReason, ref cropReq, ref progressNote, maxActionsPerTurn);
+                            ref taskCompleted, ref escalateToTerra, ref escalationReason, ref cropReq, ref progressNote, maxActionsPerTurn, ref temporalReq);
                     }
                 }
                 catch (Exception ex) when (ex is JsonException or InvalidOperationException or FormatException or ArgumentException)
@@ -407,6 +409,7 @@ public sealed class ResponsesClient
                     taskCompleted = false;
                     summary = null;
                     cropReq = null;
+                    temporalReq = null;
                     escalateToTerra = false;
                 }
                 // In live multi-action mode (maxActionsPerTurn > 6), salvage all valid actions cleanly instead of crashing the turn
@@ -437,6 +440,7 @@ public sealed class ResponsesClient
                     RequestEscalationToTerra = escalateToTerra,
                     EscalationReason = escalationReason,
                     RequestedCropRegion = cropReq,
+                    RequestedTemporalCapture = temporalReq,
                     MemorySaves = memorySaves,
                     ProgressNote = progressNote,
                     Usage = usageRecord,
@@ -500,6 +504,25 @@ public sealed class ResponsesClient
         ref string? progressNote,
         int maxActionsPerTurn = 6)
     {
+        (int X, int Y, int W, int H, int DurationMs, int MaxFrames, int? ClickFirstX, int? ClickFirstY)? ignoredTemporal = null;
+        ParseCompletedOutputItem(item, screenshot, actions, toolCallIds, memorySaves,
+            ref taskCompleted, ref escalateToTerra, ref escalationReason, ref cropReq, ref progressNote, maxActionsPerTurn, ref ignoredTemporal);
+    }
+
+    internal static void ParseCompletedOutputItem(
+        JsonNode item,
+        ScreenSnapshot? screenshot,
+        List<DesktopAction> actions,
+        List<string> toolCallIds,
+        List<(string Topic, string Content, string Keywords)> memorySaves,
+        ref bool taskCompleted,
+        ref bool escalateToTerra,
+        ref string? escalationReason,
+        ref (int X, int Y, int W, int H)? cropReq,
+        ref string? progressNote,
+        int maxActionsPerTurn,
+        ref (int X, int Y, int W, int H, int DurationMs, int MaxFrames, int? ClickFirstX, int? ClickFirstY)? temporalReq)
+    {
         var itemType = item["type"]?.GetValue<string>() ?? string.Empty;
         var callId = item["call_id"]?.GetValue<string>();
 
@@ -555,7 +578,7 @@ public sealed class ResponsesClient
                         NormalizeActionFields(a);
                         // UIA and keyboard actions must never inherit incidental visual coordinates.
                         if (a.Type is not ("click" or "double_click" or "right_click" or "move" or "drag" or "scroll" or
-                            "continuous_scroll" or "window_move" or "window_resize"))
+                            "continuous_scroll" or "window_move" or "window_resize" or "watch_and_click_change"))
                             a.X = a.Y = null;
                         if (string.IsNullOrWhiteSpace(a.TargetAutomationId)) a.TargetAutomationId = null;
                         if (string.IsNullOrWhiteSpace(a.TargetControlType)) a.TargetControlType = null;
@@ -604,6 +627,18 @@ public sealed class ResponsesClient
                 int w = ReadRoundedInt(args["width"], 640);
                 int h = ReadRoundedInt(args["height"], 400);
                 cropReq = (x, y, w, h);
+            }
+            else if (fnName == "capture_temporal_events")
+            {
+                int x = ReadRoundedNullableInt(args["x"]) ?? 0;
+                int y = ReadRoundedNullableInt(args["y"]) ?? 0;
+                int w = ReadRoundedNullableInt(args["width"]) ?? (screenshot?.Width ?? 900);
+                int h = ReadRoundedNullableInt(args["height"]) ?? (screenshot?.Height ?? 600);
+                int dur = ReadRoundedNullableInt(args["duration_ms"]) ?? 3500;
+                int maxF = ReadRoundedNullableInt(args["max_frames"]) ?? 6;
+                int? cfx = ReadRoundedNullableInt(args["click_first_x"]);
+                int? cfy = ReadRoundedNullableInt(args["click_first_y"]);
+                temporalReq = (x, y, w, h, dur, maxF, cfx, cfy);
             }
             else if (fnName == "escalate_to_terra")
             {
@@ -800,7 +835,7 @@ public sealed class ResponsesClient
         "set_volume" => a.DeltaY is >= 0 and <= 100,
         "copy_latest_download" => true,
         "scroll" or "continuous_scroll" or "select_all" or "copy" or "paste" or "delete_selection" or
-        "wait" or "wait_for_screen_change" or "volume_up" or "volume_down" or "volume_mute" or "close_window" or "maximize_window" => true,
+        "wait" or "wait_for_screen_change" or "watch_and_click_change" or "volume_up" or "volume_down" or "volume_mute" or "close_window" or "maximize_window" => true,
         _ => false
     };
     private static JsonArray BuildToolsSchema(ScreenSnapshot? screenshot, bool includeNativeComputerTool, int maxActionsPerTurn = 6)
@@ -848,7 +883,7 @@ public sealed class ResponsesClient
                                         "list_directory", "read_text_file", "write_text_file", "read_clipboard",
                                         "focus_window", "maximize_window", "window_move", "window_resize",
                                         "close_window", "close_all_windows", "wait", "wait_for_screen_change",
-                                        "volume_up", "volume_down", "volume_mute", "set_volume")
+                                        "watch_and_click_change", "volume_up", "volume_down", "volume_mute", "set_volume")
                                 },
                                 ["x"] = new JsonObject { ["type"] = "integer" },
                                 ["y"] = new JsonObject { ["type"] = "integer" },
@@ -869,7 +904,8 @@ public sealed class ResponsesClient
                                 ["target_automation_id"] = new JsonObject { ["type"] = "string" },
                                 ["app_or_path"] = new JsonObject { ["type"] = "string", ["description"] = "App name/path, URL, or user-profile file/folder path (supports Desktop\\..., Documents\\..., Downloads\\..., %USERPROFILE%)." },
                                 ["arguments"] = new JsonObject { ["type"] = "string" },
-                                ["mode"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("create", "overwrite", "append", "replace"), ["description"] = "For write_text_file: create, overwrite, append, or replace (requires find_text)." },
+                                ["mode"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("create", "overwrite", "append", "replace", "keystrokes", "auto", "centroid", "fixed"), ["description"] = "write_text_file: create/overwrite/append/replace; type_text: keystrokes (physical keys, bypasses paste blocks) or auto; watch_and_click_change: centroid (new target center) or fixed (ROI center)." },
+                                ["repeat_count"] = new JsonObject { ["type"] = "integer", ["description"] = "For watch_and_click_change: max visual-change clicks to execute locally at ~50-180ms ($0 cost, 1..35)." },
                                 ["find_text"] = new JsonObject { ["type"] = "string", ["description"] = "Exact substring to replace when write_text_file mode='replace'." },
                                 ["start_line"] = new JsonObject { ["type"] = "integer", ["description"] = "1-based start line for read_text_file." },
                                 ["max_lines"] = new JsonObject { ["type"] = "integer", ["description"] = "Max lines to read for read_text_file (default 140)." },
@@ -902,6 +938,29 @@ public sealed class ResponsesClient
                     ["height"] = new JsonObject { ["type"] = "integer" }
                 },
                 ["required"] = new JsonArray("x", "y")
+            }
+        });
+
+        tools.Add(new JsonObject
+        {
+            ["type"] = "function",
+            ["name"] = "capture_temporal_events",
+            ["description"] = "Watch a screen region locally at ~20 FPS ($0 cost) to capture fleeting visual events (flashing sequence/memory tiles, disappearing Windows toasts/error pop-ups, quick animations) into ONE numbered Storyboard image + chronological click=(x,y) coordinates. Optionally pass click_first_x/y to click a Start/trigger button right before recording begins!",
+            ["parameters"] = new JsonObject
+            {
+                ["type"] = "object",
+                ["properties"] = new JsonObject
+                {
+                    ["x"] = new JsonObject { ["type"] = "integer", ["description"] = "ROI left X in screenshot coordinates." },
+                    ["y"] = new JsonObject { ["type"] = "integer", ["description"] = "ROI top Y in screenshot coordinates." },
+                    ["width"] = new JsonObject { ["type"] = "integer", ["description"] = "ROI width in screenshot coordinates." },
+                    ["height"] = new JsonObject { ["type"] = "integer", ["description"] = "ROI height in screenshot coordinates." },
+                    ["duration_ms"] = new JsonObject { ["type"] = "integer", ["description"] = "Watch duration in ms (600..8000, default 3500)." },
+                    ["max_frames"] = new JsonObject { ["type"] = "integer", ["description"] = "Max distinct flash/change key frames to record (2..9, default 6)." },
+                    ["click_first_x"] = new JsonObject { ["type"] = "integer", ["description"] = "Optional screenshot X to click immediately before starting recording (e.g. Start button)." },
+                    ["click_first_y"] = new JsonObject { ["type"] = "integer", ["description"] = "Optional screenshot Y to click immediately before starting recording." }
+                },
+                ["required"] = new JsonArray("x", "y", "width", "height")
             }
         });
 

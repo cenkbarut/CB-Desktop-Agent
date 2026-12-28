@@ -629,6 +629,7 @@ public sealed class AgentOrchestrator : IDisposable
         return lower.Contains("daha hızlı") || lower.Contains("çok hızlı") || lower.Contains("hızlan") ||
                lower.Contains("hızlıca") || lower.Contains("hızlı bir şekilde") || lower.Contains("oyuna hızlı") ||
                lower.Contains("hızlı oyna") || lower.Contains("hadi hızlı") ||
+               lower.Contains("seri ") || lower.Contains("serice") || lower.Contains("çabuk") || lower.Contains("anında") || lower.Contains("refleks") ||
                lower.Contains("en iyi hız") || lower.Contains("en büyük hız") || lower.Contains("en yüksek hız") ||
                lower.Contains("en hızlı") || lower.Contains("maksimum hız") || lower.Contains("son hız") ||
                lower.Contains("olabildiğin kadar hızlı") || lower.Contains("istisnasız hızlı") ||
@@ -1350,6 +1351,7 @@ public sealed class AgentOrchestrator : IDisposable
 
         string? prevResponseId = null;
         List<ToolCallOutputItem>? pendingToolOutputs = null;
+        ScreenSnapshot? storyboardOverrideForTurn = null;
 
         void AppendTaskNote(string? rawNote)
         {
@@ -1471,12 +1473,13 @@ public sealed class AgentOrchestrator : IDisposable
             }
             RecordVisitedContext(currentSnap.ActiveWindowTitle);
 
-            // Smart Compaction: reset Responses chain every 12 steps (or when context grows > 24k tokens)
-            // while carrying forward MASTER GOAL + TASK_SCRATCHPAD so working memory is NEVER lost!
-            if (step > 1 && prevResponseId != null && (step % 12 == 1 || lastTurnInputTokens >= 24_000))
+            // Smart Compaction: reset Responses chain every 5 steps in continuous/turbo visual loops (8 steps normally, or >=18k tokens)
+            // so stacked screenshots never bloat prefill latency (+350-550ms) while pinned Master Goal + TASK_SCRATCHPAD keep memory 100% intact!
+            int compactEvery = GetCompactionIntervalSteps(continuousLoop, turboMode);
+            if (step > 1 && prevResponseId != null && ((step - 1) % compactEvery == 0 || lastTurnInputTokens >= 18_000))
             {
                 ResetChainForFreshContext();
-                LogDiag($"[Compaction] Reset response chain at step {step} with pinned Master Goal + {taskNotes.Count} scratchpad note(s).");
+                LogDiag($"[Compaction] Reset response chain at step {step} (every={compactEvery}) with pinned Master Goal + {taskNotes.Count} scratchpad note(s).");
             }
 
             // Drain any live mid-loop steering instructions from the user (preserve original MASTER GOAL + accumulate guidance cleanly!)
@@ -1544,13 +1547,15 @@ public sealed class AgentOrchestrator : IDisposable
                                    !string.IsNullOrEmpty(_uiaCache.Tree) &&
                                    (_uiaCache.Tree.Contains("No accessible UIA", StringComparison.OrdinalIgnoreCase) ||
                                     _uiaCache.Tree.Count(ch => ch == '\n') < 8);
-            bool useHighDetail = consecutiveNoEffect > 0 || consecutiveFailures > 0 ||
+            bool useHighDetail = storyboardOverrideForTurn != null || consecutiveNoEffect > 0 || consecutiveFailures > 0 ||
                                  currentSnap.IsRegionalCrop || (step == 1 && sparseUiaCanvas);
             // Skip re-attaching an unchanged screenshot right after a pure local file/clipboard tool step inside a chained Luna turn (saves ~750 vision tokens while keeping Terra native tool schema cache intact!)
             bool isTerraActive = activeModel.Contains("terra", StringComparison.OrdinalIgnoreCase);
-            ScreenSnapshot? screenshotForTurn = (isChainedTurn && !isTerraActive && skipRedundantImageNextTurn && !currentSnap.IsRegionalCrop && pendingToolOutputs?.Any(t => t.Native) != true)
-                ? null
-                : currentSnap;
+            ScreenSnapshot? screenshotForTurn = storyboardOverrideForTurn ??
+                ((isChainedTurn && !isTerraActive && skipRedundantImageNextTurn && !currentSnap.IsRegionalCrop && pendingToolOutputs?.Any(t => t.Native) != true)
+                    ? null
+                    : currentSnap);
+            storyboardOverrideForTurn = null;
             skipRedundantImageNextTurn = false;
 
             var turn = await _responses.RunTurnAsync(
@@ -1663,6 +1668,55 @@ public sealed class AgentOrchestrator : IDisposable
                 pendingToolOutputs = turn.ToolCallIds.Select(id => new ToolCallOutputItem(id,
                     zoom == null ? "Crop unavailable." : "Use coordinates relative to this crop.")).ToList();
                 LogDiag($"[Vision] Crop delivered={hasFreshSnapFromVerify}.");
+                continue;
+            }
+
+            // Temporal event burst capture (20 FPS local ROI storyboard at $0 cost -> captures fleeting flashes, Windows toasts/pop-ups, animations!)
+            if (turn.RequestedTemporalCapture is { } treq)
+            {
+                var (sLeft, sTop) = _input.MapImageToScreen(treq.X, treq.Y, currentSnap, clampToBounds: true);
+                var (sRight, sBottom) = _input.MapImageToScreen(treq.X + treq.W, treq.Y + treq.H, currentSnap, clampToBounds: true);
+                int roiW = Math.Clamp(sRight - sLeft, 40, Math.Max(40, currentSnap.VirtualWidth));
+                int roiH = Math.Clamp(sBottom - sTop, 40, Math.Max(40, currentSnap.VirtualHeight));
+                var roiRect = new System.Drawing.Rectangle(sLeft, sTop, roiW, roiH);
+
+                Func<Task>? preTrigger = null;
+                if (treq.ClickFirstX.HasValue && treq.ClickFirstY.HasValue)
+                {
+                    var triggerAct = new DesktopAction { Type = "click", X = treq.ClickFirstX.Value, Y = treq.ClickFirstY.Value, Description = "Start temporal recording trigger" };
+                    var (trigRisk, _, trigReason) = _safety.EvaluateAction(triggerAct, currentSnap.ActiveWindowTitle, userCommand, currentSnap.ActiveProcessName);
+                    if (trigRisk == ActionRiskLevel.SafeAuto)
+                    {
+                        var (tx, ty) = _input.MapImageToScreen(treq.ClickFirstX.Value, treq.ClickFirstY.Value, currentSnap, edgeTolerancePx: 16);
+                        preTrigger = async () =>
+                        {
+                            await _input.ClickAsync(tx, ty, MouseSpeedMode.Instant, ct: ct, expectedWindow: currentSnap.ActiveWindowHandle, turbo: true).ConfigureAwait(false);
+                        };
+                    }
+                    else
+                    {
+                        LogDiag($"[Temporal] Skipped click_first due to safety policy: {trigReason}");
+                    }
+                }
+
+                StepProgressUpdated?.Invoke(_settings.UiLanguage == "tr" ? "Anlık ekran olayları kaydediliyor" : "Capturing fleeting visual events", step > 1, false);
+                var temporal = await _screen.CaptureTemporalEventsAsync(roiRect, currentSnap, treq.DurationMs, treq.MaxFrames, preTrigger, ct).ConfigureAwait(false);
+                if (temporal != null)
+                {
+                    storyboardOverrideForTurn = temporal.StoryboardSnapshot;
+                    hasFreshSnapFromVerify = true; // Keep currentSnap as full-screen coordinate frame so click=(x,y) from storyboard maps 1:1!
+                    string ledger = temporal.Events.Count == 0
+                        ? $"TEMPORAL_STORYBOARD: No transient visual flash/change occurred inside ROI during {temporal.DurationMs}ms ({temporal.SampledFrames} frames). Do NOT guess or hallucinate unseen flashes."
+                        : $"TEMPORAL_STORYBOARD ({temporal.Events.Count} chronological event(s) in {temporal.DurationMs}ms, {temporal.SampledFrames} local frames — ALL click=(x,y) coords are ALREADY in full screenshot 1:1 space; click them directly!): " +
+                          string.Join(" | ", temporal.Events.Select(e => $"#{e.Index} @{e.ElapsedMs}ms click=({e.ImageCenterX},{e.ImageCenterY}) box={e.BoxWidth}x{e.BoxHeight} diff={e.DiffRatio:P1}"));
+                    pendingToolOutputs = turn.ToolCallIds.Select(id => new ToolCallOutputItem(id, ledger)).ToList();
+                    obstacleNote = ledger;
+                    LogDiag($"[Vision] Temporal storyboard captured {temporal.Events.Count} event(s) in {temporal.DurationMs}ms ({temporal.SampledFrames} frames).");
+                }
+                else
+                {
+                    pendingToolOutputs = turn.ToolCallIds.Select(id => new ToolCallOutputItem(id, "Temporal capture unavailable.")).ToList();
+                }
                 continue;
             }
 
@@ -2338,6 +2392,10 @@ public sealed class AgentOrchestrator : IDisposable
         - SECTION COMPLETENESS RULE: On any multi-item page, form, checklist, wizard, or practice suite, BEFORE clicking a page-advance button ('Next', 'Save & Next', 'Continue', 'İleri', 'Sonraki'), scroll through the ENTIRE current view/section and complete every actionable unfinished item shown (check any visible progress bar/counter or 'To do' markers first). Only skip a genuinely non-GUI item (e.g. external code/DevTools-only task), record why in progress_note, and then advance.
         - LIVE STATUS RULE: Set a brief 3-6 word user-language description on the first action of each turn (e.g. 'Gmail açılıyor', 'Rapor dosyası güncelleniyor' in Turkish or matching the user's language) so the compact live step strip stays clear.
         - GROUNDING & MULTI-TAB RULE: Never invent or guess text, numbers, or UI elements not visible in the screenshot or tool outputs; when switching or closing specific browser tabs, read exact TabItem names, [selected] states, and click=(x,y) coordinates from UIA CONTROLS first instead of clicking tabs blindly.
+        - LIVE VISION, REFLEX & KEYSTROKE RULE:
+          * For fleeting visual events (flashing memory tiles, disappearing Windows toasts/error pop-ups, quick animations), call capture_temporal_events on that ROI (pass click_first_x/y to click Start right before recording!) to receive a numbered Storyboard + exact chronological click=(x,y) coordinates in 1 turn.
+          * For rapid visual-reflex tasks inside a screen region (reaction-time green screen -> mode='fixed', repeat_count=1; spawning targets or appearing pop-up buttons -> mode='centroid', repeat_count=N), use watch_and_click_change (~50-180ms local reaction at $0 cost) OR batch [wait_for_screen_change, click] in 1 call!
+          * For typing tests, games, terminals, or web forms that block Ctrl+V clipboard paste, use type_text with mode='keystrokes' (physical key events with exact punctuation).
         - Use copy_latest_download when copying a freshly downloaded file to Desktop/Documents. Use regional zoom only for tiny illegible controls.
         Verify the requested state (exact file/folder name, field value, player state or game turn). Never toggle twice blindly. If one method fails, DO NOT give up or blame Windows—persistently try 2–3 distinct in-scope alternative methods before reporting a blocker. Wait locally for external changes. Escalate only after distinct physical failures. Stop at OS UAC/admin denial or user denial.
         Call mark_task_complete with a concise summary only after verifying the goal. Otherwise ask a question or report the specific blocker. No filler or promises. Save memory only on explicit request.
@@ -2398,9 +2456,13 @@ public sealed class AgentOrchestrator : IDisposable
             "maximize_window" => turkish ? "Pencere büyütülüyor" : "Maximizing window",
             "close_window" or "close_all_windows" => turkish ? "Pencere kapatılıyor" : "Closing window",
             "wait" or "wait_for_screen_change" => turkish ? "Ekran güncellenmesi bekleniyor" : "Waiting for screen update",
+            "watch_and_click_change" => turkish ? "Görsel değişim izlenip tıklanıyor" : "Watching & clicking visual change",
             _ => turkish ? "İşlem yürütülüyor" : "Executing action"
         };
     }
+
+    internal static int GetCompactionIntervalSteps(bool continuousLoop, bool turboMode)
+        => (continuousLoop || turboMode) ? 5 : 8;
 
     internal static int ComputePostBatchVerifyDelayMs(bool turboMode, bool endedWithWait, bool lastTurnHadMouseClick)
     {

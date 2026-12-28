@@ -252,11 +252,55 @@ public sealed class NativeInputEngine
         }
     }
 
+    internal static bool ShouldUsePhysicalVkKeystroke(char ch)
+        => ch >= 0x20 && ch <= 0x7E;
+
+    internal static List<(ushort Vk, bool Shift, bool UseUnicode, char RawChar)> PlanKeystrokes(
+        string text,
+        Func<char, short>? vkScanner = null)
+    {
+        var plan = new List<(ushort Vk, bool Shift, bool UseUnicode, char RawChar)>(text.Length);
+        if (string.IsNullOrEmpty(text)) return plan;
+
+        foreach (char ch in text)
+        {
+            if (ch == '\r') continue;
+            if (ch is '\n' or '\t')
+            {
+                plan.Add((ch == '\n' ? (ushort)0x0D : (ushort)0x09, false, false, ch));
+                continue;
+            }
+
+            if (ShouldUsePhysicalVkKeystroke(ch) && vkScanner != null)
+            {
+                short vkScan = vkScanner(ch);
+                if (vkScan != -1)
+                {
+                    ushort vk = (ushort)(vkScan & 0xFF);
+                    int mods = (vkScan >> 8) & 0xFF;
+                    // Only use direct physical VK when NO Ctrl/Alt/AltGr modifier is needed (plain or Shift+VK)
+                    if (vk != 0 && (mods & ~1) == 0)
+                    {
+                        plan.Add((vk, (mods & 1) != 0, false, ch));
+                        continue;
+                    }
+                }
+            }
+
+            // Turkish diacritics (ç,ğ,ı,İ,ö,ş,ü), AltGr symbols (@,{,},[,],\), and non-Latin Unicode -> layout-independent KEYEVENTF_UNICODE!
+            plan.Add((0, false, true, ch));
+        }
+        return plan;
+    }
+
     /// <summary>
-    /// Types arbitrary Unicode strings (Turkish, Arabic, Armenian, CJK, symbols) independent of active Windows keyboard layout.
-    /// Use the native selection for Notepad RichEdit, and tagged keyboard packets elsewhere.
+    /// Types arbitrary Unicode strings (Turkish, Arabic, Armenian, CJK, symbols) reliably across ALL web apps and Windows editors:
+    /// - Uses physical virtual-key + Shift events (VkKeyScanEx) for standard ASCII & punctuation (',', '.', ';', etc.) so strict
+    ///   Chromium/React/JS keydown listeners (typing tests, games, terminals) NEVER drop commas/periods!
+    /// - Uses layout-independent KEYEVENTF_UNICODE for Turkish letters & AltGr/Unicode characters.
+    /// - Supports optional atomic clipboard paste for large standard editor blocks unless forceKeystrokes=true.
     /// </summary>
-    public async Task TypeUnicodeTextAsync(string text, CancellationToken ct)
+    public async Task TypeUnicodeTextAsync(string text, CancellationToken ct, bool forceKeystrokes = false)
     {
         if (string.IsNullOrEmpty(text)) return;
 
@@ -284,13 +328,15 @@ public sealed class NativeInputEngine
             }
         }
 
-        // Atomic clipboard paste for long texts (>=80 chars) in browsers/editors/AI chatboxes:
-        // 80x faster (~25ms for 1,100 chars!), preserves Turkish Unicode & newlines cleanly WITHOUT accidentally pressing Enter to submit,
-        // and transparently restores the user's previous clipboard text right after!
-        if (text.Length >= 80 && await TryAtomicClipboardPasteAsync(text, target.Hwnd, ct).ConfigureAwait(false))
+        // Atomic clipboard paste for long texts (>=80 chars) in standard editors/chatboxes when forceKeystrokes is not requested
+        if (!forceKeystrokes && text.Length >= 80 && await TryAtomicClipboardPasteAsync(text, target.Hwnd, ct).ConfigureAwait(false))
             return;
 
-        var batch = new List<INPUT>(80);
+        uint fgThread = target.Hwnd != IntPtr.Zero ? GetWindowThreadProcessId(target.Hwnd, out _) : 0;
+        IntPtr hkl = GetKeyboardLayout(fgThread);
+        var plan = PlanKeystrokes(text, ch => VkKeyScanEx(ch, hkl));
+
+        var batch = new List<INPUT>(16);
 
         async Task FlushBatchAsync()
         {
@@ -299,44 +345,64 @@ public sealed class NativeInputEngine
             if (GetForegroundWindow() != target.Hwnd) throw new InvalidOperationException("Keyboard target changed.");
             Dispatch(batch.ToArray());
             batch.Clear();
-            await Task.Delay(text.Length > 40 ? 2 : 4, ct).ConfigureAwait(false);
+            await Task.Delay(forceKeystrokes ? 2 : (text.Length > 40 ? 2 : 3), ct).ConfigureAwait(false);
         }
 
-        foreach (char ch in text)
+        foreach (var step in plan)
         {
             ct.ThrowIfCancellationRequested();
-            if (ch == '\r') continue;
-            if (ch == '\n')
+            if (step.RawChar == '\n')
             {
                 await FlushBatchAsync().ConfigureAwait(false);
                 await PressHotkeyAsync(new[] { "Enter" }, ct).ConfigureAwait(false);
                 continue;
             }
-            if (ch == '\t')
+            if (step.RawChar == '\t')
             {
                 await FlushBatchAsync().ConfigureAwait(false);
                 await PressHotkeyAsync(new[] { "Tab" }, ct).ConfigureAwait(false);
                 continue;
             }
 
-            batch.Add(new INPUT
+            if (!step.UseUnicode && step.Vk != 0)
             {
-                type = INPUT_KEYBOARD,
-                U = new InputUnion
+                ushort scan = (ushort)MapVirtualKey(step.Vk, 0);
+                if (step.Shift)
                 {
-                    ki = new KEYBDINPUT { wVk = 0, wScan = ch, dwFlags = KEYEVENTF_UNICODE, dwExtraInfo = AgentInputMagic }
+                    ushort shiftScan = (ushort)MapVirtualKey(0x10, 0);
+                    batch.Add(new INPUT { type = INPUT_KEYBOARD, U = new InputUnion { ki = new KEYBDINPUT { wVk = 0x10, wScan = shiftScan, dwFlags = 0, dwExtraInfo = AgentInputMagic } } });
                 }
-            });
-            batch.Add(new INPUT
+                batch.Add(new INPUT { type = INPUT_KEYBOARD, U = new InputUnion { ki = new KEYBDINPUT { wVk = step.Vk, wScan = scan, dwFlags = 0, dwExtraInfo = AgentInputMagic } } });
+                batch.Add(new INPUT { type = INPUT_KEYBOARD, U = new InputUnion { ki = new KEYBDINPUT { wVk = step.Vk, wScan = scan, dwFlags = KEYEVENTF_KEYUP, dwExtraInfo = AgentInputMagic } } });
+                if (step.Shift)
+                {
+                    ushort shiftScan = (ushort)MapVirtualKey(0x10, 0);
+                    batch.Add(new INPUT { type = INPUT_KEYBOARD, U = new InputUnion { ki = new KEYBDINPUT { wVk = 0x10, wScan = shiftScan, dwFlags = KEYEVENTF_KEYUP, dwExtraInfo = AgentInputMagic } } });
+                }
+            }
+            else
             {
-                type = INPUT_KEYBOARD,
-                U = new InputUnion
+                batch.Add(new INPUT
                 {
-                    ki = new KEYBDINPUT { wVk = 0, wScan = ch, dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, dwExtraInfo = AgentInputMagic }
-                }
-            });
+                    type = INPUT_KEYBOARD,
+                    U = new InputUnion
+                    {
+                        ki = new KEYBDINPUT { wVk = 0, wScan = step.RawChar, dwFlags = KEYEVENTF_UNICODE, dwExtraInfo = AgentInputMagic }
+                    }
+                });
+                batch.Add(new INPUT
+                {
+                    type = INPUT_KEYBOARD,
+                    U = new InputUnion
+                    {
+                        ki = new KEYBDINPUT { wVk = 0, wScan = step.RawChar, dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, dwExtraInfo = AgentInputMagic }
+                    }
+                });
+            }
 
-            if (batch.Count >= (text.Length > 40 ? 60 : 8))
+            // Pace keystrokes cleanly (1-2 chars per flush in keystroke mode) so strict web keydown handlers NEVER drop punctuation!
+            int flushThreshold = forceKeystrokes ? 4 : 8;
+            if (batch.Count >= flushThreshold)
                 await FlushBatchAsync().ConfigureAwait(false);
         }
 
@@ -639,6 +705,12 @@ public sealed class NativeInputEngine
 
     [DllImport("user32.dll")]
     private static extern uint MapVirtualKey(uint uCode, uint uMapType);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern short VkKeyScanEx(char ch, IntPtr dwhkl);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetKeyboardLayout(uint idThread);
 
     private async Task<bool> TryAtomicClipboardPasteAsync(string text, IntPtr expectedHwnd, CancellationToken ct)
     {

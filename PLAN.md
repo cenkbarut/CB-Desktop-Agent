@@ -166,3 +166,16 @@ Durum: **Uygulandı ve Doğrulandı**
 2. **Eylem Öncesi Bayat-Plan Koruması (`ComputerUseEngine.cs`):** Model düşünürken aynı pencerede sayfa/sekme değiştiyse ilk görsel aksiyon öncesi tıklamadan iptal edilip taze ekranla devam edilir (`(1)` → `(2)` okunmamış sayaçları yanlış iptal tetiklemez).
 3. **Etkileşim-Öncelikli & Durum-Farkında UIA (`UiAutomationEngine.cs`, `AgentOrchestrator.cs`):** `TabItem` sekmeleri ve `[selected]`/`[checked]`/`[expanded]` durumları öncelikli ve tekilleştirilmiş olarak (36 öğe) modele sunulur.
 4. **Asenkron Log I/O + Canlı Sesli Test Düzeltmeleri + Yeni `$0` Hızlı Yollar (`AgentOrchestrator.cs`, `AdaptiveModelRouter.cs`, `ActionSafetyPolicy.cs`, `LocalFastPathExecutor.cs`):** Sınırlı arka plan `diagnostics.log` kuyruğu, negasyon+takip komutu ayrıştırması, salt okuma soru yönlendirmesi (`PathB` + `OK=True`), `<0.45` düşük güvenli STT steering filtresi, sosyal medyada yalnızca boş yanıt kutusu açma ayrımı ve yeni `<20 ms` / `\$0` kısayollar (`Alt+Left/Right`, `F5`, `Ctrl+T`, `Win+Left/Right`).
+
+---
+
+# CB Desktop Agent v1.3.0 — Hibrit Yerel Canlı Göz & Refleks Motoru, Gerçek Tuş Klavyesi & Kısa Görsel Zincir
+
+Tarih: 2026-12-28 | Geliştirici: Cenk Barut  
+Durum: **Uygulandı ve Doğrulandı**
+
+1. **Akıllı Gerçek-Tuş Klavye Motoru (`NativeInputEngine.cs`, `ComputerUseEngine.cs`):** ASCII/noktalama karakterleri (`VkKeyScanEx` + gerçek `Shift`) ile sıfır karakter/noktalama kaybı, Türkçe/Unicode `KEYEVENTF_UNICODE` koruması, `type_text(mode='keystrokes')` ve yapıştırma reddedildiğinde otomatik fiziksel tuş fallback'i.
+2. **Canlı Olay & Film Şeridi Aracı (`capture_temporal_events` — `ScreenCaptureEngine.cs`, `ResponsesClient.cs`, `AgentOrchestrator.cs`):** ROI-odaklı ~20 FPS yerel izleme (`\$0`), `LockBits` hızlı piksel farkı, numaralı Storyboard görseli + 1:1 kronolojik `click=(x,y)` listesi ve isteğe bağlı `click_first_x/y` tetikleme.
+3. **Yerel Görsel Refleks Aracı (`watch_and_click_change` — `ComputerUseEngine.cs`, `ScreenCaptureEngine.cs`):** `mode='fixed'` (renk/durum refleksi ~45–110 ms) ve `mode='centroid'` (önceki tık bölgesini dışlayan yeni hedef/pop-up merkezi ~80–180 ms), aktif pencere & `Takeover` kilidiyle %100 güvenli; Turbo modunda `MouseSpeedMode.Instant`.
+4. **Kısa Görsel Zincir (`AgentOrchestrator.cs`):** Sürekli/Turbo döngülerde 5 adımda (normalde 8 adım / 18k token) compaction ile biriken ekran görüntüsü şişmesi (`-350..500 ms`) giderildi.
+5. **Türkçe Sohbet/Yorum Ayrımı (`AdaptiveModelRouter.cs`):** 1. tekil geçmiş/gelecek ve övgü cümleleri (`helal olsun`, `açacağım`, `geçemedik`) doğrudan hafif sohbete yönlenir; `başla\w*` açık emirleri doğrudan masaüstü yoluna geçer.

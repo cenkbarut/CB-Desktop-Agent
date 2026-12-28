@@ -1304,4 +1304,296 @@ public sealed class V12ArchitectureTests : IDisposable
         Assert.Equal(expectedKeys, string.Join("+", act.Keys ?? []));
         Assert.Contains("GROUNDING & MULTI-TAB RULE", AgentOrchestrator.DesktopInstructions);
     }
+
+    // ─── v1.3.0: Physical Keystrokes, Temporal Storyboard, Local Visual Reflex, Short Compaction & Turkish Chat ───
+
+    [Fact]
+    public void V130_PhysicalKeystrokePlanner_UsesRealVkAndShiftForAsciiPunctuation_AndUnicodeForTurkish()
+    {
+        static short MockScanner(char ch) => ch switch
+        {
+            >= 'a' and <= 'z' => (short)char.ToUpperInvariant(ch),
+            >= 'A' and <= 'Z' => (short)((1 << 8) | ch), // Shift + VK
+            >= '0' and <= '9' => (short)ch,
+            ' ' => 0x20,
+            ',' => 0xBC, // VK_OEM_COMMA
+            '.' => 0xBE, // VK_OEM_PERIOD
+            ';' => 0xBA, // VK_OEM_1
+            '!' => (short)((1 << 8) | '1'),
+            _ => -1 // Turkish / AltGr -> Unicode fallback
+        };
+
+        var plan = NativeInputEngine.PlanKeystrokes("Hi, Çığlık! 2026.", MockScanner);
+        Assert.Equal(17, plan.Count);
+
+        // 'H' -> physical VK + Shift
+        Assert.False(plan[0].UseUnicode);
+        Assert.True(plan[0].Shift);
+        Assert.Equal((ushort)'H', plan[0].Vk);
+
+        // ',' -> physical VK_OEM_COMMA (never dropped by Chromium/React typing tests!)
+        var comma = plan.Single(p => p.RawChar == ',');
+        Assert.False(comma.UseUnicode);
+        Assert.Equal((ushort)0xBC, comma.Vk);
+
+        // '.' -> physical VK_OEM_PERIOD
+        var period = plan.Single(p => p.RawChar == '.');
+        Assert.False(period.UseUnicode);
+        Assert.Equal((ushort)0xBE, period.Vk);
+
+        // Turkish diacritics ('Ç', 'ı', 'ğ') -> layout-safe KEYEVENTF_UNICODE!
+        foreach (char tr in new[] { 'Ç', 'ı', 'ğ' })
+        {
+            var steps = plan.Where(p => p.RawChar == tr).ToList();
+            Assert.NotEmpty(steps);
+            Assert.All(steps, step => Assert.True(step.UseUnicode, $"Turkish char '{tr}' should use layout-independent Unicode."));
+        }
+    }
+
+    [Fact]
+    public void V130_PixelDiffAnalyzer_FindsExactCentroidForFlashingTileToastAndAimTargetWithExclusion()
+    {
+        using var baseline = new System.Drawing.Bitmap(800, 500, System.Drawing.Imaging.PixelFormat.Format24bppRgb);
+        using (var g = System.Drawing.Graphics.FromImage(baseline))
+            g.Clear(System.Drawing.Color.FromArgb(43, 135, 209)); // Human Benchmark blue background
+
+        // 1. Static identical screen -> Changed=false (zero hallucination!)
+        using (var same = (System.Drawing.Bitmap)baseline.Clone())
+        {
+            var noDiff = ScreenCaptureEngine.AnalyzeBitmapPixelDiff(baseline, same);
+            Assert.False(noDiff.Changed);
+            Assert.Equal(0, noDiff.DiffRatio);
+        }
+
+        // 2. Fleeting white flash / Windows toast pop-up centered at (620, 380)
+        using (var flash = (System.Drawing.Bitmap)baseline.Clone())
+        {
+            using (var g = System.Drawing.Graphics.FromImage(flash))
+                g.FillRectangle(System.Drawing.Brushes.White, 570, 330, 100, 100);
+            var flashDiff = ScreenCaptureEngine.AnalyzeBitmapPixelDiff(baseline, flash, pixelDeltaThreshold: 26, sampleStep: 4);
+            Assert.True(flashDiff.Changed);
+            Assert.InRange(flashDiff.CenterX, 614, 626);
+            Assert.InRange(flashDiff.CenterY, 374, 386);
+            Assert.InRange(flashDiff.BoxW, 92, 108);
+            Assert.InRange(flashDiff.BoxH, 92, 108);
+        }
+
+        // 3. Aim Trainer transition: old target at (200,200) vanishes while new target spawns at (600,350)!
+        //    Exclusion radius around last click (200,200) isolates ONLY the newly spawned target at (600,350)!
+        using var prevTargetFrame = (System.Drawing.Bitmap)baseline.Clone();
+        using (var g = System.Drawing.Graphics.FromImage(prevTargetFrame))
+            g.FillEllipse(System.Drawing.Brushes.White, 160, 160, 80, 80); // old target at (200, 200)
+
+        using var nextTargetFrame = (System.Drawing.Bitmap)baseline.Clone();
+        using (var g = System.Drawing.Graphics.FromImage(nextTargetFrame))
+            g.FillEllipse(System.Drawing.Brushes.White, 560, 310, 80, 80); // new target at (600, 350)
+
+        var isolated = ScreenCaptureEngine.AnalyzeBitmapPixelDiff(
+            prevTargetFrame, nextTargetFrame,
+            pixelDeltaThreshold: 26, sampleStep: 4,
+            excludeX: 200, excludeY: 200, excludeRadiusPx: 75);
+        Assert.True(isolated.Changed);
+        Assert.InRange(isolated.CenterX, 592, 608);
+        Assert.InRange(isolated.CenterY, 342, 358);
+    }
+
+    [Fact]
+    public void V130_StoryboardComposer_ProducesCleanNumberedGridForMultiFrameFlashes()
+    {
+        var frames = new List<(System.Drawing.Bitmap Frame, ScreenCaptureEngine.TemporalFrameEvent Meta)>();
+        try
+        {
+            for (int i = 1; i <= 4; i++)
+            {
+                var bmp = new System.Drawing.Bitmap(320, 200, System.Drawing.Imaging.PixelFormat.Format24bppRgb);
+                using (var g = System.Drawing.Graphics.FromImage(bmp))
+                {
+                    g.Clear(System.Drawing.Color.Navy);
+                    g.FillRectangle(System.Drawing.Brushes.White, i * 50, 50, 45, 45);
+                }
+                frames.Add((bmp, new ScreenCaptureEngine.TemporalFrameEvent(i, i * 450, 500 + i * 60, 400, 500 + i * 60, 400, 45, 45, 0.08)));
+            }
+
+            using var grid = ScreenCaptureEngine.ComposeNumberedStoryboard(frames, tileWidth: 320, tileHeight: 200);
+            Assert.True(grid.Width >= 640);
+            Assert.True(grid.Height >= 400);
+        }
+        finally
+        {
+            foreach (var (bmp, _) in frames) bmp.Dispose();
+        }
+    }
+
+    [Fact]
+    public void V130_ToolSchemaAndParser_SupportsCaptureTemporalEventsAndWatchAndClickChange()
+    {
+        var snap = new ScreenSnapshot { Width = 1280, Height = 800, VirtualWidth = 1920, VirtualHeight = 1200 };
+        var actions = new List<DesktopAction>();
+        var callIds = new List<string>();
+        var mems = new List<(string, string, string)>();
+        bool done = false, esc = false;
+        string? escReason = null, progNote = null;
+        (int X, int Y, int W, int H)? crop = null;
+        (int X, int Y, int W, int H, int DurationMs, int MaxFrames, int? ClickFirstX, int? ClickFirstY)? temporal = null;
+
+        // 1. Parse capture_temporal_events with click_first_x/y
+        var tempItem = System.Text.Json.Nodes.JsonNode.Parse("""
+        {
+            "type": "function_call",
+            "call_id": "call_temp_1",
+            "name": "capture_temporal_events",
+            "arguments": "{\"x\":200,\"y\":150,\"width\":700,\"height\":450,\"duration_ms\":4000,\"max_frames\":5,\"click_first_x\":640,\"click_first_y\":440}"
+        }
+        """)!;
+        ResponsesClient.ParseCompletedOutputItem(tempItem, snap, actions, callIds, mems,
+            ref done, ref esc, ref escReason, ref crop, ref progNote, 12, ref temporal);
+        Assert.NotNull(temporal);
+        Assert.Equal((200, 150, 700, 450, 4000, 5, (int?)640, (int?)440), temporal!.Value);
+
+        // 2. Parse watch_and_click_change + type_text(mode='keystrokes')
+        var actItem = System.Text.Json.Nodes.JsonNode.Parse("""
+        {
+            "type": "function_call",
+            "call_id": "call_act_2",
+            "name": "execute_desktop_actions",
+            "arguments": "{\"actions\":[{\"type\":\"watch_and_click_change\",\"x\":240,\"y\":180,\"width\":800,\"height\":420,\"mode\":\"centroid\",\"repeat_count\":30,\"timeout_ms\":15000},{\"type\":\"type_text\",\"text\":\"Hello, world.\",\"mode\":\"keystrokes\"}]}"
+        }
+        """)!;
+        ResponsesClient.ParseCompletedOutputItem(actItem, snap, actions, callIds, mems,
+            ref done, ref esc, ref escReason, ref crop, ref progNote, 12, ref temporal);
+        Assert.Equal(2, actions.Count);
+        Assert.Equal("watch_and_click_change", actions[0].Type);
+        Assert.Equal(240, actions[0].X);
+        Assert.Equal(800, actions[0].Width);
+        Assert.Equal(30, actions[0].RepeatCount);
+        Assert.Equal("centroid", actions[0].Mode);
+        Assert.True(ResponsesClient.ValidAction(actions[0]));
+        Assert.Equal("keystrokes", actions[1].Mode);
+        Assert.True(ResponsesClient.ValidAction(actions[1]));
+    }
+
+    [Fact]
+    public void V130_ShortVisualCompaction_NaturalTurbo_And_TurkishCommentaryRouting()
+    {
+        // Short visual compaction prevents 12-step screenshot bloat (+550ms)
+        Assert.Equal(5, AgentOrchestrator.GetCompactionIntervalSteps(continuousLoop: true, turboMode: false));
+        Assert.Equal(5, AgentOrchestrator.GetCompactionIntervalSteps(continuousLoop: false, turboMode: true));
+        Assert.Equal(8, AgentOrchestrator.GetCompactionIntervalSteps(continuousLoop: false, turboMode: false));
+
+        // Natural speed phrases trigger Turbo without breaking routine tasks
+        Assert.True(AgentOrchestrator.IsTurboSpeedRequested("bunu seri yap kanka"));
+        Assert.True(AgentOrchestrator.IsTurboSpeedRequested("hedefi anında tıkla"));
+        Assert.True(AgentOrchestrator.IsTurboSpeedRequested("çabuk bitir"));
+        Assert.False(AgentOrchestrator.IsTurboSpeedRequested("raporu masaüstüne kaydet"));
+
+        // Live Vision / Reflex / Keystroke guidance present in DesktopInstructions
+        Assert.Contains("capture_temporal_events", AgentOrchestrator.DesktopInstructions);
+        Assert.Contains("watch_and_click_change", AgentOrchestrator.DesktopInstructions);
+        Assert.Contains("mode='keystrokes'", AgentOrchestrator.DesktopInstructions);
+    }
+
+    [Fact]
+    public async Task V130_TurkishConversationalCommentary_RoutesToChatWithoutFalseDesktopTriggers()
+    {
+        var replay = new MockReplayHandler();
+        using var http = new HttpClient(replay) { Timeout = TimeSpan.FromSeconds(10) };
+        var settings = new AppSettings { MicrophoneEnabled = false, EnableLocalOcr = false, SaveDiagnosticLogs = false };
+        var secrets = new DpapiSecretStore(_dir.FullName);
+        secrets.SaveApiKey("local-test-only");
+        using var memory = new MemoryStore(_dir.FullName);
+        using var budget = new CostBudgetTracker(settings, _dir.FullName);
+        var decisions = new DecisionsClient(http, settings, secrets, budget);
+        var router = new AdaptiveModelRouter(settings, new LocalFastPathExecutor(), decisions, memory);
+
+        int decisionCalls = 0;
+        replay.Reply = (_, _) => { decisionCalls++; return Task.FromResult("""{"answers":[]}"""); };
+
+        foreach (var phrase in new[]
+        {
+            "Test 17'ye kadar geldim. Sayıyı hatırlayıp yazmana helal olsun.",
+            "Zaten aynı sitedeydik de farklı bir teste geçemedik ama neyse.",
+            "Tamam, bu testler de güzel geçti. Tamam, başka bir test açacağım sana.",
+            "Ozan, sen hatırlayıp ve kare seçmede ya da direkt göremediğin için sıkıntı yaşıyorsun, benim anladığım kadarıyla."
+        })
+        {
+            var r = await router.RouteAsync(phrase, InputOrigin.Voice, null, 0, "t-comm");
+            Assert.False(r.AllowDesktopActions, $"Conversational commentary must NOT trigger desktop tools: {phrase}");
+            Assert.Equal(ModelTier.LunaMedium, r.PrimaryModel);
+        }
+        Assert.Equal(0, decisionCalls);
+
+        // Explicit imperative alongside commentary STILL routes to desktop execution!
+        var rCmd = await router.RouteAsync("Başka bir test açacağım sana, hadi başla", InputOrigin.Voice, null, 0, "t-cmd");
+        Assert.True(rCmd.AllowDesktopActions);
+    }
+
+    [Fact]
+    public async Task V130_Orchestrator_HandlesCaptureTemporalEventsEndToEnd_WithZeroHallucination()
+    {
+        var replay = new MockReplayHandler();
+        using var http = new HttpClient(replay) { Timeout = TimeSpan.FromSeconds(10) };
+        var settings = new AppSettings { MicrophoneEnabled = false, EnableLocalOcr = false, SaveDiagnosticLogs = false, DailyBudgetUsd = 5 };
+        var secrets = new DpapiSecretStore(_dir.FullName);
+        secrets.SaveApiKey("local-test-only");
+        using var memory = new MemoryStore(_dir.FullName);
+        using var budget = new CostBudgetTracker(settings, _dir.FullName);
+        var decisions = new DecisionsClient(http, settings, secrets, budget);
+        var fast = new LocalFastPathExecutor();
+        using var screen = new ScreenCaptureEngine(settings);
+        var input = new NativeInputEngine();
+        var uia = new UiAutomationEngine();
+        using var monitor = new UserTakeoverMonitor();
+        var safety = new ActionSafetyPolicy();
+        var responses = new ResponsesClient(http, settings, secrets, budget);
+        using var agent = new AgentOrchestrator(settings, secrets, screen, new(settings), input, uia, monitor,
+            new(settings, input, uia, screen, safety, new(), monitor), new(http, settings, secrets, budget),
+            new(settings, secrets, budget), decisions, responses, new(settings, fast, decisions, memory),
+            fast, memory, budget, safety, new());
+
+        static string SseCall(string id, string fnName, object args)
+        {
+            var evt = new
+            {
+                type = "response.completed",
+                response = new
+                {
+                    id,
+                    output = new object[]
+                    {
+                        new { type = "function_call", call_id = $"c_{id}", name = fnName, arguments = JsonSerializer.Serialize(args) }
+                    }
+                }
+            };
+            return "data: " + JsonSerializer.Serialize(evt) + "\n\n";
+        }
+
+        int turn = 0;
+        string? secondTurnPrompt = null;
+        bool secondTurnHadStoryboardImage = false;
+
+        replay.Reply = (body, _) =>
+        {
+            if (body["questions"] != null)
+                return Task.FromResult("""{"answers":[{"name":"route_target","choice":"routine_desktop","confidence":0.99}]}""");
+            turn++;
+            if (turn == 1)
+            {
+                return Task.FromResult(SseCall("tm1", "capture_temporal_events", new
+                {
+                    x = 100, y = 100, width = 360, height = 240, duration_ms = 650, max_frames = 3
+                }));
+            }
+            var content = body["input"]!.AsArray().Last()!["content"]!.AsArray();
+            secondTurnPrompt = content[0]!["text"]!.GetValue<string>();
+            secondTurnHadStoryboardImage = content.Any(c => c?["type"]?.GetValue<string>() == "input_image");
+            return Task.FromResult(SseCall("tm2", "mark_task_complete", new { summary = "Geçici görsel olay taraması tamamlandı." }));
+        };
+
+        var result = await agent.SubmitCommandAsync("Ekranda anlık beliren bildirimi veya yanıp sönen kareyi yakala");
+        Assert.True(result.Succeeded, result.StatusSummary);
+        Assert.Equal(2, turn);
+        Assert.NotNull(secondTurnPrompt);
+        Assert.Contains("TEMPORAL_STORYBOARD", secondTurnPrompt!);
+        Assert.True(secondTurnHadStoryboardImage, "Storyboard image must be delivered to the next vision turn!");
+    }
 }

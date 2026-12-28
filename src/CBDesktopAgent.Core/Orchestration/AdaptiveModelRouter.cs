@@ -37,7 +37,7 @@ public sealed class AdaptiveModelRouter
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex RoutineDesktopIndicators = new(
-        @"\b(tıkla\w*|click\w*|yaz\w*|type|çiz\w*|çizgi|çizim|ekle\w*|işaretle\w*|belirt\w*|draw|mark|sil\w*|delete|seç\w*|select|kaydet\w*|save|klasör\w*|folder|dosya\w*|file|not defteri|notepad|tarayıcı\w*|browser|sekme\w*|tab|ara|arat\w*|search|scroll|kaydır\w*|aşağı\s+in\w*|indir\w*|yukarı\s+çık\w*|yorumlar\w*|pencere\w*|window|büyüt\w*|küçült\w*|kopyala\w*|copy|yapıştır\w*|paste|aç|açar\s*mısın|açıyor\s*musun|açıp|open|kapat\w*|close|gönder\w*|send|mail|e-posta|mesaj\w*|message|beğen\w*|profil\w*|chrome|brave|youtube|chess|tradingview|gocharting|gir\w*|geç\w*|gelir\s*misin|sürükle\w*|taşı\w*|doldur\w*|düzenle\w*|güncelle\w*|değiştir\w*|sırala\w*|filtrele\w*|bas\w*|oluştur\w*|kur\w*|yükle\w*|devam\s+et\w*|devam\s+eder\s*misin|tamamla\w*|bitir\w*|tekrar\s+dene\w*|oyna\w*|kazan\w*|hamle|daha\s+hızlı|hızlan\w*|dur\s+diyene\s+kadar|tüm\s+testler\w*|bütün\s+testler\w*|hepsini\s+yap\w*|testleri\s+yap\w*|play|win|continue|create|move|finish|upload|edit|update|sort|filter)\b",
+        @"\b(tıkla\w*|click\w*|yaz\w*|type|çiz\w*|çizgi|çizim|ekle\w*|işaretle\w*|belirt\w*|draw|mark|sil\w*|delete|seç\w*|select|kaydet\w*|save|klasör\w*|folder|dosya\w*|file|not defteri|notepad|tarayıcı\w*|browser|sekme\w*|tab|ara|arat\w*|search|scroll|kaydır\w*|aşağı\s+in\w*|indir\w*|yukarı\s+çık\w*|yorumlar\w*|pencere\w*|window|büyüt\w*|küçült\w*|kopyala\w*|copy|yapıştır\w*|paste|aç|açar\s*mısın|açıyor\s*musun|açıp|open|kapat\w*|close|gönder\w*|send|mail|e-posta|mesaj\w*|message|beğen\w*|profil\w*|chrome|brave|youtube|chess|tradingview|gocharting|gir\w*|geç\w*|gelir\s*misin|sürükle\w*|taşı\w*|doldur\w*|düzenle\w*|güncelle\w*|değiştir\w*|sırala\w*|filtrele\w*|bas\w*|başla\w*|oluştur\w*|kur\w*|yükle\w*|devam\s+et\w*|devam\s+eder\s*misin|tamamla\w*|bitir\w*|tekrar\s+dene\w*|oyna\w*|kazan\w*|hamle|daha\s+hızlı|hızlan\w*|dur\s+diyene\s+kadar|tüm\s+testler\w*|bütün\s+testler\w*|hepsini\s+yap\w*|testleri\s+yap\w*|play|win|continue|create|move|finish|upload|edit|update|sort|filter)\b",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex AffirmativeContinuationRegex = new(
@@ -59,6 +59,21 @@ public sealed class AdaptiveModelRouter
     private static readonly Regex ExplicitImperativeActionRegex = new(
         @"(?i)\b(tıkla\w*|click\w*|aç(?:ar\s*mısın|abilir\s*misin|ıp|\s|$)|open|kapat\w*|close|kaydır\w*|scroll|doldur\w*|fill|sil(?:er|in|\s|$)|delete|gönder\w*|send|bas(?:ar\s*mısın|\s|$)|press|seç\w*|select|düzenle\w*|edit|güncelle\w*|update|sırala\w*|sort|filtrele\w*|filter|oynat\w*|durdur\w*|yapıştır\w*|paste|kopyala\w*|copy|sürükle\w*|taşı\w*|oluştur\w*|kur\w*|yükle\w*|yazar\s*mısın|yaz(?:sana|abilir\s*misin|ıp)|type|write|gelir\s*misin|geç\w*|git)\b",
         RegexOptions.Compiled);
+
+    private static readonly Regex ConversationalCommentaryRegex = new(
+        @"(?i)(?:\b(?:helal\s+olsun|aferin|eline\s+sağlık|bravo|harikasın|süpersin|güzel\s+geçti|iyi\s+geçti|anladığım\s+kadarıyla|sıkıntı\s+yaşıyorsun|açacağım|göstereceğim|deneyeceğim|bakacağım|alacağım|geçemedik|yapamadık|yapamadım|kaldın\s+sen|ama\s+neyse)\b)",
+        RegexOptions.Compiled);
+
+    internal static bool IsConversationalCommentary(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return false;
+        var trimmed = text.Trim();
+        if (!ConversationalCommentaryRegex.IsMatch(trimmed)) return false;
+        // If user ALSO gave an explicit imperative command to the agent ("başka test açacağım, hadi başla"), let desktop routing win!
+        if (Regex.IsMatch(trimmed, @"(?i)\b(başla\w*|tıklar\s*mısın|yapar\s*mısın|açar\s*mısın|kapat(?:ır\s*mısın)?|yazar\s*mısın|kaydır\w*|durdur\w*|devam\s+et|dene\s*$|start|click|open)\b"))
+            return false;
+        return true;
+    }
 
     internal static bool IsReadOnlyScreenQuestion(string? text)
     {
@@ -213,7 +228,7 @@ public sealed class AdaptiveModelRouter
         }
 
         bool isText = origin == InputOrigin.Text;
-        bool isReadOnlyQuestion = IsReadOnlyScreenQuestion(userCommand);
+        bool isReadOnlyQuestion = IsReadOnlyScreenQuestion(userCommand) || IsConversationalCommentary(userCommand);
         bool hasComplexSignal = !isReadOnlyQuestion && ComplexIndicators.Matches(userCommand).Select(m => m.Value).Distinct().Count() >= 2;
         bool hasLiveLookupSignal = LiveWebLookupIndicators.IsMatch(userCommand);
         bool hasRoutineSignal = !isReadOnlyQuestion && (RoutineDesktopIndicators.IsMatch(userCommand) || hasLiveLookupSignal);

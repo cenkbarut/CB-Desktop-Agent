@@ -80,7 +80,10 @@ public sealed class DesktopAction
     public string? Description { get; set; }
 
     [JsonPropertyName("mode")]
-    public string? Mode { get; set; } // create, overwrite, append, replace
+    public string? Mode { get; set; } // write_text_file: create/overwrite/append/replace; type_text: keystrokes/auto; watch_and_click_change: centroid/fixed
+
+    [JsonPropertyName("repeat_count")]
+    public int? RepeatCount { get; set; }
 
     [JsonPropertyName("find_text")]
     public string? FindText { get; set; }
