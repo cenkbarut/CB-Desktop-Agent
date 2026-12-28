@@ -1,9 +1,17 @@
-# CB Desktop Agent v1.5.0
+# CB Desktop Agent v1.6.0
 
 **Developed by Cenk Barut**  
 Target Platform: Windows 10 (Build 19041+) & Windows 11 x64 (.NET 10 / WPF)
 
 Modern, multilingual, economical, adaptive Windows AI Computer Use Agent powered by your own OpenAI API key (BYOK), with **text-only animated streaming responses** (AI voice output / TTS permanently disabled).
+
+## What's New in v1.6.0
+
+- **Universal Dynamic-Title Normalization & Continuous Local `rapid_click` (R1):** `IsSignificantTitleChange` normalizes live-ticking tab counters (`55 cookies` ↔ `11,088 cookies`, clock timers, percentages, currency tickers, Chromium memory usage badges) while preserving real page/tab/episode navigation — eliminating false `Pre-Action Stale Guard` aborts and premature `rapid_click` stops. Adds `rapid_click(continuous=true)` (`~45–50 CPS` local `$0` burst with zero cloud freezes until stopped, Takeover, or page navigation).
+- **Strict Single-Resolution Coordinate Space Invariant (R2):** Removes mid-task `1280 px` ↔ `960 px` resolution switching so every full-screen snapshot, UIA `click=(x,y)`, and `TASK_SCRATCHPAD` entry stays on the exact same 1:1 coordinate grid (`0` scale drift).
+- **Option A Hybrid Routing (0 ms Idle Decisions) & Smart `negation-guard` (R3):** 100% of typed commands and full 4+ word spoken commands bypass the blind text-only Decisions API (`-300..1000 ms` latency), going straight to `gpt-6-luna` with screen + tools (or 0 ms read-only chat for clear questions like `"ne buldun?"` / `"şu ana kadar ne yaptın?"`), permanently eliminating toolless chatbot refusals on `"bu testi yapar mısın?"` and `"evet hadi hızlıca"`. Reserves Decisions strictly for short 1–3 word voice mic-noise gating (`"Tam kroma."`) and parallel mid-task free-form speech classification. Refines `negation-guard` so conversational assistant feedback (`"bana birdaha böyle sorular yazma"`) never triggers robotic cancellation while preserving 100% strict desktop action prohibitions.
+- **Smooth Single-Tab Browser Research & Obstacle Persistence (R4):** `navigate_url` waits cleanly past placeholder titles (`"Yeni Sekme"`, `"New Tab"`, `"Adsız"`, `"about:blank"`) until the real destination page loads; opens ONE research tab (`new_tab=true`) and reuses it (`new_tab=false`) instead of spawning duplicate Google tabs; adds tab-switch & clipboard-copy settle plus a smart search-result link-click peek to prevent stale-guard round-trip waste; resets the fruitless search counter whenever a real article/site is opened and read; enforces dismissing cookie/ad banners and scrolling to read full content before summarizing.
+- **Accurate Task Outcome Accounting & Anti-Passive Prompts (R5):** Records `live-steering` updates cleanly as `Succeeded = true`, accurately marks verified direct-text answers and Option A conversational replies as succeeded (while keeping `VERIFICATION_GUARD` 100% strict after errors), and explicitly forbids passive `"click Start / send a screenshot"` responses.
 
 ## What's New in v1.5.0
 

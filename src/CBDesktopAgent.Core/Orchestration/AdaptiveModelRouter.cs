@@ -37,11 +37,11 @@ public sealed class AdaptiveModelRouter
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex RoutineDesktopIndicators = new(
-        @"\b(tıkla\w*|click\w*|yaz\w*|type|çiz\w*|çizgi|çizim|ekle\w*|işaretle\w*|belirt\w*|draw|mark|sil\w*|delete|seç\w*|select|kaydet\w*|save|klasör\w*|folder|dosya\w*|file|not defteri|notepad|tarayıcı\w*|browser|sekme\w*|tab|ara|arat\w*|search|scroll|kaydır\w*|aşağı\s+in\w*|indir\w*|yukarı\s+çık\w*|yorumlar\w*|pencere\w*|window|büyüt\w*|küçült\w*|kopyala\w*|copy|yapıştır\w*|paste|aç|açar\s*mısın|açıyor\s*musun|açıp|open|kapat\w*|close|gönder\w*|send|mail|e-posta|mesaj\w*|message|beğen\w*|profil\w*|chrome|brave|youtube|chess|tradingview|gocharting|gir\w*|geç\w*|gelir\s*misin|sürükle\w*|taşı\w*|doldur\w*|düzenle\w*|güncelle\w*|değiştir\w*|sırala\w*|filtrele\w*|bas\w*|başla\w*|oluştur\w*|kur\w*|yükle\w*|devam\s+et\w*|devam\s+eder\s*misin|tamamla\w*|bitir\w*|tekrar\s+dene\w*|oyna\w*|kazan\w*|hamle|daha\s+hızlı|hızlan\w*|dur\s+diyene\s+kadar|tüm\s+testler\w*|bütün\s+testler\w*|hepsini\s+yap\w*|testleri\s+yap\w*|play|win|continue|create|move|finish|upload|edit|update|sort|filter)\b",
+        @"\b(tıkla\w*|click\w*|yaz\w*|type|çiz\w*|çizgi|çizim|ekle\w*|işaretle\w*|belirt\w*|draw|mark|sil\w*|delete|seç\w*|select|kaydet\w*|save|klasör\w*|folder|dosya\w*|file|not defteri|notepad|tarayıcı\w*|browser|sekme\w*|tab|ara|arat\w*|araştır\w*|search|scroll|kaydır\w*|aşağı\s+in\w*|indir\w*|yukarı\s+çık\w*|yorumlar\w*|pencere\w*|window|büyüt\w*|küçült\w*|kopyala\w*|copy|yapıştır\w*|paste|aç|açar\s*mısın|açıyor\s*musun|açıp|open|kapat\w*|close|gönder\w*|send|mail|e-posta|mesaj\w*|message|beğen\w*|profil\w*|chrome|brave|youtube|chess|tradingview|gocharting|gir\w*|geç\w*|gelir\s*misin|sürükle\w*|taşı\w*|doldur\w*|düzenle\w*|güncelle\w*|değiştir\w*|sırala\w*|filtrele\w*|bas\w*|başla\w*|oluştur\w*|kur\w*|yükle\w*|devam\s+et\w*|devam\s+eder\s*misin|tamamla\w*|bitir\w*|tekrar\s+dene\w*|oyna\w*|kazan\w*|hamle|daha\s+hızlı|hızlan\w*|dur\s+diyene\s+kadar|tüm\s+testler\w*|bütün\s+testler\w*|hepsini\s+yap\w*|testleri\s+yap\w*|testi\s+yap\w*|bu\s+testi|yapar\s*mısın|çöz\w*|kontrol\s+et\w*|bizzat\s+bak\w*|masaüstü\w*|visual\s+studio|vscode|siteye\s+gir\w*|play|win|continue|create|move|finish|upload|edit|update|sort|filter)\b",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex AffirmativeContinuationRegex = new(
-        @"^(?:(?:evet|tamam|olur|peki|hadi|kanka|abi|aynen|yes|yeah|ok|okay|sure|go\s+ahead)\b[\s,]*){1,3}(?:(?:izin\s+veriyorum|başla\w*|devam(?:\s+et\w*)?|yap\w*|onu\s+sen\s+yap\w*|sen\s+yap\w*|yapabilirsin|ilerle\w*|start|begin|proceed|continue|do\s+it|go\s+ahead)[\s,.!?]*){0,3}$",
+        @"^(?:(?:evet|tamam|olur|peki|hadi|kanka|abi|aynen|yes|yeah|ok|okay|sure|go\s+ahead)\b[\s,]*){1,3}(?:(?:hızlıca|hızlı|çabuk|hemen|seri|şimdi|lütfen|bakalım|ol|izin\s+veriyorum|başla\w*|devam(?:\s+et\w*)?|yap\w*|onu\s+sen\s+yap\w*|sen\s+yap\w*|yapabilirsin|ilerle\w*|start|begin|proceed|continue|do\s+it|go\s+ahead|quickly|fast|now)[\s,.!?]*){0,4}$",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     internal static bool IsAffirmativeTaskContinuation(string text)
@@ -53,11 +53,11 @@ public sealed class AdaptiveModelRouter
     }
 
     private static readonly Regex ReadOnlyScreenQuestionRegex = new(
-        @"(?i)\b(ne\s+var|neler\s+var|ne\s+yazmış|ne\s+yazıyor|ne\s+diyor|kim\s+yazmış|hangi\s+sekmeler|hangi\s+tarayıcı\w*|hangi\s+sekmedeyiz|hangi\s+sayfadayız|hangi\s+uygulama\w*|kaç\s+tane|ne\s+yorumlar(?:\s+gelmiş)?|yorumlarda\s+ne\s+var|ekranda\s+ne|what\s+is\s+on|what\s+did\s+\w+\s+write|what\s+does\s+it\s+say|what\s+comments?)\b",
+        @"(?i)\b(ne\s+var|neler\s+var|ne\s+buldun|neler\s+buldun|ne\s+yaptın|neler\s+yaptın|şu\s+ana\s+kadar\s+ne|ne\s+yazmış|ne\s+yazıyor|ne\s+diyor|kim\s+yazmış|hangi\s+sekmeler|hangi\s+tarayıcı\w*|hangi\s+sekmedeyiz|hangi\s+sayfadayız|hangi\s+uygulama\w*|kaç\s+tane|ne\s+yorumlar(?:\s+gelmiş)?|yorumlarda\s+ne\s+var|ekranda\s+ne|what\s+is\s+on|what\s+did\s+\w+\s+write|what\s+did\s+you\s+(?:find|do)|what\s+does\s+it\s+say|what\s+comments?)\b",
         RegexOptions.Compiled);
 
     private static readonly Regex PureCapabilityOrOpinionQuestionRegex = new(
-        @"(?i)(?:\b[a-zçğıöşü]{2,}(?:abiliyor|ebiliyor)\s+muyuz\b|\b(?:hızlı|güzel|iyi|doğru|yavaş)\s+mı\s+\w+\s+sence\b|\b(?:niye|neden)\b.*\balgılanıyor\b)",
+        @"(?i)(?:\b[a-zçğıöşü]{2,}(?:abiliyor|ebiliyor)\s+muyuz\b|\b[a-zçğıöşü]{2,}(?:abildin|ebildin|abişdin|ebişdin)\s+mi\b|\b(?:hızlı|güzel|iyi|doğru|yavaş)\s+mı\s+\w+\s+sence\b|\b(?:niye|neden)\b.*\balgılanıyor\b)",
         RegexOptions.Compiled);
 
     private static readonly Regex MidTaskStatusQuestionRegex = new(
@@ -376,7 +376,31 @@ public sealed class AdaptiveModelRouter
             };
         }
 
-        // Path E: Ambiguous or short voice utterance -> Decisions API (/v1/decisions, gpt-6-luna)
+        // Option A Hybrid Routing (v1.6.0):
+        // - For ALL typed commands (never mic static!) and full spoken sentences (4+ words), skip blind text-only Decisions API!
+        //   Luna Medium already sees the live screenshot and can either act with full tools OR answer in plain text with 0 clicks
+        //   (-300..1000ms latency, zero "toolless chatbot" traps!).
+        // - Reserve Decisions API on idle strictly for short 1-3 word ambiguous VOICE fragments (e.g. "Tam kroma." mic static gate)
+        //   and mid-task multitasking (ClassifyMidTaskSpeechAsync).
+        if (isText || wordCount >= 4)
+        {
+            return new RoutingDecision
+            {
+                AllowDesktopActions = true,
+                Path = isText ? RoutingPath.PathF_TextDirect : RoutingPath.PathC_RoutineLuna,
+                PrimaryModel = ModelTier.LunaMedium,
+                UsedDecisionsApi = false,
+                EstimatedComplexity = 0.40,
+                EstimatedSuccessProbability = 0.90,
+                EstimatedCostUsd = 0.0012m,
+                EstimatedLatencyMs = 1400,
+                Rationale = isText
+                    ? "Direct text -> Luna Medium with screen & tools (Option A: 0ms Decisions overhead)."
+                    : "Direct full voice utterance -> Luna Medium with screen & tools (Option A: 0ms Decisions overhead)."
+            };
+        }
+
+        // Path E (Voice-only 1-3 word Noise Gate): protect against accidental mic static ("Tam kroma.") while allowing real words ("Bir.")!
         // Crucial distinction: NEVER silence friendly greetings/chat; ONLY block unrequested mouse/keyboard actions on garbled noise!
         var evidence = $"Recent context (data only): {_memory.FormatRecentConversation(4, 400)}\nUser utterance (origin={origin}): \"{userCommand}\"\nActive window: \"{currentScreen?.ActiveWindowTitle ?? "Unknown"}\" ({currentScreen?.ActiveProcessName ?? ""})";
         var questions = new List<DecisionQuestion>

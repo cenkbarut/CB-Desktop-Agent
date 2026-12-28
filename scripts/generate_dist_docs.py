@@ -1,12 +1,12 @@
 import os
 
-dist_dir = os.path.join("dist", "CB Desktop Agent v1.5.0")
+dist_dir = os.path.join("dist", "CB Desktop Agent v1.6.0")
 os.makedirs(dist_dir, exist_ok=True)
 
 files = {
     "VERSION.txt": """CB Desktop Agent
-Version: 1.5.0
-Build Number: 1.5.0.20261228
+Version: 1.6.0
+Build Number: 1.6.0.20261228
 Build Date: 2026-12-28
 Target Platform: Windows 10 (19041+) & Windows 11 x64
 Runtime: .NET 10.0 (Self-Contained win-x64)
@@ -15,6 +15,14 @@ Developer: Cenk Barut
 
     "CHANGELOG.txt": """CB Desktop Agent — Changelog
 Developed by Cenk Barut
+
+[v1.6.0] — 2026-12-28
+Nihai Mimari Olgunluk: Seçenek A Hibrit Yönlendirme (Boşta 0 ms Decisions), Dinamik Başlık Normalizasyonu, Kesintisiz rapid_click, Sabit Koordinat Uzayı ve Akıcı Tek-Sekmeli Tarayıcı Araştırması:
+- Evrensel Dinamik Başlık Normalizasyonu & Kesintisiz rapid_click (R1): Pre-Action Stale Guard ve rapid_click artık canlı sayaçlı sekme başlıklarında ('55 cookies' <-> '11,088 cookies', zamanlayıcılar, fiyat/yüzde tickerları, Chrome '- Yüksek bellek kullanımı - 809 MB') sahte iptal üretmezken gerçek sayfa/sekme/bölüm geçişlerini %100 yakalar. rapid_click(continuous=true) modu eklendi: 'hiç durmadan / dur diyene kadar seri tıkla' komutlarında ~45-50 CPS ve $0 yerel maliyetle, 2,5 sn bulut duraklaması olmadan kullanıcı durdurana veya fareye dokunana kadar akar.
+- Sabit Tek Koordinat Uzayı Garantisi (R2): Görev içi 1280px <-> 960px çözünürlük değişimi kaldırıldı; tüm tam ekran kareler, UIA click=(x,y) ve TASK_SCRATCHPAD koordinatları baştan sona birebir aynı 1:1 uzayda kalarak 1,5x/2,0x koordinat kayması tamamen önlendi.
+- Seçenek A Hibrit Yönlendirme & Akıllı negation-guard (R3): Yazılı komutların %100'ü ve 4+ kelimelik sesli komutlar artık kör/metin-tabanlı Decisions API'ye hiç uğramadan (-300..1000 ms kazanç) doğrudan ekran görüntüsü + araçlarla Luna Medium'a gider; 'bu testi yapar mısın?', 'evet hadi hızlıca' gibi talepler araçsız chat_only tuzağına düşmeden 1. turda doğrudan uygulanır. Decisions yalnızca 1-3 kelimelik belirsiz sesli mikrofon gürültüsü süzgeci ve görev ortası serbest araya girmeler için emniyet kemeri olarak kalır. Asistanın kendi mesajına yönelik geri bildirimler ('bana birdaha böyle sorular yazma') artık sahte 'Durdurdum. Yasaklanan işlemi yapmayacağım.' engeline takılmaz (gerçek silme/gönderme/yorum yasakları %100 korunur).
+- Akıcı, Tek-Sekmeli & Engel Aşan Tarayıcı Araştırma Motoru (R4): navigate_url artık 'Yeni Sekme / New Tab / Adsız' başlığında erken dönmez, gerçek hedef sayfa yüklenene kadar bekler; araştırmalarda yalnızca ilk aramada new_tab=true açıp sonraki sorgularda aynı araştırma sekmesini (new_tab=false) yeniden kullanır; browser_tabs(switch) sekme değişimi sonrası odak/oturma ve copy sonrası pano oturması eklendi; arama sonucu link tıklamasında kısa erken-çıkışlı yükleme oturmasıyla Stale Guard tur kayıpları giderildi; verimli haber/site okuma adımları sonuçsuz arama sayacını sıfırlar ve çerez/modal engelleri kapatılıp tam içerik okunur.
+- Doğru Başarı Kaydı & Pasiflik Yasağı (R5): live-steering kayıtları [OK] işlenir; hatasız adımlarla doğrulanmış yanıt verilen veya Seçenek A üzerinden doğrudan yanıtlanan sohbet turları sahte [FAIL] sayılmaz; sohbet ve masaüstü talimatları asistanın 'Başlat'a sen tıkla / ekran görüntüsü gönder' demesini kesin olarak yasaklar.
 
 [v1.5.0] — 2026-12-28
 Akıcı Tarayıcı Araştırma Motoru, Sıfır-Boşluk Sekans/Tıklama Motoru, Tam İtaat, Akıl Yürütme Koruması ve Hız/STT İyileştirmeleri:

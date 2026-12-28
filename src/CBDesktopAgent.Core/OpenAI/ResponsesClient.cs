@@ -879,6 +879,10 @@ public sealed class ResponsesClient
         if (a.Type == "navigate_url" && string.IsNullOrWhiteSpace(a.Url))
             a.Url = (a.AppOrPath ?? a.Text)?.Trim();
 
+        // Normalize rapid_click mode='continuous' -> continuous=true
+        if (a.Type == "rapid_click" && string.Equals(a.Mode, "continuous", StringComparison.OrdinalIgnoreCase))
+            a.Continuous = true;
+
         // Normalize set_volume from text ("50%") if delta_y omitted
         if (a.Type == "set_volume" && !a.DeltaY.HasValue && !string.IsNullOrWhiteSpace(a.Text))
         {
@@ -977,7 +981,7 @@ public sealed class ResponsesClient
                                 ["target_automation_id"] = new JsonObject { ["type"] = "string" },
                                 ["app_or_path"] = new JsonObject { ["type"] = "string", ["description"] = "App name/path, URL, or user-profile file/folder path (supports Desktop\\..., Documents\\..., Downloads\\..., %USERPROFILE%)." },
                                 ["arguments"] = new JsonObject { ["type"] = "string" },
-                                ["mode"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("create", "overwrite", "append", "replace", "keystrokes", "auto", "centroid", "fixed", "list", "switch", "close_matching", "keep_only"), ["description"] = "write_text_file: create/overwrite/append/replace; type_text: keystrokes/auto; watch_and_click_change: centroid (new target center) or fixed (ROI center); browser_tabs: list/switch/close_matching/keep_only." },
+                                ["mode"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("create", "overwrite", "append", "replace", "keystrokes", "auto", "centroid", "fixed", "list", "switch", "close_matching", "keep_only", "continuous"), ["description"] = "write_text_file: create/overwrite/append/replace; type_text: keystrokes/auto; watch_and_click_change: centroid (new target center) or fixed (ROI center); browser_tabs: list/switch/close_matching/keep_only; rapid_click: continuous (until stopped/takeover)." },
                                 ["repeat_count"] = new JsonObject { ["type"] = "integer", ["description"] = "For watch_and_click_change: max visual-change clicks to execute locally at ~40-120ms ($0 cost, 1..35)." },
                                 ["click_first_x"] = new JsonObject { ["type"] = "integer", ["description"] = "Optional screenshot X (>0) to click INSIDE watch_and_click_change immediately before watching (e.g. Aim Trainer Target #1 or Reaction Time Start). OMIT completely if not needed; NEVER pass 0." },
                                 ["click_first_y"] = new JsonObject { ["type"] = "integer", ["description"] = "Optional screenshot Y (>0) to click INSIDE watch_and_click_change immediately before watching. OMIT completely if not needed; NEVER pass 0." },
@@ -985,9 +989,10 @@ public sealed class ResponsesClient
                                 ["keep_tabs"] = new JsonObject { ["type"] = "array", ["items"] = new JsonObject { ["type"] = "string" }, ["description"] = "For browser_tabs mode='keep_only': list of tab title keywords to KEEP (e.g. ['Daha 17', 'Kanal D']); surgically closes all other tabs ONLY after verifying every keep target exists!" },
                                 ["target_tabs"] = new JsonObject { ["type"] = "array", ["items"] = new JsonObject { ["type"] = "string" }, ["description"] = "For browser_tabs mode='close_matching': list of tab title keywords to close." },
                                 ["tab_index"] = new JsonObject { ["type"] = "integer", ["description"] = "For browser_tabs mode='switch': exact 1-based tab number from OPEN_TABS list (e.g. 5) so similar titles never collide!" },
-                                ["url"] = new JsonObject { ["type"] = "string", ["description"] = "For navigate_url: direct URL (https://...) OR plain search query (automatically opens Google search cleanly without Omnibox race conditions!)." },
-                                ["new_tab"] = new JsonObject { ["type"] = "boolean", ["description"] = "For navigate_url: set true when searching/opening a new site so the user's current content tab is NEVER overwritten!" },
-                                ["duration_ms"] = new JsonObject { ["type"] = "integer", ["description"] = "For rapid_click: local burst-click duration in ms (200..10000, e.g. 5200 for 5-second Click Speed CPS test; ~45-50 CPS at $0 cost)." },
+                                ["url"] = new JsonObject { ["type"] = "string", ["description"] = "For navigate_url: direct URL (https://...) OR plain search query (automatically opens Google search cleanly and waits for the real page to load!)." },
+                                ["new_tab"] = new JsonObject { ["type"] = "boolean", ["description"] = "For navigate_url: set true ONCE on your first search/site so the user's open tabs are preserved, then set false to reuse that same research tab for follow-up searches/links!" },
+                                ["duration_ms"] = new JsonObject { ["type"] = "integer", ["description"] = "For rapid_click: local burst-click duration in ms (200..10000, e.g. 5200 for 5-second Click Speed CPS test; ~45-50 CPS at $0 cost). Ignored when continuous=true." },
+                                ["continuous"] = new JsonObject { ["type"] = "boolean", ["description"] = "For rapid_click: set true when user asks to click continuously / endlessly until stopped ('hiç durmadan', 'dur diyene kadar seri tıkla') — runs locally at ~45-50 CPS ($0 cost, zero cloud pauses) until stopped or takeover!" },
                                 ["find_text"] = new JsonObject { ["type"] = "string", ["description"] = "Exact substring to replace when write_text_file mode='replace'." },
                                 ["start_line"] = new JsonObject { ["type"] = "integer", ["description"] = "1-based start line for read_text_file." },
                                 ["max_lines"] = new JsonObject { ["type"] = "integer", ["description"] = "Max lines to read for read_text_file (default 140)." },

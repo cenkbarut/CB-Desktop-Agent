@@ -489,9 +489,14 @@ public sealed class ComputerUseEngine
     }
 
     internal static (int DurationMs, int MaxClicks, int IntervalMs) NormalizeRapidClickParams(int? durationMs, int? repeatCount, int? intervalMs)
-        => (Math.Clamp(durationMs ?? 5000, 200, 10000),
-            Math.Clamp(repeatCount ?? 250, 1, 300),
-            Math.Clamp(intervalMs ?? 18, 10, 120));
+        => NormalizeRapidClickParams(durationMs, repeatCount, intervalMs, continuous: false);
+
+    internal static (int DurationMs, int MaxClicks, int IntervalMs) NormalizeRapidClickParams(int? durationMs, int? repeatCount, int? intervalMs, bool continuous)
+        => continuous
+            ? (int.MaxValue, int.MaxValue, Math.Clamp(intervalMs ?? 18, 10, 120))
+            : (Math.Clamp(durationMs ?? 5000, 200, 10000),
+               Math.Clamp(repeatCount ?? 300, 1, 300),
+               Math.Clamp(intervalMs ?? 18, 10, 120));
 
     /// <summary>
     /// Detects when the user asked to keep 2+ browser tabs ("X hariç ... Y hariç", "X ve Y hariç", "Kanal D, Daha 17 hariç").
@@ -526,17 +531,59 @@ public sealed class ComputerUseEngine
     }
 
     /// <summary>
+    /// Detects placeholder/blank browser titles ("Yeni Sekme", "New Tab", "Adsız", "about:blank")
+    /// so navigate_url NEVER returns prematurely before the destination page actually loads.
+    /// </summary>
+    internal static bool IsPlaceholderBrowserTitle(string? title)
+    {
+        if (string.IsNullOrWhiteSpace(title)) return true;
+        var core = System.Text.RegularExpressions.Regex.Replace(
+            title.Trim(),
+            @"(?i)\s*[-–—]\s*(?:Google Chrome|Brave|Microsoft Edge|Mozilla Firefox|Opera|Vivaldi|Chromium).*$",
+            "").Trim();
+        if (core.Length == 0) return true;
+        return System.Text.RegularExpressions.Regex.IsMatch(
+            core,
+            @"(?i)^(?:yeni\s+sekme|new\s+tab|adsız|untitled|about:blank|loading\.{0,3}|yükleniyor\.{0,3}|start\s+page|başlangıç\s+sayfası)$");
+    }
+
+    internal static string NormalizeTitleForStaleCheck(string? title)
+    {
+        if (string.IsNullOrWhiteSpace(title)) return string.Empty;
+        var t = title.Trim();
+        // 1. Strip leading unread badges like "(1) YouTube", "(12+) Gmail"
+        t = System.Text.RegularExpressions.Regex.Replace(t, @"^\(\d+\+?\)\s*", "");
+        // 2. Strip Chromium memory usage / tab-state suffixes (e.g. " - Yüksek bellek kullanımı - 809 MB")
+        t = System.Text.RegularExpressions.Regex.Replace(
+            t,
+            @"(?i)\s*[-–—]\s*(?:Yüksek\s+bellek\s+kullanımı|High\s+memory\s+usage|Memory\s+usage|Bellek\s+tasarrufu|Memory\s+saver)(?:\s*[-–—]\s*[\d.,]+\s*(?:KB|MB|GB))?",
+            "");
+        // 3. Strip leading live-ticking counter prefix before separator
+        //    (e.g. "8,568 cookies - Cookie Clicker", "0 cookies - Cookie Clicker", "$94,250 BTC - TradingView", "45% - Loading")
+        //    while preserving meaningful page/episode numbers inside titles like "Page 1 - Form" vs "Page 2 - Form" or "31. Bölüm" vs "32. Bölüm"!
+        t = System.Text.RegularExpressions.Regex.Replace(
+            t,
+            @"^[$€£₺]?\s*\d+(?:[.,:]\d+)*(?:\s*[kKmMbBtT%])?(?:\s+[a-zçğıöşüA-ZÇĞİÖŞÜ/$€£₺]+){0,2}\s*[-–—|·]\s*",
+            "");
+        // 4. Normalize inline live clock timers (00:45, 1:23:45), percentages (45%), and currency tickers ($94,250.5)
+        t = System.Text.RegularExpressions.Regex.Replace(t, @"\b\d{1,2}:\d{2}(?::\d{2})?\b", "#:#");
+        t = System.Text.RegularExpressions.Regex.Replace(t, @"\b\d+(?:[.,]\d+)?%", "#%");
+        t = System.Text.RegularExpressions.Regex.Replace(t, @"[$€£₺]\s*\d+(?:[.,]\d+)*", "$#");
+        t = System.Text.RegularExpressions.Regex.Replace(t, @"\s+", " ").Trim();
+        return t;
+    }
+
+    /// <summary>
     /// Detects meaningful page/tab/document navigation inside the same window handle while ignoring benign
-    /// unread notification counter ticks like "(1) YouTube" vs "(2) YouTube" or playing video states.
+    /// live counter ticks like "(1) YouTube" vs "(2) YouTube", "55 cookies - Cookie Clicker" vs "62 cookies - Cookie Clicker",
+    /// timers, stock prices, percentages, and Chromium memory badges.
     /// </summary>
     internal static bool IsSignificantTitleChange(string? expectedTitle, string? currentTitle)
     {
         if (string.IsNullOrWhiteSpace(expectedTitle) || string.IsNullOrWhiteSpace(currentTitle))
             return false;
-        static string NormalizeTitle(string t)
-            => System.Text.RegularExpressions.Regex.Replace(t.Trim(), @"^\(\d+\+?\)\s*", "").Trim();
-        var normExpected = NormalizeTitle(expectedTitle);
-        var normCurrent = NormalizeTitle(currentTitle);
+        var normExpected = NormalizeTitleForStaleCheck(expectedTitle);
+        var normCurrent = NormalizeTitleForStaleCheck(currentTitle);
         if (normExpected.Length == 0 || normCurrent.Length == 0)
             return false;
         return !string.Equals(normExpected, normCurrent, StringComparison.OrdinalIgnoreCase);
@@ -690,16 +737,21 @@ public sealed class ComputerUseEngine
                     if (!action.X.HasValue || !action.Y.HasValue)
                         return new ActionExecutionResult { Success = false, Message = "Missing x/y coordinates for rapid_click." };
 
+                    bool isContinuous = action.Continuous == true ||
+                                        string.Equals(action.Mode, "continuous", StringComparison.OrdinalIgnoreCase);
                     var (sx, sy) = _input.MapImageToScreen(action.X.Value, action.Y.Value, snapshot, action.SourceImageWidth, action.SourceImageHeight, edgeTolerancePx: 16);
-                    var (durationMs, maxClicks, intervalMs) = NormalizeRapidClickParams(action.DurationMs ?? action.TimeoutMs, action.RepeatCount, action.IntervalMs);
+                    var (durationMs, maxClicks, intervalMs) = NormalizeRapidClickParams(action.DurationMs ?? action.TimeoutMs, action.RepeatCount, action.IntervalMs, isContinuous);
                     var (initialHwnd, initialTitle, _) = ScreenCaptureEngine.GetActiveWindowInfo();
                     var expectedHwnd = snapshot?.ActiveWindowHandle is { } sh && sh != IntPtr.Zero ? sh : initialHwnd;
 
-                    // Capture small local ROI around click area so we stop cleanly if a full Results screen replaces the click pad!
-                    var padRect = new System.Drawing.Rectangle(Math.Max(0, sx - 140), Math.Max(0, sy - 90), 280, 180);
-                    using var basePad = _settings.ScreenTrackingEnabled ? _screen.CaptureRoiBitmap(padRect) : null;
+                    // For bounded timed bursts (e.g. Click Speed test), capture a wider context ROI around the click area
+                    // so we stop cleanly if a full Results screen replaces the click pad (requiring 2 consecutive hits so
+                    // bouncing game sprites/particles never cause false stops!). Disabled when continuous=true.
+                    var padRect = new System.Drawing.Rectangle(Math.Max(0, sx - 210), Math.Max(0, sy - 110), 420, 220);
+                    using var basePad = (!isContinuous && _settings.ScreenTrackingEnabled) ? _screen.CaptureRoiBitmap(padRect) : null;
 
                     int clicksDone = 0;
+                    int transitionProbeHits = 0;
                     bool stoppedOnTransition = false;
                     var swBurst = Stopwatch.StartNew();
 
@@ -722,17 +774,25 @@ public sealed class ComputerUseEngine
                             await _input.ClickAsync(sx, sy, MouseSpeedMode.Instant, ct: ct, expectedWindow: expectedHwnd, turbo: true).ConfigureAwait(false);
                             clicksDone++;
 
-                            // Periodically check if click pad transitioned to a completely different Results panel
-                            if (basePad != null && clicksDone >= 16 && clicksDone % 16 == 0)
+                            // Periodically check if bounded timed click pad transitioned to a completely different Results panel
+                            if (!isContinuous && basePad != null && clicksDone >= 20 && clicksDone % 20 == 0)
                             {
                                 using var probePad = _screen.CaptureRoiBitmap(padRect);
                                 if (probePad != null)
                                 {
-                                    var d = ScreenCaptureEngine.AnalyzeBitmapPixelDiff(basePad, probePad, pixelDeltaThreshold: 32, sampleStep: 6);
-                                    if (d.Changed && d.DiffRatio >= 0.55)
+                                    var d = ScreenCaptureEngine.AnalyzeBitmapPixelDiff(basePad, probePad, pixelDeltaThreshold: 36, sampleStep: 6);
+                                    if (d.Changed && d.DiffRatio >= 0.65)
                                     {
-                                        stoppedOnTransition = true;
-                                        break;
+                                        transitionProbeHits++;
+                                        if (transitionProbeHits >= 2)
+                                        {
+                                            stoppedOnTransition = true;
+                                            break;
+                                        }
+                                    }
+                                    else
+                                    {
+                                        transitionProbeHits = 0;
                                     }
                                 }
                             }
@@ -746,7 +806,9 @@ public sealed class ComputerUseEngine
 
                     swBurst.Stop();
                     double cps = swBurst.ElapsedMilliseconds > 0 ? clicksDone / (swBurst.ElapsedMilliseconds / 1000.0) : clicksDone;
-                    string endNote = stoppedOnTransition ? " (stopped cleanly on results/page transition)." : ".";
+                    string endNote = stoppedOnTransition
+                        ? " (stopped cleanly on results/page transition)."
+                        : (isContinuous ? " (continuous burst ended cleanly)." : ".");
                     return new ActionExecutionResult
                     {
                         Success = clicksDone > 0,
@@ -946,6 +1008,7 @@ public sealed class ComputerUseEngine
 
                 case "copy":
                     await _input.PressHotkeyAsync(new[] { "Ctrl", "C" }, ct).ConfigureAwait(false);
+                    await Task.Delay(65, ct).ConfigureAwait(false);
                     return new ActionExecutionResult { Success = true, LayerUsed = ActionExecutionLayer.NativeSendInput, Message = "Copied (Ctrl+C)." };
 
                 case "paste":
@@ -1192,15 +1255,18 @@ public sealed class ComputerUseEngine
                     await Task.Delay(35, ct).ConfigureAwait(false);
                     await _input.PressHotkeyAsync(new[] { "Enter" }, ct).ConfigureAwait(false);
 
-                    // Brief early-wake settle so page starts loading cleanly before next screenshot
+                    // Wait cleanly until the destination page actually loads (NEVER return early on "Yeni Sekme" / "New Tab"!)
+                    int navBudgetMs = action.NewTab == true ? 3200 : 2600;
                     var navSw = Stopwatch.StartNew();
-                    while (navSw.ElapsedMilliseconds < 1400 && !ct.IsCancellationRequested)
+                    while (navSw.ElapsedMilliseconds < navBudgetMs && !ct.IsCancellationRequested)
                     {
-                        await Task.Delay(120, ct).ConfigureAwait(false);
+                        await Task.Delay(130, ct).ConfigureAwait(false);
                         var (_, nowTitle, _) = ScreenCaptureEngine.GetActiveWindowInfo();
-                        if (IsSignificantTitleChange(initialTitle, nowTitle))
+                        if (IsPlaceholderBrowserTitle(nowTitle))
+                            continue;
+                        if (action.NewTab == true || IsSignificantTitleChange(initialTitle, nowTitle))
                         {
-                            await Task.Delay(220, ct).ConfigureAwait(false);
+                            await Task.Delay(280, ct).ConfigureAwait(false);
                             var (_, settledTitle, _) = ScreenCaptureEngine.GetActiveWindowInfo();
                             return new ActionExecutionResult { Success = true, LayerUsed = ActionExecutionLayer.LocalSystemCommand, Message = $"Navigated ({(action.NewTab == true ? "new tab" : "current tab")}) to '{finalUrl}' -> '{settledTitle}'." };
                         }
@@ -1236,10 +1302,15 @@ public sealed class ComputerUseEngine
                                 return new ActionExecutionResult { Success = false, LayerUsed = ActionExecutionLayer.UiAutomation, Message = $"tab_index={tabIdx} out of range (1..{openTabs.Count}). Open tabs: {listing}" };
                             }
                             var targetTab = openTabs[tabIdx - 1];
-                            using (EnterOverlayClickThrough())
+                            bool uniqueTitle = openTabs.Count(t => string.Equals(t.Title, targetTab.Title, StringComparison.OrdinalIgnoreCase)) == 1;
+                            if (!uniqueTitle || !_uia.TrySelectBrowserTabByTitle(curHwnd, targetTab.Title, out _))
                             {
-                                await _input.ClickAsync(targetTab.CenterX, targetTab.CenterY, MouseSpeedMode.Fast, ct: ct, expectedWindow: curHwnd, turbo: true).ConfigureAwait(false);
+                                using (EnterOverlayClickThrough())
+                                {
+                                    await _input.ClickAsync(targetTab.CenterX, targetTab.CenterY, MouseSpeedMode.Fast, ct: ct, expectedWindow: curHwnd, turbo: true).ConfigureAwait(false);
+                                }
                             }
+                            await Task.Delay(145, ct).ConfigureAwait(false);
                             return new ActionExecutionResult { Success = true, LayerUsed = ActionExecutionLayer.UiAutomation, Message = $"Switched to browser tab [{targetTab.Index}] '{targetTab.Title}'." };
                         }
 
@@ -1247,7 +1318,10 @@ public sealed class ComputerUseEngine
                         if (string.IsNullOrWhiteSpace(query))
                             return new ActionExecutionResult { Success = false, LayerUsed = ActionExecutionLayer.UiAutomation, Message = "browser_tabs mode='switch' requires tab_index or target_name." };
                         if (_uia.TrySelectBrowserTabByTitle(curHwnd, query, out var matchedTitle))
+                        {
+                            await Task.Delay(145, ct).ConfigureAwait(false);
                             return new ActionExecutionResult { Success = true, LayerUsed = ActionExecutionLayer.UiAutomation, Message = $"Switched to browser tab '{matchedTitle}'." };
+                        }
                         var hit = openTabs.FirstOrDefault(t => UiAutomationEngine.DoesBrowserTabMatchQuery(t.Title, query));
                         if (hit == null)
                         {
@@ -1258,6 +1332,7 @@ public sealed class ComputerUseEngine
                         {
                             await _input.ClickAsync(hit.CenterX, hit.CenterY, MouseSpeedMode.Fast, ct: ct, expectedWindow: curHwnd, turbo: true).ConfigureAwait(false);
                         }
+                        await Task.Delay(145, ct).ConfigureAwait(false);
                         return new ActionExecutionResult { Success = true, LayerUsed = ActionExecutionLayer.UiAutomation, Message = $"Clicked browser tab '{hit.Title}'." };
                     }
 

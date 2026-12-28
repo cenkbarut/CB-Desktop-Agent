@@ -453,16 +453,23 @@ public sealed class ActionSafetyPolicy
         "\"[^\"]{1,200}\"|“[^”]{1,200}”",
         RegexOptions.Compiled);
 
+    // Meta-feedback about the assistant's own chat messages ("bana birdaha böyle sorular yazma", "gereksiz soru sorma")
+    // is NOT a desktop action prohibition like "dosyaya yazma" or "yorum yapma" -> never hijack into robotic negation-guard!
+    private static readonly Regex AssistantMetaComplaintPattern = new(
+        @"(?:\bbana\s+(?:bir\s*daha|birdaha)\s+(?:böyle\s+)?(?:soru\w*|cevap\w*|şey\w*)\s+(?:yazma|sorma|söyleme|deme)\b|\b(?:böyle|gereksiz|saçma)\s+(?:soru\w*|cevap\w*|şey\w*)\s+(?:yazma|sorma|söyleme|deme)\b|\bsoru\w*\s+yazma\b)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
     /// <summary>
     /// Strips Turkish -ma/-me verbal nouns (gerunds like "yazı yazma oyunu", "tıklama hızı testi",
-    /// "arka plan silme sitesi", "otomatik kaydetme", "ekran paylaşma başlat") and quoted literal text
-    /// so everyday positive commands across games, apps, and professional workflows are NEVER falsely
+    /// "arka plan silme sitesi", "otomatik kaydetme", "ekran paylaşma başlat"), assistant meta-complaints,
+    /// and quoted literal text so everyday positive commands and feedback are NEVER falsely
     /// classified as negative imperatives ("yapma!", "silme!", "yazma!").
     /// </summary>
     internal static string StripBenignGerundsAndPayloads(string userCommand)
     {
         if (string.IsNullOrWhiteSpace(userCommand)) return string.Empty;
         var clean = QuotedPayloadPattern.Replace(userCommand.Trim().ToLowerInvariant(), " ");
+        clean = AssistantMetaComplaintPattern.Replace(clean, " ");
         clean = TurkishGerundHeadNounPattern.Replace(clean, " ");
         clean = TurkishGerundCompoundPattern.Replace(clean, " ");
         return clean;
