@@ -1,12 +1,12 @@
 import os
 
-dist_dir = os.path.join("dist", "CB Desktop Agent v1.8.0")
+dist_dir = os.path.join("dist", "CB Desktop Agent v1.8.1")
 os.makedirs(dist_dir, exist_ok=True)
 
 files = {
     "VERSION.txt": """CB Desktop Agent
-Version: 1.8.0
-Build Number: 1.8.0.20261228
+Version: 1.8.1
+Build Number: 1.8.1.20261228
 Build Date: 2026-12-28
 Target Platform: Windows 10 (19041+) & Windows 11 x64
 Runtime: .NET 10.0 (Self-Contained win-x64)
@@ -15,6 +15,11 @@ Developer: Cenk Barut
 
     "CHANGELOG.txt": """CB Desktop Agent — Changelog
 Developed by Cenk Barut
+
+[v1.8.1] — 2026-12-28
+Sıfır-Terra Strateji F/P Güncellemesi:
+- Tüm strateji, tahta ve mantık oyunlarında (satranç, dama, go, sudoku, mayın tarlası vb.) otomatik gpt-6.1-terra yükseltmesi kapatıldı ($0 Terra maliyeti).
+- Strateji ve tahta oyunlarının tamamı keskin detail='high' görüş, 10 adımlık hafıza zinciri, 100px koordinat cetvelli crop ve 4 maddelik blunder/sıra disipliniyle birlikte istisnasız ekonomik gpt-6-luna (reasoning='high', ~$0.03-0.05/maç) üzerinde çalışır; Terra yalnızca gerçek masaüstü/arayüz engellerinde geçici olarak devreye girer.
 
 [v1.8.0] — 2026-12-28
 Evrensel Strateji/Tahta Oyun Motoru, Koordinat Cetvelli Yakınlaştırma, Sıfır Sahte Takeover, Sıra-Farkında Stale Guard ve Akıllı Web Araştırma Önbelleği:

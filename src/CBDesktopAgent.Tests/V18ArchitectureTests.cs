@@ -24,17 +24,18 @@ public sealed class V18ArchitectureTests
     // ─── T1: Turn-Based Strategy & Board Game Engine + Grid Ruler Crop ───
 
     [Theory]
-    [InlineData("Sıra sizde - Oyna Anon. • lichess.org - Brave", "gerçek bir rakiple oynayaıp kazanır mısın?", true, true)]
-    [InlineData("Play Chess Online - Chess.com - Google Chrome", "satranç oyna", true, false)]
-    [InlineData("Sudoku.com - Daily Challenge - Brave", "bu sudoku bulmacasını çöz", true, false)]
-    [InlineData("Minesweeper Online - Brave", "mayın tarlası oyna", true, false)]
-    [InlineData("Vampire Survivors", "steame gir vampire survivors oyununu aç ve hızlıca oyna", false, false)]
-    [InlineData("Google'da Ara - Google Chrome", "ermenistanda ne oluyor araştır", false, false)]
-    public void V180_StrategyGameDetection_And_CompetitiveWinTiering_WorkDynamically(
-        string windowTitle, string goal, bool expectedStrategy, bool expectedCompetitive)
+    [InlineData("Sıra sizde - Oyna Anon. • lichess.org - Brave", "gerçek bir rakiple oynayaıp kazanır mısın?", true)]
+    [InlineData("Play Chess Online - Chess.com - Google Chrome", "satranç oyna", true)]
+    [InlineData("Sudoku.com - Daily Challenge - Brave", "bu sudoku bulmacasını çöz", true)]
+    [InlineData("Minesweeper Online - Brave", "mayın tarlası oyna", true)]
+    [InlineData("Vampire Survivors", "steame gir vampire survivors oyununu aç ve hızlıca oyna", false)]
+    [InlineData("Google'da Ara - Google Chrome", "ermenistanda ne oluyor araştır", false)]
+    public void V181_StrategyGameDetection_RunsExclusivelyOnEconomicalLunaHigh_NeverAutoPromotingToTerra(
+        string windowTitle, string goal, bool expectedStrategy)
     {
         Assert.Equal(expectedStrategy, AgentOrchestrator.IsTurnBasedStrategyOrBoardGame(windowTitle, goal));
-        Assert.Equal(expectedCompetitive, AgentOrchestrator.IsCompetitiveStrategyWinGoal(goal));
+        // v1.8.1 cost-performance policy: NEVER auto-promote strategy/board games to expensive Terra!
+        Assert.False(AgentOrchestrator.ShouldAutoPromoteStrategyGameToTerra(windowTitle, goal));
     }
 
     [Fact]

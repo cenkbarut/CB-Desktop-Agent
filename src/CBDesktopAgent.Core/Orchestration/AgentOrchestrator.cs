@@ -1553,33 +1553,15 @@ public sealed class AgentOrchestrator : IDisposable
             }
             RecordVisitedContext(currentSnap.ActiveWindowTitle);
 
-            // Adaptive Smart Compaction (v1.8.0):
-            // - Turn-based strategy / board / logic games (chess, sudoku, checkers, etc.) keep a 10-step / 24k-token strategic chain (NEVER wipe every 5 moves!).
+            // Adaptive Smart Compaction (v1.8.1):
+            // - Turn-based strategy / board / logic games (chess, sudoku, checkers, etc.) stay 100% on economical gpt-6-luna (reasoning="high")
+            //   with High-Detail board vision and a 10-step / 24k-token strategic chain (~$0.03-0.05/match, ZERO Terra cost!).
             // - Real-time action games / turbo stay on 5-step / 18k-token short chains for peak responsiveness.
             // - Long research, report, multi-email, and document tasks run 10-step / 24k-token chains with 20x700 (14,000 char) TASK_SCRATCHPAD!
             bool isLongDocOrResearch = IsLongDocumentOrResearchGoal(originalGoal);
             bool isTurnBasedStrategy = IsTurnBasedStrategyOrBoardGame(currentSnap.ActiveWindowTitle, originalGoal);
             int compactEvery = GetCompactionIntervalSteps(continuousLoop, turboMode, isLongDocOrResearch, isTurnBasedStrategy);
             long compactTokenLimit = ((isLongDocOrResearch || isTurnBasedStrategy) && (!continuousLoop || isTurnBasedStrategy) && !turboMode) ? 24_000 : 18_000;
-            // Competitive Turn-Based Strategy Tiering (v1.8.0):
-            // - Default strategy games run gpt-6-luna with reasoning="high" + high-detail vision (~$0.03-0.05/game).
-            // - When the user explicitly asks to beat a real/strong opponent ("gerçek rakip / kazan / yen") and budget allows,
-            //   or after 2 consecutive invalid/blunder turns on a strategy board, promote cleanly to gpt-6.1-terra (medium) and pin for the match!
-            bool keepTerraForStrategyGame = isTurnBasedStrategy &&
-                (IsCompetitiveStrategyWinGoal(originalGoal) || consecutiveNoEffect >= 2 || repeatedSignatureCount >= 1);
-            if (keepTerraForStrategyGame &&
-                !activeModel.Equals(_settings.AdvancedComputerUseModelId, StringComparison.OrdinalIgnoreCase))
-            {
-                var budgetSnap = _budget.GetBudgetSnapshot();
-                if (!budgetSnap.IsNearLimit && !budgetSnap.IsOverLimit)
-                {
-                    activeModel = _settings.AdvancedComputerUseModelId;
-                    if (!history.ModelUsed.Contains(activeModel, StringComparison.OrdinalIgnoreCase))
-                        history.ModelUsed = $"{history.ModelUsed}->{activeModel}";
-                    ResetChainForFreshContext();
-                    LogDiag($"[Strategy Mode] Elevated turn-based strategy/board match ('{currentSnap.ActiveWindowTitle}') to {activeModel} (Medium) with High-Detail board vision.");
-                }
-            }
             if (ShouldCompactResponseChain(step, stepsSinceCompaction, compactEvery, lastTurnInputTokens, prevResponseId != null, compactTokenLimit))
             {
                 if (taskNotes.Count == 0 && history.StepsExecuted.Count > 0)
@@ -2479,10 +2461,9 @@ public sealed class AgentOrchestrator : IDisposable
                 if (consecutiveFailures > 0) _metrics.RecordRecovery();
                 consecutiveFailures = 0;
                 // Elastic Terra Auto-Downgrade: once Terra clears the hard obstacle (2 consecutive clean steps),
-                // automatically hand back to fast, economical gpt-6-luna Medium — EXCEPT when pinned for a competitive strategy/board match!
+                // automatically hand back to fast, economical gpt-6-luna Medium so long workflows NEVER stay stuck on Terra pricing!
                 if (activeModel.Equals(_settings.AdvancedComputerUseModelId, StringComparison.OrdinalIgnoreCase) &&
-                    initialRoute.PrimaryModel != ModelTier.TerraMedium &&
-                    !keepTerraForStrategyGame)
+                    initialRoute.PrimaryModel != ModelTier.TerraMedium)
                 {
                     terraConsecutiveSuccesses++;
                     if (terraConsecutiveSuccesses >= 2)
@@ -2857,12 +2838,8 @@ public sealed class AgentOrchestrator : IDisposable
             @"(?i)\b(lichess|chess\.com|chess|satranç|satranc|sudoku|minesweeper|mayın\s*tarlası|checkers|dama|reversi|othello|baduk|backgammon|tavla|solitaire|scrabble|wordle|mahjong|connect\s*4|tic[\s-]*tac[\s-]*toe|strateji\s+oyun\w*|tahta\s+oyun\w*|sıra\s+sizde|rakip\s+bekleniyor)\b");
     }
 
-    internal static bool IsCompetitiveStrategyWinGoal(string? goal)
-    {
-        if (string.IsNullOrWhiteSpace(goal)) return false;
-        return Regex.IsMatch(goal,
-            @"(?i)\b(gerçek\s+(?:bir\s+)?rakip\w*|kazan\w*|yenmeye\s+çalış|yen\b|usta|en\s+iyi\s+hamle|zor\s+bot|grandmaster|stockfish|beat\s+(?:him|her|the|a|opponent|bot)|win\s+(?:the\s+)?game|play\s+to\s+win)\b");
-    }
+    internal static bool ShouldAutoPromoteStrategyGameToTerra(string? windowTitle, string? goal)
+        => false; // v1.8.1 cost-performance policy: ALL strategy/board games run exclusively on economical gpt-6-luna (reasoning="high")!
 
     internal static int GetCompactionIntervalSteps(bool continuousLoop, bool turboMode)
         => (continuousLoop || turboMode) ? 5 : 8;

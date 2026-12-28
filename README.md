@@ -1,9 +1,13 @@
-# CB Desktop Agent v1.8.0
+# CB Desktop Agent v1.8.1
 
 **Developed by Cenk Barut**  
 Target Platform: Windows 10 (Build 19041+) & Windows 11 x64 (.NET 10 / WPF)
 
 Modern, multilingual, economical, adaptive Windows AI Computer Use Agent powered by your own OpenAI API key (BYOK), with **text-only animated streaming responses** (AI voice output / TTS permanently disabled).
+
+## What's New in v1.8.1
+
+- **Zero-Terra Strategy-Game Cost Policy:** Removes automatic `gpt-6.1-terra` promotion on turn-based strategy/board/logic games (Chess, Checkers, Go, Sudoku, Minesweeper, etc.) so EVERY match runs strictly on economical **`gpt-6-luna` (`reasoning: "high"`)** with `detail: "high"` board vision, `10`-step strategic memory, `100 px` coordinate ruler crops, and 4-point blunder checks (`~$0.03–$0.05/match`, ~65–70% lower cost). `gpt-6.1-terra` remains reserved strictly for genuine multi-failure physical desktop obstacles.
 
 ## What's New in v1.8.0
 
