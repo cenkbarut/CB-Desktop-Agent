@@ -39,26 +39,26 @@ public sealed class V18ArchitectureTests
     }
 
     [Fact]
-    public void V180_StrategyMode_BoostsLunaToHighReasoning_Keeps10StepCompaction_And_PreservesGameDoctrine()
+    public void V182_StrategyMode_KeepsFastMediumReasoning_SameTurnMoveWaitBaseline_10StepCompaction_And_Doctrine()
     {
-        // Strategy/board game on Luna -> reasoning.effort = "high" (NEVER drops to "low" even on step 2+!)
-        Assert.Equal("high", AgentOrchestrator.ComputeStepReasoningEffortOverride(
+        // Strategy/board game stays at fast, sharp Medium (null override -> NEVER drops to "low" and never stalls 14-21s on "high"!)
+        Assert.Null(AgentOrchestrator.ComputeStepReasoningEffortOverride(
             step: 4, turboMode: true, consecutiveNoEffect: 0, consecutiveFailures: 0, repeatedSignatureCount: 0,
             isReadingOrVisualReasoning: false, isTurnBasedStrategy: true, isTerraActive: false));
 
-        // Strategy/board game on Terra -> stays on configured Medium (null override)
-        Assert.Null(AgentOrchestrator.ComputeStepReasoningEffortOverride(
-            step: 4, turboMode: true, consecutiveNoEffect: 0, consecutiveFailures: 0, repeatedSignatureCount: 0,
-            isReadingOrVisualReasoning: false, isTurnBasedStrategy: true, isTerraActive: true));
+        // Same-turn move+wait batching recaptures a fresh post-move baseline so wait_for_screen_change waits for the OPPONENT'S move
+        Assert.True(ComputerUseEngine.ShouldRecapturePostActionBaseline(priorInputActionInBatch: true));
+        Assert.False(ComputerUseEngine.ShouldRecapturePostActionBaseline(priorInputActionInBatch: false));
 
         // Strategy/board game keeps 10-step strategic compaction even when continuousLoop=true (never wipes every 5 moves!)
         Assert.Equal(10, AgentOrchestrator.GetCompactionIntervalSteps(continuousLoop: true, turboMode: false, isLongDocOrResearch: false, isTurnBasedStrategy: true));
         // Real-time action game still uses fast 5-step compaction!
         Assert.Equal(5, AgentOrchestrator.GetCompactionIntervalSteps(continuousLoop: true, turboMode: false, isLongDocOrResearch: false, isTurnBasedStrategy: false));
 
-        // Static cached doctrine contains universal strategy/blunder-check rules
+        // Static cached doctrine contains universal strategy/blunder-check & same-turn move+wait batching rules
         Assert.Contains("TURN-BASED STRATEGY & BOARD GAME RULE", AgentOrchestrator.DesktopInstructions);
         Assert.Contains("4-POINT BLUNDER CHECK", AgentOrchestrator.DesktopInstructions);
+        Assert.Contains("FAST SAME-TURN MOVE + WAIT BATCHING", AgentOrchestrator.DesktopInstructions);
         Assert.Contains("show_grid=true", AgentOrchestrator.DesktopInstructions);
     }
 

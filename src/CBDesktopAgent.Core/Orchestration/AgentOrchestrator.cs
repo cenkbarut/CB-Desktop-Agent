@@ -1553,9 +1553,9 @@ public sealed class AgentOrchestrator : IDisposable
             }
             RecordVisitedContext(currentSnap.ActiveWindowTitle);
 
-            // Adaptive Smart Compaction (v1.8.1):
-            // - Turn-based strategy / board / logic games (chess, sudoku, checkers, etc.) stay 100% on economical gpt-6-luna (reasoning="high")
-            //   with High-Detail board vision and a 10-step / 24k-token strategic chain (~$0.03-0.05/match, ZERO Terra cost!).
+            // Adaptive Smart Compaction (v1.8.2):
+            // - Turn-based strategy / board / logic games (chess, sudoku, checkers, etc.) stay 100% on fast economical gpt-6-luna (reasoning="medium")
+            //   with High-Detail board vision, same-turn move+wait batching, and a 10-step / 24k-token strategic chain (~3.5-4.5s/move, ZERO Terra cost!).
             // - Real-time action games / turbo stay on 5-step / 18k-token short chains for peak responsiveness.
             // - Long research, report, multi-email, and document tasks run 10-step / 24k-token chains with 20x700 (14,000 char) TASK_SCRATCHPAD!
             bool isLongDocOrResearch = IsLongDocumentOrResearchGoal(originalGoal);
@@ -2741,7 +2741,7 @@ public sealed class AgentOrchestrator : IDisposable
             1. COLOR & ORIENTATION FIRST: The pieces at the BOTTOM edge of the board are ALWAYS YOUR pieces (in chess, bottom-left rank '1' & file 'a' = White; bottom-left rank '8' & file 'h' = Black). Record your exact color & board orientation in progress_note on Turn 1 and NEVER try to move the opponent's pieces!
             2. TURN DISCIPLINE: Check the tab title and active clock ('Sıra sizde' / 'Your turn' vs 'Rakip bekleniyor' / 'Waiting for opponent'). Whenever it is the opponent's turn, call ONLY wait_for_screen_change(timeout_ms=15000) — NEVER click board squares while waiting!
             3. 4-POINT BLUNDER CHECK BEFORE EVERY MOVE: (a) Am I in check or pinned? (b) What did the opponent's last highlighted move attack or threaten? (c) Is my target square defended by an opponent pawn/knight/bishop/rook/queen that would win my piece for free? (d) Is there a free capture, fork, check, pin, or strong developing move?
-            4. CLEAN EXECUTION & ILLEGAL-MOVE RECOVERY: Execute moves with click(source_square_center) + click(target_square_center). If a move produces no board change, NEVER repeat the same illegal click/drag — click ONLY your source piece once to reveal its legal-move dots, or use request_regional_zoom(show_grid=true) if square centers are unclear!
+            4. FAST SAME-TURN MOVE + WAIT BATCHING & ILLEGAL-MOVE RECOVERY: When playing your move against an opponent, ALWAYS batch [click(source_square_center), click(target_square_center), wait_for_screen_change(timeout_ms=15000)] in ONE single turn so your move executes and immediately waits locally for the opponent's reply (eliminating wasted extra waiting cloud turns!). If a move produces no board change, NEVER repeat the same illegal click/drag — click ONLY your source piece once to reveal its legal-move dots, or use request_regional_zoom(show_grid=true) if square centers are unclear!
         - Use copy_latest_download when copying a freshly downloaded file to Desktop/Documents. Use regional zoom only for tiny illegible controls.
         Verify the requested state (exact file/folder name, field value, player state or game turn). Never toggle twice blindly. If one method fails, DO NOT give up or blame Windows—persistently try 2–3 distinct in-scope alternative methods before reporting a blocker. Wait locally for external changes. Escalate only after distinct physical failures. Stop at OS UAC/admin denial or user denial.
         Call mark_task_complete ONLY after verifying the goal. COMPLETE FINAL REPORT RULE: 'summary' in mark_task_complete IS the user's final answer! For research, news, price, analysis, or multi-step tasks, NEVER write a hollow 1-line meta-status like 'tarandı ve toplandı' or 'kontrol edildi' — ALWAYS write a well-structured, bullet-pointed report with the actual verified headlines, numbers, facts, dates, and source names you found! Otherwise ask a question or report the specific blocker. No filler or promises. Save memory only on explicit request.
@@ -2867,7 +2867,7 @@ public sealed class AgentOrchestrator : IDisposable
         bool isTerraActive = false)
     {
         if (isTurnBasedStrategy)
-            return isTerraActive ? null : "high"; // Luna High (~$0.03-0.05/game) for sharp tactics; Terra stays at configured Medium!
+            return null; // v1.8.2: stay at fast, sharp Medium (~3-4s/move, never drops to "low" and never stalls 14-21s in "high"!)
         return (step > 1 && turboMode && !isReadingOrVisualReasoning && consecutiveNoEffect == 0 && consecutiveFailures == 0 && repeatedSignatureCount == 0) ? "low" : null;
     }
 

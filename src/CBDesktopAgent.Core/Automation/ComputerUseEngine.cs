@@ -87,6 +87,7 @@ public sealed class ComputerUseEngine
         }
         var expected = referenceSnapshot?.ActiveWindowHandle ?? ScreenCaptureEngine.GetActiveWindowInfo().Hwnd;
         bool batchAllowedWindowTransition = false;
+        bool priorInputActionInBatch = false;
         _takeover.UserTakeoverDetected += OnTakeover;
         _takeover.SetAgentExecuting(true, _settings.PauseOnUserInput);
 
@@ -381,9 +382,11 @@ public sealed class ComputerUseEngine
                     results.Add(new() { AbortedByUserTakeover = userTookOver, Message = "Input target no longer valid." });
                     break;
                 }
-                var singleResult = await ExecuteSingleActionAsync(action, actionSnap, inputStop.Token, turboMode, userTaskContext).ConfigureAwait(false);
+                var singleResult = await ExecuteSingleActionAsync(action, actionSnap, inputStop.Token, turboMode, userTaskContext, priorInputActionInBatch).ConfigureAwait(false);
                 if (singleResult.Success)
                 {
+                    if (action.Type is "click" or "double_click" or "right_click" or "drag" or "hotkey" or "keypress" or "key_press" or "type_text" or "type" or "ui_invoke" or "ui_set_value" or "paste" or "hold_keys" or "mouse_hold")
+                        priorInputActionInBatch = true;
                     if (action.Type is "focus_window" or "open_app" or "navigate_url" or "close_window" ||
                         (action.Type == "write_text_file" && action.OpenAfter == true) ||
                         (action.Type is "hotkey" or "keypress" or "key_press" && IsWindowSwitchingHotkey(action.Keys)))
@@ -638,7 +641,9 @@ public sealed class ComputerUseEngine
         return (160, 120, 70, false);
     }
 
-    private async Task<ActionExecutionResult> ExecuteSingleActionAsync(DesktopAction action, ScreenSnapshot? snapshot, CancellationToken ct, bool turboMode = false, string? userTaskContext = null)
+    internal static bool ShouldRecapturePostActionBaseline(bool priorInputActionInBatch) => priorInputActionInBatch;
+
+    private async Task<ActionExecutionResult> ExecuteSingleActionAsync(DesktopAction action, ScreenSnapshot? snapshot, CancellationToken ct, bool turboMode = false, string? userTaskContext = null, bool priorInputActionInBatch = false)
     {
         var type = (action.Type ?? string.Empty).Trim().ToLowerInvariant();
         var speed = turboMode ? MouseSpeedMode.Instant : _settings.MouseSpeed;
@@ -1563,9 +1568,19 @@ public sealed class ComputerUseEngine
                     // $0 local reactive trigger: watches screen at ~7 FPS and wakes the millisecond the screen or window changes!
                     int timeoutMs = Math.Clamp(action.TimeoutMs ?? action.WaitMs ?? 2000, 200, 15000);
                     var startSw = Stopwatch.StartNew();
-                    var baselineHwnd = snapshot?.ActiveWindowHandle ?? IntPtr.Zero;
-                    // Seed baseline diff so we only detect changes AFTER this call begins
-                    var baseline = snapshot ?? await _screen.CaptureNowAsync(false, ct);
+                    // CRITICAL (v1.8.2): When batched right after our own move/click in the SAME turn (e.g. chess [click(from), click(to), wait_for_screen_change]),
+                    // settle briefly (180ms) and capture a FRESH post-move baseline so we wait for the OPPONENT'S reply instead of falsely waking on our own move!
+                    ScreenSnapshot? baseline;
+                    if (ShouldRecapturePostActionBaseline(priorInputActionInBatch) && _settings.ScreenTrackingEnabled)
+                    {
+                        await Task.Delay(180, ct).ConfigureAwait(false);
+                        baseline = await _screen.CaptureNowAsync(includeOcr: false, ct: ct).ConfigureAwait(false) ?? snapshot;
+                    }
+                    else
+                    {
+                        baseline = snapshot ?? await _screen.CaptureNowAsync(includeOcr: false, ct: ct).ConfigureAwait(false);
+                    }
+                    var baselineHwnd = baseline?.ActiveWindowHandle ?? snapshot?.ActiveWindowHandle ?? IntPtr.Zero;
 
                     while (!ct.IsCancellationRequested && startSw.ElapsedMilliseconds < timeoutMs)
                     {

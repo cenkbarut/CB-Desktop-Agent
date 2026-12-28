@@ -1,12 +1,12 @@
 import os
 
-dist_dir = os.path.join("dist", "CB Desktop Agent v1.8.1")
+dist_dir = os.path.join("dist", "CB Desktop Agent v1.8.2")
 os.makedirs(dist_dir, exist_ok=True)
 
 files = {
     "VERSION.txt": """CB Desktop Agent
-Version: 1.8.1
-Build Number: 1.8.1.20261228
+Version: 1.8.2
+Build Number: 1.8.2.20261228
 Build Date: 2026-12-28
 Target Platform: Windows 10 (19041+) & Windows 11 x64
 Runtime: .NET 10.0 (Self-Contained win-x64)
@@ -15,6 +15,11 @@ Developer: Cenk Barut
 
     "CHANGELOG.txt": """CB Desktop Agent — Changelog
 Developed by Cenk Barut
+
+[v1.8.2] — 2026-12-28
+Hızlı Strateji / Satranç Temposu & Tek-Turda Hamle+Bekleme Motoru:
+- Hızlı Strateji Muhakemesi (Medium): Satranç ve sıra-tabanlı tahta/mantık oyunlarında 10-21 sn bekleme yapan reasoning='high' yerine keskin detail='high' görüş + 10-adım hafıza + 4 maddelik blunder kontrolü korunarak hızlı gpt-6-luna (reasoning='medium', ~3-4 sn/hamle) profiline geçildi (asla 'low'a düşmez, $0 Terra).
+- Akıllı Tek-Turda Hamle + Rakip Bekleme (wait_for_screen_change): Aynı turda [click(kaynak), click(hedef), wait_for_screen_change] birlikte gönderildiğinde wait_for_screen_change kendi hamlemizden sonra taze post-hamle referans karesi alıp doğrudan rakibin hamlesinde uyanır — her hamle arasındaki boşa +3 sn bekleme bulut turu tamamen kalktı (hamle süresi 14-24 sn -> ~3.5-4.5 sn).
 
 [v1.8.1] — 2026-12-28
 Sıfır-Terra Strateji F/P Güncellemesi:

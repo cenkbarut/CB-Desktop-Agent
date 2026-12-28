@@ -1,9 +1,14 @@
-# CB Desktop Agent v1.8.1
+# CB Desktop Agent v1.8.2
 
 **Developed by Cenk Barut**  
 Target Platform: Windows 10 (Build 19041+) & Windows 11 x64 (.NET 10 / WPF)
 
 Modern, multilingual, economical, adaptive Windows AI Computer Use Agent powered by your own OpenAI API key (BYOK), with **text-only animated streaming responses** (AI voice output / TTS permanently disabled).
+
+## What's New in v1.8.2
+
+- **Snappy Strategy-Game Tempo (`~3.5–4.5 s/move`):** Keeps `detail: "high"` crisp board vision, `10`-step strategic memory, `100 px` coordinate ruler crops, 4-point blunder checks, and `$0` Terra on turn-based strategy/board games while switching reasoning from `high` (`10–21 s`) to **`medium`** (`~3–4 s`, never dropping to `low`).
+- **Same-Turn Move + Opponent-Wait Batching:** When `wait_for_screen_change` follows a move/click inside the same batch (`[click(from), click(to), wait_for_screen_change]`), it settles briefly (`180 ms`) and captures a fresh post-move baseline so it wakes cleanly on the **opponent's** reply instead of our own click — eliminating the wasted `+3 s` cloud waiting round-trip between every move.
 
 ## What's New in v1.8.1
 
