@@ -180,6 +180,15 @@ public sealed class AdaptiveModelRouter
         @"\b(boş\s*ver|boşver|bunu\s+bırak|neyse\s+çık|çık\s+oradan|oradan\s+çık|buradan\s+çık|kapat\s+orayı|bunu\s+kapat|zip'?i\s+kapat|winrar'?ı\s+kapat|vazgeç\s+.*(aç|kapat|çık|git)|forget\s+it|never\s*mind|close\s+that)\b|^neyse[, ]+\S+|^(?:tam\s+ekran(?:a|a\s+al|\s+yap)?|ekranı\s+büyüt(?:ür\s+müsün)?|pencereyi\s+büyüt|büyüt)[.!? ]*$",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
+    // Instant <1ms / $0 live coaching & tactical steering bypass (never waits 250-750ms on Decisions API!)
+    private static readonly Regex InstantMidTaskSteerRegex = new(
+        @"\b(daha\s+hızlı|hızlan\w*|yavaşla\w*|sağa|sola|yukarı|aşağı|çapraz|saldır\w*|savun\w*|defans\w*|kaç\w*|uzaklaş\w*|yaklaş\w*|perk\w*|silah\w*|yükselt\w*|geliştir\w*|yayıl\w*|ordu\w*|asker\w*|botlar\w*|stratejik|agresif|sakin\s+oyna|movement|hareket\w*|sen\s+siyahsın|sen\s+beyazsın|siyah\s+sensin|beyaz\s+sensin|sağdaki|soldaki|üstteki|alttaki|ortadaki|faster|slower|go\s+left|go\s+right|attack|defend|dodge|upgrade|expand)\b",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex MidTaskAppOrTaskSwitchGuardRegex = new(
+        @"\b(youtube|gmail|whatsapp|telegram|instagram|chatgpt|chrome|brave|edge|steam|minecraft|notepad|not\s+defteri|hesap\s+makinesi|vs\s*code|kapat\w*|başka\s+(?:oyun|video|site|sekme|sayfa)|yeni\s+(?:video|sekme|görev)|open\s+\w+|close\s+\w+|switch\s+to)\b",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
     /// <summary>
     /// Classifies new speech arriving WHILE a desktop task is actively executing (Lossless True Multitasking Gate).
     /// Uses 2 separate Decisions signals (is_garbled_noise + mid_task_action) so real user commands are NEVER dropped
@@ -206,6 +215,10 @@ public sealed class AdaptiveModelRouter
         if (MidTaskStatusQuestionRegex.IsMatch(lower) ||
             (ChatOnlyIndicators.IsMatch(lower) && !RoutineDesktopIndicators.IsMatch(lower) && !LiveWebLookupIndicators.IsMatch(lower)))
             return (MidTaskSpeechAction.ParallelChat, "Unmistakable parallel chat/status question while task runs.");
+
+        // 2b. Instant <1ms / $0 fast-check for unmistakable in-task coaching / tactical refinement (skips Decisions API completely!)
+        if (InstantMidTaskSteerRegex.IsMatch(lower) && !MidTaskAppOrTaskSwitchGuardRegex.IsMatch(lower))
+            return (MidTaskSpeechAction.SteerActiveTask, "Direct live coaching/steering directive (0ms Decisions bypass).");
 
         // 3. Use Decisions API (~200ms, $0.00003) with full recent conversation + dedicated noise predicate!
         var evidence =

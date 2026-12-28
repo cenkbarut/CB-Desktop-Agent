@@ -87,14 +87,23 @@ public sealed class NativeInputEngine
             return;
         }
 
-        // Crisp, surgical cubic ease-in-out glide: visibly smooth yet instant-feeling (~45-75ms in Fast, ~15-30ms in Turbo)
-        // so hover menus/tooltips never drift away before the click lands!
+        // Stutter-free cursor motion (U1):
+        // Avoid Windows' 15.6ms Task.Delay(1) timer quantization stutter!
+        // In turbo mode jump crisply (instant/2-step 4ms); in Fast/Natural pace smoothly with Stopwatch micro-waits (~14-36ms total).
+        if (turbo && dist < 240)
+        {
+            SendMouseAbsoluteMove(targetX, targetY);
+            return;
+        }
+
         int steps = turbo
-            ? Math.Clamp((int)(dist / 360.0), 2, 3)
+            ? 3
             : speed == MouseSpeedMode.Fast
                 ? Math.Clamp((int)(dist / 220.0), 4, 6)
-                : Math.Clamp((int)(dist / 120.0), 7, 11);
-        int stepDelayMs = turbo ? 1 : (speed == MouseSpeedMode.Fast ? 1 : 3);
+                : Math.Clamp((int)(dist / 130.0), 6, 10);
+        double totalMs = turbo ? 9.0 : (speed == MouseSpeedMode.Fast ? 18.0 : 36.0);
+        double perStepMs = totalMs / steps;
+        var glideSw = System.Diagnostics.Stopwatch.StartNew();
 
         for (int i = 1; i <= steps; i++)
         {
@@ -105,8 +114,16 @@ public sealed class NativeInputEngine
             int curY = i == steps ? targetY : startY + (int)Math.Round((targetY - startY) * ease);
             SendMouseAbsoluteMove(curX, curY);
             if (i < steps)
-                await Task.Delay(stepDelayMs, ct).ConfigureAwait(false);
+            {
+                double targetElapsed = i * perStepMs;
+                while (glideSw.Elapsed.TotalMilliseconds < targetElapsed)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    Thread.SpinWait(120);
+                }
+            }
         }
+        await Task.CompletedTask;
     }
 
     public async Task ClickAsync(int x, int y, MouseSpeedMode speed, bool rightClick = false, bool doubleClick = false, CancellationToken ct = default, IntPtr expectedWindow = default, bool turbo = false, bool middleClick = false)

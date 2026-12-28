@@ -54,6 +54,7 @@ public sealed class AgentOrchestrator : IDisposable
     private readonly Task _diagWriterTask;
     private readonly CancellationTokenSource _lifetime = new();
     private CancellationTokenSource? _batchCts;
+    private CancellationTokenSource? _turnCts;
     private CancellationTokenSource? _routingCts;
     private long _epoch, _chatId;
     private bool _localActive;
@@ -405,7 +406,7 @@ public sealed class AgentOrchestrator : IDisposable
     private string? _fragment;
     private long _fragmentAt, _fragmentEpoch;
     internal static bool IsIncomplete(string text) => Regex.IsMatch(text.Trim().TrimEnd('.', ','),
-        @"(?i)(?:\b(?:ve|sonra|adı|ismi|adını|şu olsun bak|and|then|named|called)|^tam ekrandan|^önceki videoyu|^yorumları|yorumları be)$");
+        @"(?i)(?:\b(?:ve|sonra|fakat|şimdi|şuraya|oraya|buraya|doğru|için|adı|ismi|adını|şu olsun bak|kanka|abi|bak|and|then|but|named|called)|^tam ekrandan|^önceki videoyu|^yorumları|yorumları be)$");
 
     private async Task HandleSttUtteranceAsync(byte[] pcmBytes, double durationSec, long epoch)
     {
@@ -1031,6 +1032,7 @@ public sealed class AgentOrchestrator : IDisposable
                         {
                             _midLoopSteeringQueue.Enqueue(userCommand);
                             _batchCts?.Cancel();
+                            _turnCts?.Cancel(); // Immediately preempt any in-flight stale cloud think so user coaching applies on the VERY NEXT frame!
                             if (_takeoverResumeTcs != null && !_takeoverResumeTcs.Task.IsCompleted)
                             {
                                 _takeover.SuppressMoveGraceWindow(450);
@@ -1060,7 +1062,7 @@ public sealed class AgentOrchestrator : IDisposable
                 {
                     _memory.AddSessionTurn("user", userCommand);
                     LogDiag($"[Steering] Queued {history.TaskId}.");
-                    return Finish("live-steering", "Yönlendirme alındı.", true);
+                    return Finish("live-steering", FormatSteeringAck(userCommand, _settings.UiLanguage), true);
                 }
             }
             CheckCurrent();
@@ -1342,7 +1344,12 @@ public sealed class AgentOrchestrator : IDisposable
         bool hasFreshSnapFromVerify = currentSnap != null;
         string originalGoal = userCommand;
         var taskNotes = new List<string>();
+        var activeDirectives = new List<string>();
+        var recentActionBreadcrumbs = new List<string>();
         var visitedContexts = new List<string>();
+        int ambientMotionStreak = 0;
+        string? loadedPlaybookKey = null;
+        string? activeGamePlaybook = null;
         var recentCoreSignatures = new Queue<string>();
         var tried = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var approvedCategoriesForTask = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -1590,7 +1597,16 @@ public sealed class AgentOrchestrator : IDisposable
                     if (freshSteering.Count > 0)
                     {
                         liveSteering = string.Join(" | ", freshSteering);
-                        AppendTaskNote($"User steering @{step}: {liveSteering}");
+                        foreach (var dirItem in freshSteering)
+                        {
+                            var trimmedDir = dirItem.Length > 220 ? dirItem[..220] + "…" : dirItem;
+                            activeDirectives.RemoveAll(d => string.Equals(d, trimmedDir, StringComparison.OrdinalIgnoreCase));
+                            activeDirectives.Add(trimmedDir);
+                            while (activeDirectives.Count > 5) activeDirectives.RemoveAt(0);
+                        }
+                        AppendTaskNote($"User coaching @{step}: {liveSteering}");
+                        if (continuousLoop)
+                            SaveGamePlaybookInsight(currentSnap.ActiveWindowTitle, currentSnap.ActiveProcessName, $"User coaching: {liveSteering}");
                         if (IsTurboSpeedRequested(liveSteering) && !turboMode)
                         {
                             turboMode = true;
@@ -1602,19 +1618,31 @@ public sealed class AgentOrchestrator : IDisposable
                             continuousLoop = true;
                             _isContinuousLoopActive = true;
                         }
-                        userCommand = originalGoal + "\nLatest user steering update (apply immediately while preserving compatible MASTER GOAL): " + liveSteering;
+                        userCommand = originalGoal + "\nActive user coaching directives (MUST follow on every turn): " + string.Join(" | ", activeDirectives);
                         _activeTaskGoal = userCommand;
                         tried.Clear();
                         recentCoreSignatures.Clear();
                         consecutiveFailures = consecutiveNoEffect = repeatedSignatureCount = pingPongWarnings = sameCoreSigStreak = stepsWithoutRealProgress = 0;
                         lastActionSignature = lastCoreSignature = null;
+                        lastCoreActions = null;
                         verificationPending = false;
                         if (obstacleNote == null || !obstacleNote.StartsWith("USER_HANDED_BACK_CONTROL:", StringComparison.Ordinal))
                             obstacleNote = null;
                         string shortSteer = liveSteering.Length > 52 ? liveSteering[..52] + "…" : liveSteering;
                         StepProgressUpdated?.Invoke($"↳ {shortSteer}", false, false);
-                        LogDiag($"[Steering] Applied to turn {step}: {liveSteering}");
+                        LogDiag($"[Steering] Applied to turn {step} (pinned directives={activeDirectives.Count}): {liveSteering}");
                     }
+                }
+            }
+
+            // Auto-load persisted game_playbook ($0 local SQLite lookup) whenever entering a known game window!
+            if (continuousLoop && !string.IsNullOrWhiteSpace(currentSnap.ActiveWindowTitle))
+            {
+                var pKey = NormalizeGamePlaybookKey(currentSnap.ActiveWindowTitle, currentSnap.ActiveProcessName);
+                if (!string.IsNullOrEmpty(pKey) && !string.Equals(pKey, loadedPlaybookKey, StringComparison.OrdinalIgnoreCase))
+                {
+                    loadedPlaybookKey = pKey;
+                    activeGamePlaybook = TryLoadGamePlaybook(pKey);
                 }
             }
 
@@ -1627,7 +1655,8 @@ public sealed class AgentOrchestrator : IDisposable
                 continuousLoopMode: continuousLoop, obstacleNote: obstacleNote, liveSteering: liveSteering,
                 isChainedTurn: isChainedTurn, taskNotes: taskNotes,
                 lastSentUiaTree: ref lastSentUiaTree, lastSentOpenWindows: ref lastSentOpenWindows,
-                precomputedOpenWindows: precomputedOpenWindows);
+                precomputedOpenWindows: precomputedOpenWindows,
+                activeDirectives: activeDirectives, gamePlaybook: activeGamePlaybook);
             obstacleNote = null;
             // ALWAYS reset overlay text cleanly on each new step so old step status lines NEVER stack and bloat the box!
             bool resetNext = true;
@@ -1637,8 +1666,15 @@ public sealed class AgentOrchestrator : IDisposable
                                    !string.IsNullOrEmpty(_uiaCache.Tree) &&
                                    (_uiaCache.Tree.Contains("No accessible UIA", StringComparison.OrdinalIgnoreCase) ||
                                     _uiaCache.Tree.Count(ch => ch == '\n') < 8);
-            bool isRealtimeGameTurn = continuousLoop && sparseUiaCanvas && !isTurnBasedStrategy &&
-                                      !UiAutomationEngine.IsBrowserProcess(currentSnap.ActiveProcessName);
+            if (continuousLoop && !isTurnBasedStrategy && currentSnap.ChangeRatioFromPrevious >= 0.012)
+                ambientMotionStreak = Math.Min(10, ambientMotionStreak + 1);
+            else if (!continuousLoop || isTurnBasedStrategy)
+                ambientMotionStreak = 0;
+
+            bool isRealtimeGameTurn = DetectRealtimeGameplayTurn(
+                continuousLoop, isTurnBasedStrategy, sparseUiaCanvas,
+                UiAutomationEngine.IsBrowserProcess(currentSnap.ActiveProcessName),
+                ambientMotionStreak, currentSnap.ActiveWindowTitle, originalGoal);
             bool isReadingOrStroopTask = IsReadingOrVisualReasoningWindow(currentSnap.ActiveWindowTitle, originalGoal);
             bool isTerraActive = activeModel.Contains("terra", StringComparison.OrdinalIgnoreCase);
             string? effortOverride = ComputeStepReasoningEffortOverride(step, turboMode || isRealtimeGameTurn, consecutiveNoEffect, consecutiveFailures, repeatedSignatureCount, isReadingOrStroopTask, isTurnBasedStrategy, isTerraActive);
@@ -1688,37 +1724,66 @@ public sealed class AgentOrchestrator : IDisposable
 
             if (turn == null)
             {
-                turn = await _responses.RunTurnAsync(
-                    activeModel,
-                    BuildStaticSystemInstructions(isComputerUse: true),
-                    turnPrompt,
-                    screenshotForTurn,
-                    includeComputerTools: true,
-                    history.TaskId,
-                    prevResponseId,
-                    pendingToolOutputs,
-                    delta =>
+                using var turnCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                lock (_diagLock)
+                {
+                    if (_midLoopSteeringQueue.Count > 0)
                     {
-                        if (firstChunk)
+                        ResetChainForFreshContext();
+                        continue;
+                    }
+                    _turnCts = turnCts;
+                }
+                try
+                {
+                    turn = await _responses.RunTurnAsync(
+                        activeModel,
+                        BuildStaticSystemInstructions(isComputerUse: true),
+                        turnPrompt,
+                        screenshotForTurn,
+                        includeComputerTools: true,
+                        history.TaskId,
+                        prevResponseId,
+                        pendingToolOutputs,
+                        delta =>
                         {
-                            firstChunk = false;
-                            if (history.FirstResponseMs == 0)
+                            if (firstChunk)
                             {
-                                history.FirstResponseMs = taskSw.ElapsedMilliseconds;
-                                _metrics.RecordMs("first_text_response", history.FirstResponseMs);
+                                firstChunk = false;
+                                if (history.FirstResponseMs == 0)
+                                {
+                                    history.FirstResponseMs = taskSw.ElapsedMilliseconds;
+                                    _metrics.RecordMs("first_text_response", history.FirstResponseMs);
+                                }
+                                if (resetNext) { AssistantStreamUpdated?.Invoke(delta, true); resetNext = false; }
+                                else AssistantStreamUpdated?.Invoke(delta, false);
                             }
-                            if (resetNext) { AssistantStreamUpdated?.Invoke(delta, true); resetNext = false; }
-                            else AssistantStreamUpdated?.Invoke(delta, false);
-                        }
-                        else
-                        {
-                            AssistantStreamUpdated?.Invoke(delta, false);
-                        }
-                    },
-                    ct,
-                    reasoningEffortOverride: effortOverride,
-                    maxActionsPerTurn: maxTurnActions,
-                    imageDetailOverride: useHighDetail ? "high" : "auto").ConfigureAwait(false);
+                            else
+                            {
+                                AssistantStreamUpdated?.Invoke(delta, false);
+                            }
+                        },
+                        turnCts.Token,
+                        reasoningEffortOverride: effortOverride,
+                        maxActionsPerTurn: maxTurnActions,
+                        imageDetailOverride: useHighDetail ? "high" : "auto").ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                {
+                    // Preempted immediately by fresh user live coaching/steering! Replan right now with zero wasted delay!
+                    ResetChainForFreshContext();
+                    hasFreshSnapFromVerify = false;
+                    LogDiag($"[Steering] Preempted in-flight cloud turn at step {step} -> applying fresh user coaching immediately.");
+                    continue;
+                }
+                finally
+                {
+                    lock (_diagLock)
+                    {
+                        if (ReferenceEquals(_turnCts, turnCts))
+                            _turnCts = null;
+                    }
+                }
             }
 
             ct.ThrowIfCancellationRequested();
@@ -2091,10 +2156,23 @@ public sealed class AgentOrchestrator : IDisposable
                 return;
             }
             SetState(AgentVisualState.Acting);
-            StepProgressUpdated?.Invoke(
-                FormatLiveStepLabel(turn.PlannedActions, _settings.UiLanguage, originalGoal),
-                step > 1,
-                false);
+            var liveLabel = FormatLiveStepLabel(turn.PlannedActions, _settings.UiLanguage, originalGoal);
+            StepProgressUpdated?.Invoke(liveLabel, step > 1, false);
+            if (!string.IsNullOrWhiteSpace(liveLabel))
+            {
+                if (string.IsNullOrWhiteSpace(turn.AssistantText))
+                {
+                    var inlineBreadcrumb = FormatInlineLiveBreadcrumb(recentActionBreadcrumbs, liveLabel);
+                    if (!string.IsNullOrEmpty(inlineBreadcrumb))
+                        AssistantStreamUpdated?.Invoke(inlineBreadcrumb, true);
+                }
+                if (recentActionBreadcrumbs.Count == 0 || !string.Equals(recentActionBreadcrumbs[^1], liveLabel, StringComparison.OrdinalIgnoreCase))
+                {
+                    recentActionBreadcrumbs.Add(liveLabel);
+                    while (recentActionBreadcrumbs.Count > 3)
+                        recentActionBreadcrumbs.RemoveAt(0);
+                }
+            }
             if (history.FirstActionMs == 0)
             {
                 history.FirstActionMs = taskSw.ElapsedMilliseconds;
@@ -2640,6 +2718,7 @@ public sealed class AgentOrchestrator : IDisposable
 
     private void SetState(AgentVisualState state)
     {
+        _audio.FastLiveTaskMode = state is AgentVisualState.Thinking or AgentVisualState.Acting;
         _screen.SetActivityMode(state);
         VisualStateChanged?.Invoke(state);
     }
@@ -2737,6 +2816,13 @@ public sealed class AgentOrchestrator : IDisposable
           * For Reaction Time / color-flip wait: call watch_and_click_change(x, y, width, height, mode='fixed', repeat_count=1, click_first_x=..., click_first_y=...) — clicks Start and reacts on green in ~35-60ms!
           * For Sequence Memory / multi-level flashing tiles: Level 1 -> capture_temporal_events(roi, click_first_x/y=Start). Level 2+ -> ALWAYS pass click_sequence_before_watch=[{x,y}, ...] containing Level N's answer clicks inside capture_temporal_events so Level N completes and Level N+1's flashes record IMMEDIATELY with 0ms cloud gap! (OMIT click_first_x/y otherwise — NEVER pass 0!).
           * For typing tests, games, terminals, or web forms that block Ctrl+V paste: use type_text(mode='keystrokes').
+          * LIVE STATUS RULE: ALWAYS set a crisp 2-5 word user-language description on the first action of EVERY turn (e.g. 'Sol bota yayılıyorum', 'e2->e4 hamlesi', 'Perk seçiliyor', 'Rapor güncelleniyor') so the live 1-line chat breadcrumb shows what you are doing right now in real time!
+          * UNIVERSAL ADAPTIVE GAMEPLAY RULE (Works on ANY Steam, PC, or browser game without knowing its name!):
+            1. ZERO WASTED DISCOVERY TURNS: Never spend a whole turn just looking — read visible HUD stats (HP, gold/troops/energy, score, objective, key hints) AND immediately execute your FIRST meaningful play/menu action on Turn 1!
+            2. INSTANT CONTROL PIVOT: Discover which input layer drives the game (click/drag for RTS/strategy/cards, hold_keys for survival/platform/action, mouse_delta+mouse_hold for 3D/FPS, Enter/Space for game menus). If one input produces zero screen change, NEVER repeat it — immediately switch to an alternative input layer on the very next turn!
+            3. AUTONOMOUS 4-PHASE PROGRESSION: Track 'PHASE: MENU|SETUP|ACTION|MODAL|ENDGAME' + next tactical move concisely in progress_note. Priority order: (a) survive/dodge/defend threats first, (b) grab upgrades/perks/economy/resources second, (c) attack/expand/advance objective third. Whenever a modal pops up (Level-Up, Perk, Shop, Dialog, Game Over), stop old movement immediately, pick the best option, and seamlessly resume play!
+            4. REAL-TIME SPEED & MACRO BATCHING: In real-time strategy, RTS, .io, and action games (TerraFront, AoE, Vampire Survivors, Minecraft, etc.), NEVER play timidly with 1 single click per 4s turn! Batch 3-6 coordinated macro clicks/hotkeys OR 3-5 smooth hold_keys arcs (~1.5-2.5s total) per turn so gameplay flows continuously at near-human speed!
+            5. OBEY LIVE USER COACHING: Whenever ACTIVE_USER_DIRECTIVES appears below, treat every user coaching tip as your TOP tactical rule on EVERY turn until changed!
           * TURN-BASED STRATEGY & BOARD GAME RULE (Chess/Lichess/Chess.com, Checkers, Go, Sudoku, Minesweeper, Logic Boards):
             1. COLOR & ORIENTATION FIRST: The pieces at the BOTTOM edge of the board are ALWAYS YOUR pieces (in chess, bottom-left rank '1' & file 'a' = White; bottom-left rank '8' & file 'h' = Black). Record your exact color & board orientation in progress_note on Turn 1 and NEVER try to move the opponent's pieces!
             2. TURN DISCIPLINE: Check the tab title and active clock ('Sıra sizde' / 'Your turn' vs 'Rakip bekleniyor' / 'Waiting for opponent'). Whenever it is the opponent's turn, call ONLY wait_for_screen_change(timeout_ms=15000) — NEVER click board squares while waiting!
@@ -2948,8 +3034,111 @@ public sealed class AgentOrchestrator : IDisposable
     }
 
     /// <summary>
-    /// Returns the delay (ms) before firing a safe overlapped pre-think capture during a continuous PC game movement batch,
-    /// or 0 if pipelining should not run for this batch.
+    /// Formats a crisp 1-line side-by-side horizontal breadcrumb for the overlay chat box ($0 extra API cost)
+    /// so the user immediately sees in a few words what the agent just did and is doing right now.
+    /// </summary>
+    internal static string FormatInlineLiveBreadcrumb(IReadOnlyList<string>? previousLabels, string? activeLabel)
+    {
+        var active = (activeLabel ?? string.Empty).Trim();
+        if (active.Length == 0) return string.Empty;
+
+        var parts = new List<string>();
+        if (previousLabels is { Count: > 0 })
+        {
+            foreach (var prev in previousLabels.TakeLast(2))
+            {
+                var p = (prev ?? string.Empty).Trim();
+                if (p.Length > 0 && !string.Equals(p, active, StringComparison.OrdinalIgnoreCase))
+                    parts.Add("✓ " + (p.Length > 28 ? p[..27] + "…" : p));
+            }
+        }
+        parts.Add("▸ " + (active.Length > 34 ? active[..33] + "…" : active));
+        return string.Join(" · ", parts);
+    }
+
+    internal static string FormatSteeringAck(string userCommand, string? uiLanguage)
+    {
+        var shortCmd = (userCommand ?? string.Empty).Trim();
+        if (shortCmd.Length > 52) shortCmd = shortCmd[..51] + "…";
+        bool tr = !string.Equals(uiLanguage, "en", StringComparison.OrdinalIgnoreCase);
+        return tr
+            ? $"Anlaşıldı, hemen uyguluyorum: \"{shortCmd}\""
+            : $"Got it, applying right away: \"{shortCmd}\"";
+    }
+
+    internal static string NormalizeGamePlaybookKey(string? windowTitle, string? procName)
+    {
+        var clean = CleanWindowContextLabel(windowTitle);
+        if (string.IsNullOrWhiteSpace(clean))
+            clean = (procName ?? string.Empty).Trim();
+        clean = Regex.Replace(clean, @"(?i)^(?:sıra\s+sizde|rakip\s+bekleniyor|your\s+turn|waiting\s+for\s+opponent)\s*[-–—|•]\s*", "").Trim();
+        clean = Regex.Replace(clean, @"\s*[-–—|•].*$", "").Trim();
+        if (clean.Length < 3 || IsSearchEngineWindowTitle(windowTitle)) return string.Empty;
+        return clean.Length > 36 ? clean[..36].Trim() : clean;
+    }
+
+    private string? TryLoadGamePlaybook(string gameKey)
+    {
+        if (string.IsNullOrWhiteSpace(gameKey)) return null;
+        try
+        {
+            var match = _memory.GetAllMemories(60)
+                .FirstOrDefault(m => string.Equals(m.Category, "game_playbook", StringComparison.OrdinalIgnoreCase) &&
+                                     string.Equals(m.Topic, gameKey, StringComparison.OrdinalIgnoreCase));
+            return match?.Content;
+        }
+        catch { return null; }
+    }
+
+    private void SaveGamePlaybookInsight(string? windowTitle, string? procName, string insight)
+    {
+        var key = NormalizeGamePlaybookKey(windowTitle, procName);
+        if (string.IsNullOrWhiteSpace(key) || string.IsNullOrWhiteSpace(insight)) return;
+        try
+        {
+            var existing = TryLoadGamePlaybook(key) ?? string.Empty;
+            var cleanInsight = insight.Trim();
+            if (cleanInsight.Length > 180) cleanInsight = cleanInsight[..180] + "…";
+            if (existing.Contains(cleanInsight, StringComparison.OrdinalIgnoreCase)) return;
+            var merged = string.IsNullOrWhiteSpace(existing) ? cleanInsight : $"{existing} | {cleanInsight}";
+            if (merged.Length > 680) merged = merged[^680..];
+            _memory.UpsertMemory(new MemoryEntry
+            {
+                Category = "game_playbook",
+                Topic = key,
+                Keywords = $"{key} game playbook strategy controls",
+                Content = merged,
+                Source = "adaptive_game_learner",
+                Importance = 4
+            });
+        }
+        catch { }
+    }
+
+    /// <summary>
+    /// Game-agnostic real-time gameplay detector (works on ANY Steam, PC, or browser WebGL/Canvas game without name lists!):
+    /// uses live ambient motion, sparse UIA canvas, and continuous loop state while keeping turn-based strategy games in high-detail mode.
+    /// </summary>
+    internal static bool DetectRealtimeGameplayTurn(
+        bool continuousLoop,
+        bool isTurnBasedStrategy,
+        bool sparseUiaCanvas,
+        bool isBrowserProcess,
+        int ambientMotionStreak,
+        string? windowTitle,
+        string? goal)
+    {
+        if (!continuousLoop || isTurnBasedStrategy) return false;
+        if (sparseUiaCanvas && !isBrowserProcess) return true; // Native DirectX/OpenGL/Steam/Unity games
+        if (ambientMotionStreak >= 2) return true;             // Any dynamically animating live game (including browser Canvas/WebGL like TerraFront, .io!)
+        var combined = $"{windowTitle} {goal}";
+        return isBrowserProcess && sparseUiaCanvas &&
+               Regex.IsMatch(combined, @"(?i)\b(oyun|oyna|game|play|terrafront|territorial|survivor|agar|slither|krunker|io\b|rts|arena|battle)\b");
+    }
+
+    /// <summary>
+    /// Returns the delay (ms) before firing a safe overlapped pre-think capture during a continuous real-time game batch
+    /// (supports BOTH native hold_keys/3D movement AND multi-click RTS/browser canvas macro bursts!), or 0 if not eligible.
     /// </summary>
     internal static int ComputeGamePreThinkLeadDelayMs(
         bool continuousLoop,
@@ -2959,7 +3148,11 @@ public sealed class AgentOrchestrator : IDisposable
     {
         if (!continuousLoop || !isRealtimeGameTurn || isTerraActive || actions == null || actions.Count == 0)
             return 0;
-        if (!actions.All(a => a.Type is "hold_keys" or "mouse_delta" or "mouse_hold" or "hotkey"))
+
+        bool allGameMotion = actions.All(a => a.Type is "hold_keys" or "mouse_delta" or "mouse_hold" or "hotkey");
+        bool multiClickMacro = !allGameMotion && actions.Count >= 3 &&
+            actions.All(a => a.Type is "click" or "right_click" or "double_click" or "hotkey" or "wait" or "scroll");
+        if (!allGameMotion && !multiClickMacro)
             return 0;
 
         int estMs = 0;
@@ -2970,11 +3163,14 @@ public sealed class AgentOrchestrator : IDisposable
                 "hold_keys" => Math.Clamp(a.DurationMs ?? a.WaitMs ?? 600, 80, 3000),
                 "mouse_hold" => Math.Clamp(a.DurationMs ?? a.WaitMs ?? 650, 80, 4000),
                 "mouse_delta" => Math.Clamp(a.Steps ?? 8, 1, 24) * 8,
+                "wait" => Math.Clamp(a.WaitMs ?? 200, 50, 1500),
+                "click" or "right_click" or "double_click" => 110,
                 _ => 45
             };
         }
-        if (estMs < 950) return 0;
-        return Math.Max(300, estMs - 650);
+        int minThreshold = allGameMotion ? 950 : 850;
+        if (estMs < minThreshold) return 0;
+        return Math.Max(280, estMs - 650);
     }
 
     internal static bool IsFailureOrBlockerSummaryText(string? text)
@@ -3167,7 +3363,9 @@ public sealed class AgentOrchestrator : IDisposable
         List<string>? taskNotes,
         ref string? lastSentUiaTree,
         ref string? lastSentOpenWindows,
-        string? precomputedOpenWindows = null)
+        string? precomputedOpenWindows = null,
+        IReadOnlyList<string>? activeDirectives = null,
+        string? gamePlaybook = null)
     {
         var sb = new StringBuilder();
 
@@ -3176,6 +3374,14 @@ public sealed class AgentOrchestrator : IDisposable
         if (!isChainedTurn)
         {
             sb.AppendLine($"USER GOAL: {userCommand}");
+            if (activeDirectives != null && activeDirectives.Count > 0)
+            {
+                sb.AppendLine("ACTIVE_USER_DIRECTIVES (HIGHEST PRIORITY — LIVE USER COACHING; OBEY ON EVERY TURN UNTIL CHANGED):");
+                for (int d = 0; d < activeDirectives.Count; d++)
+                    sb.AppendLine($"  {d + 1}. {activeDirectives[d]}");
+            }
+            if (!string.IsNullOrWhiteSpace(gamePlaybook))
+                sb.AppendLine($"LEARNED_GAME_PLAYBOOK (verified controls & user strategy from prior play on this game): {gamePlaybook}");
             if (includeUiaTree)
             {
                 string desk = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);

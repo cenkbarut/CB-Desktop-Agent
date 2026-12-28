@@ -97,11 +97,11 @@ public sealed class AdaptiveVoiceDetector
 
         // 3. Compute adaptive trigger threshold:
         //    - Headset (coupling ~0.00): stays right at baseMin (~0.0072) even at 100% video volume!
-        //    - Laptop speakers (coupling ~0.04-0.10): tracks ~1.55x above actual measured bleed, capped at 0.038 so user voice always breaks through!
-        double ambientTrigger = _ambientNoiseFloor * 2.2;
+        //    - Laptop speakers (coupling ~0.04-0.10): tracks ~1.42x above actual measured bleed, capped at 0.030 so live game coaching voice always breaks through!
+        double ambientTrigger = _ambientNoiseFloor * 2.15;
         double predictedBleed = (echoGateEnabled && isSystemAudioRunning) ? (_acousticCouplingGain * activeSysEnv) : 0.0;
         double echoTrigger = predictedBleed > 0.0025
-            ? Math.Min(0.038, predictedBleed * 1.55 + _ambientNoiseFloor)
+            ? Math.Min(0.030, predictedBleed * 1.42 + _ambientNoiseFloor)
             : 0.0;
 
         double triggerThreshold = Math.Max(baseMin, Math.Max(ambientTrigger, echoTrigger));

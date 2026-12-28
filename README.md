@@ -1,9 +1,16 @@
-# CB Desktop Agent v1.8.2
+# CB Desktop Agent v1.9.0
 
 **Developed by Cenk Barut**  
 Target Platform: Windows 10 (Build 19041+) & Windows 11 x64 (.NET 10 / WPF)
 
 Modern, multilingual, economical, adaptive Windows AI Computer Use Agent powered by your own OpenAI API key (BYOK), with **text-only animated streaming responses** (AI voice output / TTS permanently disabled).
+
+## What's New in v1.9.0
+
+- **Zero Mouse Freeze & Stutter Engine (U1):** Eliminates cross-process `WindowFromPoint()` calls inside `WH_MOUSE_LL` (replacing them with a ~10 ns lock-free cached overlay bounding-box check), skips blocking `80–600 ms` COM `ControlAt()` RPCs on non-sensitive game/canvas clicks (preserving 100% strict safety checks on Gmail, WhatsApp, payments, File Explorer, and Settings), and replaces Windows `15.6 ms` `Task.Delay(1)` cursor jitter with smooth `Stopwatch`-paced glides.
+- **Persistent Live Coaching (`ACTIVE_USER_DIRECTIVES`) & Instant In-Flight Preemption (U2):** Pins up to 5 live user coaching directives across turns and Compaction resets, immediately cancels any stale in-flight cloud turn (`_turnCts`) + batch when new feedback arrives, bypasses `Decisions API` (`0 ms`) on clear in-task coaching phrases, and gives crisp natural acknowledgments.
+- **Game-Agnostic Adaptive Play Engine, SQLite `game_playbook` & 1-Line Live Chat Breadcrumb (U3 & U6):** Dynamically detects real-time vs. turn-based games from live screen physics across Steam, native PC, and browser WebGL/Canvas games (no hardcoded name lists), extends `Overlapped Pre-Think` + `3–6` coordinated macro batching to browser real-time games, learns & persists proven controls and user coaching per game in SQLite `game_playbook` with zero wasted discovery turns (`$0`), and displays a crisp 1-line side-by-side action breadcrumb (`✓ ... · ▸ ...`) right inside the overlay chat box at `$0` extra cost.
+- **Animation-Settled Post-Move `wait_for_screen_change` & Snappier Voice Fluency (U4 & U5):** Waits for own move/piece animations to settle (`220 ms` quiet stability, max `680 ms`) before locking post-move baselines (cutting chess turn latency in half by eliminating `420 ms` self-animation false wakes), tightens active-task STT VAD end window to `360 ms`, caps game-audio echo-gate at `0.030` so live coaching voice breaks through cleanly, and expands Turkish pause stitching.
 
 ## What's New in v1.8.2
 

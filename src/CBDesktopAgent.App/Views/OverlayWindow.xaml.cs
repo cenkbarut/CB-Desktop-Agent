@@ -96,7 +96,9 @@ public partial class OverlayWindow : Window
 
         SourceInitialized += OnSourceInitialized;
         Loaded += OnLoaded;
-        SizeChanged += (_, _) => ClampToCurrentWorkArea();
+        LocationChanged += (_, _) => SyncOverlayBoundsForTakeover();
+        SizeChanged += (_, _) => { ClampToCurrentWorkArea(); SyncOverlayBoundsForTakeover(); };
+        IsVisibleChanged += (_, _) => SyncOverlayBoundsForTakeover();
 
         WireEvents();
         ApplyLocalization();
@@ -124,6 +126,23 @@ public partial class OverlayWindow : Window
         BtnControl.IsChecked = _settings.ComputerControlEnabled;
         ElevatedBadge.Visibility = _elevation.IsCurrentProcessElevated() ? Visibility.Visible : Visibility.Collapsed;
         UpdateBudgetMini(_budget.GetBudgetSnapshot());
+        SyncOverlayBoundsForTakeover();
+    }
+
+    private void SyncOverlayBoundsForTakeover()
+    {
+        try
+        {
+            if (IsClosed || !IsVisible || WindowState == WindowState.Minimized)
+            {
+                CBDesktopAgent.Core.Automation.UserTakeoverMonitor.UpdateOverlayScreenBounds(0, 0, 0, 0, visible: false);
+                return;
+            }
+            var hwnd = new WindowInteropHelper(this).Handle;
+            if (hwnd != IntPtr.Zero && GetWindowRect(hwnd, out var rect))
+                CBDesktopAgent.Core.Automation.UserTakeoverMonitor.UpdateOverlayScreenBounds(rect.Left, rect.Top, rect.Right, rect.Bottom, visible: true);
+        }
+        catch { }
     }
 
     private void SafeUi(Action action)
@@ -833,6 +852,7 @@ public partial class OverlayWindow : Window
         IsClosed = true;
         try
         {
+            CBDesktopAgent.Core.Automation.UserTakeoverMonitor.UpdateOverlayScreenBounds(0, 0, 0, 0, visible: false);
             var hwnd = new WindowInteropHelper(this).Handle;
             if (hwnd != IntPtr.Zero && ScreenCaptureEngine.OverlayWindowHandle == hwnd)
                 ScreenCaptureEngine.OverlayWindowHandle = IntPtr.Zero;
@@ -852,7 +872,9 @@ public partial class OverlayWindow : Window
     private const uint SWP_NOACTIVATE = 0x0010;
     private const uint SWP_SHOWWINDOW = 0x0040;
 
+    [StructLayout(LayoutKind.Sequential)] private struct RECT { public int Left, Top, Right, Bottom; }
     [DllImport("user32.dll")] private static extern int GetWindowLong(IntPtr hwnd, int index);
     [DllImport("user32.dll")] private static extern int SetWindowLong(IntPtr hwnd, int index, int newStyle);
     [DllImport("user32.dll", SetLastError = true)] private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+    [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
 }

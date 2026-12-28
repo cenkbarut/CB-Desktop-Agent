@@ -92,6 +92,26 @@ public sealed class UserTakeoverMonitor : IDisposable
 
     internal const double MouseMoveTakeoverThresholdPx = 36.0;
 
+    // Lock-free physical screen rect of CB Desktop Agent's own overlay window (updated on move/resize).
+    // Checking 4 volatile ints in WH_MOUSE_LL takes ~10 nanoseconds with ZERO cross-process WindowFromPoint() stalls!
+    private static volatile int _overlayLeft;
+    private static volatile int _overlayTop;
+    private static volatile int _overlayRight;
+    private static volatile int _overlayBottom;
+    private static volatile bool _overlayBoundsVisible;
+
+    public static void UpdateOverlayScreenBounds(int left, int top, int right, int bottom, bool visible = true)
+    {
+        _overlayLeft = left;
+        _overlayTop = top;
+        _overlayRight = right;
+        _overlayBottom = bottom;
+        _overlayBoundsVisible = visible && right > left && bottom > top;
+    }
+
+    internal static bool IsPointInsideOverlayBounds(int x, int y)
+        => _overlayBoundsVisible && x >= _overlayLeft && x <= _overlayRight && y >= _overlayTop && y <= _overlayBottom;
+
     internal static bool IsOwnProcessWindowHandle(IntPtr hwnd)
     {
         if (hwnd == IntPtr.Zero) return false;
@@ -109,9 +129,9 @@ public sealed class UserTakeoverMonitor : IDisposable
 
             if (!isAgentSynthetic)
             {
-                // NEVER treat clicks or movement over CB Desktop Agent's OWN overlay/input box as external takeover!
-                IntPtr underCursor = WindowFromPoint(info.pt);
-                if (IsOwnProcessWindowHandle(underCursor) || IsOwnProcessWindowHandle(GetForegroundWindow()))
+                // Zero-latency lock-free check: NEVER call WindowFromPoint() inside WH_MOUSE_LL (causes Windows-wide cursor freeze!).
+                // Ignore mouse moves/clicks strictly inside CB Desktop Agent's own overlay bounds.
+                if (IsPointInsideOverlayBounds(info.pt.X, info.pt.Y))
                 {
                     _lastPhysicalX = info.pt.X;
                     _lastPhysicalY = info.pt.Y;
@@ -233,6 +253,5 @@ public sealed class UserTakeoverMonitor : IDisposable
     [DllImport("user32.dll")] private static extern bool PostThreadMessage(uint threadId, uint msg, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int vKey);
     [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
-    [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(POINT pt);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
 }

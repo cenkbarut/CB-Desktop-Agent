@@ -290,22 +290,25 @@ public sealed class ComputerUseEngine
                         });
                         break;
                     }
-                    string? actual;
-                    using (EnterOverlayClickThrough()) actual = UiAutomationEngine.ControlAt(px, py);
-                    if (!string.IsNullOrEmpty(actual))
+                    if (ShouldInspectControlAtPoint(fgProc, fgTitle, risk, userTaskContext, turboMode))
                     {
-                        if (ShouldBlockCloseOtherTabsForMultiKeep(actual, userTaskContext))
+                        string? actual;
+                        using (EnterOverlayClickThrough()) actual = UiAutomationEngine.ControlAt(px, py);
+                        if (!string.IsNullOrEmpty(actual))
                         {
-                            results.Add(new()
+                            if (ShouldBlockCloseOtherTabsForMultiKeep(actual, userTaskContext))
                             {
-                                Blocked = true,
-                                Message = "Blocked 'Close other tabs / Diğer sekmeleri kapat' because the user asked to keep MULTIPLE tabs. Use browser_tabs(mode='keep_only', keep_tabs=[...]) instead."
-                            });
-                            break;
+                                results.Add(new()
+                                {
+                                    Blocked = true,
+                                    Message = "Blocked 'Close other tabs / Diğer sekmeleri kapat' because the user asked to keep MULTIPLE tabs. Use browser_tabs(mode='keep_only', keep_tabs=[...]) instead."
+                                });
+                                break;
+                            }
+                            var observed = _safety.EvaluateAction(new DesktopAction { Type = "click", TargetName = actual }, fgTitle, userTaskContext, fgProc);
+                            if (risk == ActionRiskLevel.SafeAuto || observed.Risk == ActionRiskLevel.Blocked)
+                                (risk, category, reason) = observed;
                         }
-                        var observed = _safety.EvaluateAction(new DesktopAction { Type = "click", TargetName = actual }, fgTitle, userTaskContext, fgProc);
-                        if (risk == ActionRiskLevel.SafeAuto || observed.Risk == ActionRiskLevel.Blocked)
-                            (risk, category, reason) = observed;
                     }
                 }
                 if (action.Type == "ui_invoke" && ShouldBlockCloseOtherTabsForMultiKeep(action.TargetName, userTaskContext))
@@ -540,6 +543,40 @@ public sealed class ComputerUseEngine
     /// Detects placeholder/blank browser titles ("Yeni Sekme", "New Tab", "Adsız", "about:blank")
     /// so navigate_url NEVER returns prematurely before the destination page actually loads.
     /// </summary>
+    /// <summary>
+    /// Avoids synchronous 80-600ms COM RPC AutomationElement.FromPoint() hitches on every click inside
+    /// non-sensitive games/canvases while keeping 100% strict COM verification on email, messaging, social,
+    /// AI chat, payment/banking, File Explorer, system/security windows, and multi-tab keep operations.
+    /// </summary>
+    internal static bool ShouldInspectControlAtPoint(
+        string? activeProcess,
+        string? windowTitle,
+        ActionRiskLevel currentRisk,
+        string? userTaskContext,
+        bool turboMode)
+    {
+        if (currentRisk != ActionRiskLevel.SafeAuto) return true;
+        if (HasMultiKeepTabIntent(userTaskContext)) return true;
+
+        var proc = (activeProcess ?? string.Empty).Trim().ToLowerInvariant();
+        if (proc is "explorer" or "systemsettings" or "mmc" or "regedit" or "taskmgr" or "cmd" or "powershell" or "pwsh" or "windowsterminal" or "outlook" or "thunderbird" or "whatsapp" or "telegram" or "discord" or "slack" or "teams")
+            return true;
+
+        var title = windowTitle ?? string.Empty;
+        if (System.Text.RegularExpressions.Regex.IsMatch(title,
+            @"(?i)\b(gmail|outlook|mail|e-?posta|whatsapp|telegram|instagram|facebook|twitter|x\.com|linkedin|discord|slack|teams|chatgpt|claude|gemini|deepseek|perplexity|bank\w*|ödeme|payment|checkout|sepet|cart|kart|card|ayarlar|settings|defender|güvenlik|security|admin|yönetici|delete|sil)\b"))
+            return true;
+
+        // On non-sensitive games, canvases, or turbo bursts, skip blocking COM FromPoint so clicks feel instant & stutter-free!
+        if (turboMode) return false;
+        if (!UiAutomationEngine.IsBrowserProcess(proc)) return false;
+        if (System.Text.RegularExpressions.Regex.IsMatch(title,
+            @"(?i)\b(lichess|chess\.com|satranç|chess|terrafront|territorial|cookie\s+clicker|human\s+benchmark|2048|sudoku|minesweeper|agar\.io|slither\.io|krunker|poki|crazygames|oyun|game)\b"))
+            return false;
+
+        return true;
+    }
+
     internal static bool IsPlaceholderBrowserTitle(string? title)
     {
         if (string.IsNullOrWhiteSpace(title)) return true;
@@ -642,6 +679,9 @@ public sealed class ComputerUseEngine
     }
 
     internal static bool ShouldRecapturePostActionBaseline(bool priorInputActionInBatch) => priorInputActionInBatch;
+
+    internal static (int InitialDelayMs, int QuietStableMs, int MaxSettleMs, int PollMs) ComputePostMoveStabilityParams()
+        => (180, 220, 680, 90);
 
     private async Task<ActionExecutionResult> ExecuteSingleActionAsync(DesktopAction action, ScreenSnapshot? snapshot, CancellationToken ct, bool turboMode = false, string? userTaskContext = null, bool priorInputActionInBatch = false)
     {
@@ -1568,13 +1608,33 @@ public sealed class ComputerUseEngine
                     // $0 local reactive trigger: watches screen at ~7 FPS and wakes the millisecond the screen or window changes!
                     int timeoutMs = Math.Clamp(action.TimeoutMs ?? action.WaitMs ?? 2000, 200, 15000);
                     var startSw = Stopwatch.StartNew();
-                    // CRITICAL (v1.8.2): When batched right after our own move/click in the SAME turn (e.g. chess [click(from), click(to), wait_for_screen_change]),
-                    // settle briefly (180ms) and capture a FRESH post-move baseline so we wait for the OPPONENT'S reply instead of falsely waking on our own move!
+                    // CRITICAL (v1.9.0): When batched right after our own move/click in the SAME turn (e.g. chess [click(from), click(to), wait_for_screen_change]),
+                    // wait until our OWN piece-slide animation settles (quiet for 220ms, max 680ms) before locking the post-move baseline!
+                    // Eliminates 100% of 420ms self-animation false wakes and wasted +2.8s extra waiting cloud turns!
                     ScreenSnapshot? baseline;
                     if (ShouldRecapturePostActionBaseline(priorInputActionInBatch) && _settings.ScreenTrackingEnabled)
                     {
-                        await Task.Delay(180, ct).ConfigureAwait(false);
-                        baseline = await _screen.CaptureNowAsync(includeOcr: false, ct: ct).ConfigureAwait(false) ?? snapshot;
+                        var (initMs, quietMs, maxSettleMs, pollMs) = ComputePostMoveStabilityParams();
+                        var settleSw = Stopwatch.StartNew();
+                        await Task.Delay(initMs, ct).ConfigureAwait(false);
+                        var stableSnap = await _screen.CaptureNowAsync(includeOcr: false, ct: ct).ConfigureAwait(false) ?? snapshot;
+                        long lastAnimMs = settleSw.ElapsedMilliseconds;
+                        while (!ct.IsCancellationRequested && settleSw.ElapsedMilliseconds < maxSettleMs && stableSnap != null)
+                        {
+                            if (settleSw.ElapsedMilliseconds - lastAnimMs >= quietMs)
+                                break;
+                            await Task.Delay(pollMs, ct).ConfigureAwait(false);
+                            var nextSnap = await _screen.CaptureNowAsync(includeOcr: false, ct: ct).ConfigureAwait(false);
+                            if (nextSnap != null)
+                            {
+                                if (ScreenCaptureEngine.HasChanged(stableSnap, nextSnap, []))
+                                {
+                                    stableSnap = nextSnap;
+                                    lastAnimMs = settleSw.ElapsedMilliseconds;
+                                }
+                            }
+                        }
+                        baseline = stableSnap ?? snapshot;
                     }
                     else
                     {

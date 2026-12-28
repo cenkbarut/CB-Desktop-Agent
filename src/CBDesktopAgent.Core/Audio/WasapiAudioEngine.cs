@@ -35,6 +35,16 @@ public sealed class WasapiAudioEngine : IDisposable
     private volatile bool _micDesiredRunning;
     private volatile bool _sysDesiredRunning;
     private volatile bool _disposed;
+    public volatile bool FastLiveTaskMode;
+
+    internal static int ComputeEffectiveVadSilenceEndMs(int configuredSilenceEndMs, bool isSttMode, bool fastLiveTaskMode)
+    {
+        if (!isSttMode)
+            return Math.Clamp(configuredSilenceEndMs + 100, 350, 1200);
+        if (fastLiveTaskMode)
+            return Math.Clamp(Math.Min(configuredSilenceEndMs, 360), 260, 460);
+        return Math.Clamp(configuredSilenceEndMs, 260, 1200);
+    }
     private int _micRecoveryAttempts;
     private int _sysRecoveryAttempts;
     private DateTimeOffset _lastVoiceDetectedAt = DateTimeOffset.MinValue;
@@ -390,9 +400,7 @@ public sealed class WasapiAudioEngine : IDisposable
                 else Pcm24kAudioChunkReady?.Invoke(pcm24k, AudioSourceKind.Microphone);
 
                 double silenceMs = (now - _lastVoiceDetectedAt).TotalMilliseconds;
-                int endWindowMs = isSttMode
-                    ? Math.Clamp(_settings.VadSilenceEndMs, 260, 1200)          // Respects user/default 540ms so Turkish pauses never split sentences!
-                    : Math.Clamp(_settings.VadSilenceEndMs + 100, 350, 1200);   // Clean tail for Realtime server_vad
+                int endWindowMs = ComputeEffectiveVadSilenceEndMs(_settings.VadSilenceEndMs, isSttMode, FastLiveTaskMode);
 
                 if (silenceMs >= endWindowMs)
                 {

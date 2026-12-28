@@ -1,13 +1,13 @@
 import os
 
-dist_dir = os.path.join("dist", "CB Desktop Agent v1.8.2")
+dist_dir = os.path.join("dist", "CB Desktop Agent v1.9.0")
 os.makedirs(dist_dir, exist_ok=True)
 
 files = {
     "VERSION.txt": """CB Desktop Agent
-Version: 1.8.2
-Build Number: 1.8.2.20261228
-Build Date: 2026-12-28
+Version: 1.9.0
+Build Number: 1.9.0.20261229
+Build Date: 2026-12-29
 Target Platform: Windows 10 (19041+) & Windows 11 x64
 Runtime: .NET 10.0 (Self-Contained win-x64)
 Developer: Cenk Barut
@@ -15,6 +15,13 @@ Developer: Cenk Barut
 
     "CHANGELOG.txt": """CB Desktop Agent — Changelog
 Developed by Cenk Barut
+
+[v1.9.0] — 2026-12-29
+Sıfır Fare Takılması, Anlık Kalıcı Canlı Koçluk, Oyun-Bağımsız Adaptif Oyun Motoru, Tek-Satır Canlı Sohbet Akışı ve Akıcı Sesli Komut Güncellemesi:
+- Sıfır Fare Donması & Takılması Motoru (U1): WH_MOUSE_LL kancasından Windows genelinde fare donduran WindowFromPoint() çağrısı tamamen kaldırılıp ~10 ns kilitsiz overlay dikdörtgen kontrolüne geçildi; hassas olmayan oyun/canvas tıklamalarında 80-600 ms COM RPC donması yapan senkron ControlAt() atlanır (Gmail/WhatsApp/ödeme/Gezgin/Ayarlar %100 sıkı korunur); MoveMouseAsync Windows 15.6 ms timer sıçraması yerine pürüzsüz Stopwatch mikro-adımına geçirildi.
+- Kalıcı Canlı Koçluk Belleği (ACTIVE_USER_DIRECTIVES) & Anlık Bulut Kesme (U2): Görev sırasında verilen son 5 kullanıcı taktiği asla silinmez ve Compaction sonrası bile her turun en üstünde sabitlenir; yeni yönlendirme geldiğinde devam eden bayat bulut düşünmesi (_turnCts) anında iptal edilip taze ekranla 0 tur kaybıyla uygulanır; açık oyun koçlukları Decisions API'ye uğramadan 0 ms'de işlenir ve doğal Türkçe onay verir.
+- Oyun-Bağımsız Adaptif Oyun Öğrenme Motoru & Canlı Tek-Satır Sohbet Akışı (U3 & U6): İsim listesine bağlı olmadan ekran hareket fiziğinden gerçek zamanlı (Steam, PC veya tarayıcı WebGL/Canvas — TerraFront, AoE, Vampire Survivors, Minecraft vb.) oyunları otomatik algılar; çoklu makro tıklamalar (3-6 hamle/tur) + Overlapped Pre-Think boru hattını tarayıcı oyunlarına da açar; sıfır boşa keşif turuyla ilk turda oynarken SQLite game_playbook hafızasına çalışan kontrolleri ve kullanıcı taktiklerini kaydeder ($0); sohbet kutusunda yaptığı adımları '✓ ... · ▸ ...' şeklinde tek satırda yan yana canlı gösterir ($0 ek maliyet).
+- Animasyon-Stabilitesi Farkında wait_for_screen_change & Akıcı Sesli Komut (U4 & U5): Aynı turda hamle sonrası wait_for_screen_change kendi taş animasyonu bitip ekran 220 ms durulunca (maks 680 ms) taze referans alır (satrançta 420 ms kendi animasyonunda sahte uyanma ve boşa +2.8 sn ikinci tur biter); görev çalışırken VAD sessizlik bitişi 360 ms'ye hızlandırıldı, oyun sesinde echo-gate tavanı 0.030'a yumuşatıldı ve Türkçe yarım-cümle birleştirici genişletildi.
 
 [v1.8.2] — 2026-12-28
 Hızlı Strateji / Satranç Temposu & Tek-Turda Hamle+Bekleme Motoru:
