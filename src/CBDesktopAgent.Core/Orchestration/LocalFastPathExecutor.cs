@@ -68,7 +68,7 @@ public sealed class LocalFastPathExecutor
         lower = Regex.Replace(lower, @"^(?:lütfen |please )| (?:lütfen|please)$", "");
         // Strip natural Turkish politeness suffixes ONLY on unambiguous imperative action verbs
         // (real yes/no questions like "açık mı", "kapalı mı", "var mı" are untouched and still blocked below!)
-        lower = Regex.Replace(lower, @"\b(aç)(?:ar\s*mısın|abilir\s*misin|ıyor\s*musun|sana)\b", "$1");
+        lower = Regex.Replace(lower, @"\b(aç)(?:ar\s*mısın|armısın|armııns|ar\s*mııns|abilir\s*misin|ıyor\s*musun|sana)\b", "$1");
         lower = Regex.Replace(lower, @"\b(kapat)(?:ır\s*mısın|abilir\s*misin|sana)\b", "$1");
         lower = Regex.Replace(lower, @"\b(gel)(?:ir\s*misin|ebilir\s*misin|sene)\b", "$1");
         lower = Regex.Replace(lower, @"\b(dön)(?:er\s*misin|ebilir\s*misin|sene)\b", "$1");
@@ -151,6 +151,8 @@ public sealed class LocalFastPathExecutor
             return MatchOpenUrl("https://www.youtube.com", "YouTube açılıyor.");
         if (lower is "chess.com aç" or "chess aç" or "satranç aç" or "open chess.com")
             return MatchOpenUrl("https://www.chess.com", "Chess.com açılıyor.");
+        if (lower is "lichess aç" or "lichess.org aç" or "open lichess")
+            return MatchOpenUrl("https://lichess.org", "Lichess açılıyor.");
         if (lower is "google aç" or "google'ı aç" or "open google")
             return MatchOpenUrl("https://www.google.com", "Google açılıyor.");
 

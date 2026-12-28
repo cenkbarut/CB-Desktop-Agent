@@ -37,6 +37,7 @@ public sealed class ResponsesTurnResult
     public bool RequestEscalationToTerra { get; init; }
     public string? EscalationReason { get; init; }
     public (int X, int Y, int W, int H)? RequestedCropRegion { get; init; }
+    public bool RequestedCropShowGrid { get; init; }
     public TemporalCaptureRequest? RequestedTemporalCapture { get; init; }
     public List<(string Topic, string Content, string Keywords)> MemorySaves { get; init; } = new();
     public string? ProgressNote { get; init; }
@@ -317,6 +318,7 @@ public sealed class ResponsesClient
                 string? escalationReason = null;
                 string? progressNote = null;
                 (int X, int Y, int W, int H)? cropReq = null;
+                bool cropShowGrid = false;
                 TemporalCaptureRequest? temporalReq = null;
                 string responseId = string.Empty;
                 UsageRecord? usageRecord = null;
@@ -410,6 +412,15 @@ public sealed class ResponsesClient
                         }
                         if (item["name"]?.GetValue<string>() == "mark_task_complete")
                             summary = ParseJsonLenient(item["arguments"]!.GetValue<string>())?["summary"]?.GetValue<string>();
+                        if (item["name"]?.GetValue<string>() == "request_regional_zoom")
+                        {
+                            var zArgs = ParseJsonLenient(item["arguments"]?.GetValue<string>() ?? "{}");
+                            if (zArgs?["show_grid"] != null)
+                            {
+                                try { cropShowGrid = zArgs["show_grid"]!.GetValue<bool>(); }
+                                catch { cropShowGrid = string.Equals(zArgs["show_grid"]!.ToString(), "true", StringComparison.OrdinalIgnoreCase); }
+                            }
+                        }
                         ParseCompletedOutputItem(item, screenshot, actions, toolCallIds, memorySaves,
                             ref taskCompleted, ref escalateToTerra, ref escalationReason, ref cropReq, ref progressNote, maxActionsPerTurn, ref temporalReq);
                     }
@@ -456,6 +467,7 @@ public sealed class ResponsesClient
                     RequestEscalationToTerra = escalateToTerra,
                     EscalationReason = escalationReason,
                     RequestedCropRegion = cropReq,
+                    RequestedCropShowGrid = cropShowGrid,
                     RequestedTemporalCapture = temporalReq,
                     MemorySaves = memorySaves,
                     ProgressNote = progressNote,
@@ -1023,7 +1035,7 @@ public sealed class ResponsesClient
         {
             ["type"] = "function",
             ["name"] = "request_regional_zoom",
-            ["description"] = "Request a high-resolution crop around (x, y) to inspect tiny text or controls clearly before clicking.",
+            ["description"] = "Request a high-resolution crop around (x, y) to inspect tiny text, board squares, or controls clearly before clicking. Set show_grid=true to overlay a clean 100px pixel-coordinate ruler on the crop image for +-2px clicking precision.",
             ["parameters"] = new JsonObject
             {
                 ["type"] = "object",
@@ -1032,7 +1044,8 @@ public sealed class ResponsesClient
                     ["x"] = new JsonObject { ["type"] = "integer" },
                     ["y"] = new JsonObject { ["type"] = "integer" },
                     ["width"] = new JsonObject { ["type"] = "integer" },
-                    ["height"] = new JsonObject { ["type"] = "integer" }
+                    ["height"] = new JsonObject { ["type"] = "integer" },
+                    ["show_grid"] = new JsonObject { ["type"] = "boolean", ["description"] = "Overlay lightweight 100px pixel ruler lines on the returned crop image for +-2px precision (great for chessboards, small icons, grids, sliders)." }
                 },
                 ["required"] = new JsonArray("x", "y")
             }

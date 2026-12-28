@@ -1,9 +1,16 @@
-# CB Desktop Agent v1.7.1
+# CB Desktop Agent v1.8.0
 
 **Developed by Cenk Barut**  
 Target Platform: Windows 10 (Build 19041+) & Windows 11 x64 (.NET 10 / WPF)
 
 Modern, multilingual, economical, adaptive Windows AI Computer Use Agent powered by your own OpenAI API key (BYOK), with **text-only animated streaming responses** (AI voice output / TTS permanently disabled).
+
+## What's New in v1.8.0
+
+- **Universal Turn-Based Strategy & Board Game Engine + Coordinate Ruler Crop (T1):** Automatically equips turn-based strategy, board, and logic games (Chess / Lichess / Chess.com, Checkers, Go, Sudoku, Minesweeper, Wordle, etc.) with crisp `detail: "high"` board vision, a `10`-step strategic compaction chain (never wiping game state every 5 moves), `gpt-6-luna (reasoning: "high")` tactical depth (`~$0.03–$0.05/match`), and budget-guarded `gpt-6.1-terra (medium)` match-pinning on competitive win goals (`"gerçek rakiple kazan"` / `"beat opponent"`) or repeated illegal moves. Adds `request_regional_zoom(show_grid=true)` to draw an in-memory `100 px` coordinate ruler grid on crops for `±2 px` targeting precision, plus a 4-point blunder-check and color/turn discipline.
+- **Turn-Status-Aware Stale Guard & `24 px` Micro-Jitter Loop Detection (T2):** Normalizes turn-status tab prefixes (`"Rakip bekleniyor"` ↔ `"Sıra sizde"`, `"Waiting for opponent"` ↔ `"Your turn"`, `"Şah!"`) on the same active game while keeping real page navigation 100% guarded; rounds click signatures into `24 px` buckets so `2–5 px` jittered illegal-move retries break immediately.
+- **Zero False Takeover on Own Overlay & Instant `$0` Natural Handover (T3):** `UserTakeoverMonitor` ignores clicks and typing inside CB Desktop Agent's own overlay/input box (so typing live steering messages mid-task never freezes the agent), raises the touchpad move threshold from `18 px → 36 px` (clicks and external keyboard input still pause instantaneously), adds `<1 ms / $0` instant handover stop for natural Turkish/English phrases (`"bana sal"`, `"sal bana"`, `"ben oynayayım"`, `"kontrolü bana ver"`, `"let me play"`), and adds `<5 ms / $0` fast-paths for `"satranç açar mısın"` / `"lichess aç"`.
+- **Smart Web Research Host Cache, Multi-Tab Fact-Checking & Clean Game `close_window` (T4–T5):** `fetch_web_page` rejects search-engine URLs immediately (guiding to `navigate_url`) and caches HTTP `401`/`403`/`429` hosts for 15 minutes so blocked news sites (e.g., Reuters, AP) aren't retried fruitlessly; multi-tab fact-checking (`"güncel mi bu peki?"`) switches research tabs cleanly; `close_window` verifies `!IsWindow || !IsWindowVisible` up to `1100 ms` so fullscreen games close with clean `OK` instead of false errors.
 
 ## What's New in v1.7.1
 

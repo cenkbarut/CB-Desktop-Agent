@@ -320,9 +320,40 @@ public sealed class ScreenCaptureEngine : IDisposable
     }
 
     /// <summary>
-    /// Captures a high-resolution crop around a target region for reading tiny UI controls or text.
+    /// Draws a lightweight, high-contrast coordinate ruler grid strictly on an in-memory crop bitmap
+    /// (zero desktop interference) so precision grid/board/UI targets achieve +-2px coordinate accuracy.
     /// </summary>
-    public ScreenSnapshot? CaptureRegionalCrop(int screenX, int screenY, int cropWidth = 640, int cropHeight = 400)
+    internal static void DrawCoordinateRulerOverlay(Bitmap bmp, int stepPx = 100)
+    {
+        if (bmp == null || bmp.Width < 120 || bmp.Height < 120) return;
+        int step = Math.Clamp(stepPx, 50, 200);
+        using var g = Graphics.FromImage(bmp);
+        using var linePen = new Pen(Color.FromArgb(115, 0, 230, 255), 1f);
+        using var bgBrush = new SolidBrush(Color.FromArgb(165, 10, 14, 22));
+        using var textBrush = new SolidBrush(Color.FromArgb(245, 255, 255, 180));
+        using var font = new Font("Consolas", 8.5f, FontStyle.Bold, GraphicsUnit.Point);
+
+        for (int x = step; x < bmp.Width - 16; x += step)
+        {
+            g.DrawLine(linePen, x, 0, x, bmp.Height);
+            var lbl = x.ToString();
+            g.FillRectangle(bgBrush, x + 2, 2, 28, 13);
+            g.DrawString(lbl, font, textBrush, x + 3, 2);
+        }
+        for (int y = step; y < bmp.Height - 14; y += step)
+        {
+            g.DrawLine(linePen, 0, y, bmp.Width, y);
+            var lbl = y.ToString();
+            g.FillRectangle(bgBrush, 2, y + 2, 28, 13);
+            g.DrawString(lbl, font, textBrush, 3, y + 2);
+        }
+    }
+
+    /// <summary>
+    /// Captures a high-resolution crop around a target region for reading tiny UI controls or text.
+    /// Optionally overlays an in-memory coordinate ruler grid (showGrid=true) for +-2px target precision.
+    /// </summary>
+    public ScreenSnapshot? CaptureRegionalCrop(int screenX, int screenY, int cropWidth = 640, int cropHeight = 400, bool showGrid = false)
     {
         if (!_settings.ScreenTrackingEnabled || new Security.ElevationService().IsSecureDesktopActive()) return null;
         var sw = Stopwatch.StartNew();
@@ -340,6 +371,8 @@ public sealed class ScreenCaptureEngine : IDisposable
         {
             g.CopyFromScreen(left, top, 0, 0, new Size(w, h), CopyPixelOperation.SourceCopy);
         }
+        if (showGrid)
+            DrawCoordinateRulerOverlay(bmp, stepPx: 100);
 
         var jpegBytes = EncodeJpeg(bmp, Math.Min(92, _settings.ImageJpegQuality + 8));
         var (hwnd, title, procName) = GetActiveWindowInfo();

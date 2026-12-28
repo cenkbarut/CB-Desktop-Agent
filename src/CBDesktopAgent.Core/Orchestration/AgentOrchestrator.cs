@@ -557,10 +557,11 @@ public sealed class AgentOrchestrator : IDisposable
 
     internal static bool IsTakeoverKeepControlCommand(string cmd)
     {
-        var lower = Regex.Replace((cmd ?? string.Empty).Trim().ToLowerInvariant(), @"[.,!?;:]+$", "").Trim();
-        if (lower.Length == 0 || lower.Length > 64) return false;
+        var lower = Regex.Replace((cmd ?? string.Empty).Trim().Replace('’', '\'').Replace('İ', 'i').ToLowerInvariant(), @"[.,!?;:]+$", "").Trim();
+        if (lower.Length == 0 || lower.Length > 84) return false;
         return Regex.IsMatch(lower,
-            @"^(?:(?:tamam|yok|hayır|dur|bırak)\s+)?(?:kendim\s+devam(?:\s+ed\w*)?|ben\s+devam(?:\s+ed\w*)?|bende\s+kalsın|kontrol\s+bende(?:\s+kalsın)?|ben\s+yaparım|ben\s+halled\w*|bırak\s+(?:ben|kendim)\b.*|continue\s+myself|i'?ll\s+continue|keep\s+control|i\s+got\s+it)$");
+            @"^(?:(?:tamam|yok|hayır|dur|bırak)\s+)?(?:kendim\s+devam(?:\s+ed\w*)?|ben\s+devam(?:\s+ed\w*)?|bende\s+kalsın|kontrol\s+bende(?:\s+kalsın)?|ben\s+yaparım|ben\s+yapayım|ben\s+oynayayım|ben\s+oynarım|ben\s+halled\w*|bırak\s+(?:ben|kendim|bana)\b.*|bana\s+(?:sal|bırak)|sal\s+bana|kontrolü\s+bana\s+ver|continue\s+myself|i'?ll\s+continue|keep\s+control|i\s+got\s+it|let\s+me\s+play|leave\s+it\s+to\s+me|hand\s+it\s+over)$")
+            || Regex.IsMatch(lower, @"\b(?:bana\s+sal|sal\s+bana|bırak\s+bana|bana\s+bırak|ben\s+oynayayım|kontrolü\s+bana\s+ver|let\s+me\s+play|leave\s+it\s+to\s+me)\b");
     }
 
     internal static bool IsTakeoverHandBackCommand(string cmd)
@@ -747,8 +748,13 @@ public sealed class AgentOrchestrator : IDisposable
             or "stop" or "please stop" or "cancel" or "abort" or "stop task" or "stop it" or "enough")
             return (true, null);
 
-        // Urgent repeated / emphatic multi-phrase stop ("Dur dur.", "Neyse dur bekle.", "Neyse dur dur dur, kendine dur dur.", "Tamam, yeterli diyorum. Yeterli, yapmana gerek yok.") -> instant <1ms $0 stop!
+        // Urgent repeated / emphatic multi-phrase stop ("Dur dur.", "Neyse dur bekle.", "Tamam, yeterli diyorum.", "çok kötü oynuyorsun bana sal") -> instant <1ms $0 stop!
         if (Regex.IsMatch(normStop, @"^(?:(?:tamam|tam|hayır|hayir|neyse|lütfen|kanka|abi|hadi|kendine|artık|diyorum|yapmana|gerek|yok|bunu)\s+){0,5}(?:dur|durdur|bekle|bırak|yeter|yeterli|iptal|vazgeç(?:tim)?|stop|cancel|abort)(?:\s+(?:dur|durdur|bekle|bırak|yeter|yeterli|artık|lütfen|kanka|diyorum|yapmana|gerek|yok|kendine|tamam|neyse|stop|cancel)){0,12}$"))
+            return (true, null);
+
+        // Natural Turkish & English control-handover stop ("çok kötü oynuyorsun bana sal", "sal bana", "bırak ben oynayayım", "kontrolü bana ver", "let me play") -> instant <1ms $0 stop!
+        if (normStop.Length <= 84 &&
+            Regex.IsMatch(normStop, @"\b(?:bana\s+sal|sal\s+bana|bırak\s+bana|bana\s+bırak|ben\s+oynayayım|kontrolü\s+bana\s+ver|sal\s+gitsin|let\s+me\s+play|leave\s+it\s+to\s+me|hand\s+it\s+over)\b"))
             return (true, null);
 
         // Compound stop + follow-up (e.g. "satranç görevini bırak ve kapat", "bunu iptal et sonra youtube aç", "dur dur, yukarı in")
@@ -1363,6 +1369,7 @@ public sealed class AgentOrchestrator : IDisposable
         string? lastSentOpenWindows = null;
         string? lastActionSignature = null;
         string? lastCoreSignature = null;
+        List<DesktopAction>? lastCoreActions = null;
         int repeatedSignatureCount = 0;
         bool continuousLoop = _isContinuousLoopActive;
         bool turboMode = IsTurboSpeedRequested(userCommand);
@@ -1501,7 +1508,9 @@ public sealed class AgentOrchestrator : IDisposable
                 return;
             }
             string? precomputedOpenWindows = null;
-            bool wantHighQualityCapture = consecutiveNoEffect > 0 || consecutiveFailures > 0;
+            var (_, probeWinTitle, _) = ScreenCaptureEngine.GetActiveWindowInfo();
+            bool isStrategyBoardProbe = IsTurnBasedStrategyOrBoardGame(probeWinTitle, originalGoal);
+            bool wantHighQualityCapture = consecutiveNoEffect > 0 || consecutiveFailures > 0 || isStrategyBoardProbe;
             // Strict Single-Resolution Coordinate Invariant (R2): NEVER switch image long-edge between 1280px and 960px
             // mid-task, so TASK_SCRATCHPAD coordinates and UIA click=(x,y) ALWAYS share the exact same 1:1 grid!
             if (!hasFreshSnapFromVerify || currentSnap == null)
@@ -1544,12 +1553,33 @@ public sealed class AgentOrchestrator : IDisposable
             }
             RecordVisitedContext(currentSnap.ActiveWindowTitle);
 
-            // Adaptive Smart Compaction (v1.7.1):
-            // - Fast games/turbo stay on 5-step / 18k-token short chains for peak responsiveness.
+            // Adaptive Smart Compaction (v1.8.0):
+            // - Turn-based strategy / board / logic games (chess, sudoku, checkers, etc.) keep a 10-step / 24k-token strategic chain (NEVER wipe every 5 moves!).
+            // - Real-time action games / turbo stay on 5-step / 18k-token short chains for peak responsiveness.
             // - Long research, report, multi-email, and document tasks run 10-step / 24k-token chains with 20x700 (14,000 char) TASK_SCRATCHPAD!
             bool isLongDocOrResearch = IsLongDocumentOrResearchGoal(originalGoal);
-            int compactEvery = GetCompactionIntervalSteps(continuousLoop, turboMode, isLongDocOrResearch);
-            long compactTokenLimit = (isLongDocOrResearch && !continuousLoop && !turboMode) ? 24_000 : 18_000;
+            bool isTurnBasedStrategy = IsTurnBasedStrategyOrBoardGame(currentSnap.ActiveWindowTitle, originalGoal);
+            int compactEvery = GetCompactionIntervalSteps(continuousLoop, turboMode, isLongDocOrResearch, isTurnBasedStrategy);
+            long compactTokenLimit = ((isLongDocOrResearch || isTurnBasedStrategy) && (!continuousLoop || isTurnBasedStrategy) && !turboMode) ? 24_000 : 18_000;
+            // Competitive Turn-Based Strategy Tiering (v1.8.0):
+            // - Default strategy games run gpt-6-luna with reasoning="high" + high-detail vision (~$0.03-0.05/game).
+            // - When the user explicitly asks to beat a real/strong opponent ("gerçek rakip / kazan / yen") and budget allows,
+            //   or after 2 consecutive invalid/blunder turns on a strategy board, promote cleanly to gpt-6.1-terra (medium) and pin for the match!
+            bool keepTerraForStrategyGame = isTurnBasedStrategy &&
+                (IsCompetitiveStrategyWinGoal(originalGoal) || consecutiveNoEffect >= 2 || repeatedSignatureCount >= 1);
+            if (keepTerraForStrategyGame &&
+                !activeModel.Equals(_settings.AdvancedComputerUseModelId, StringComparison.OrdinalIgnoreCase))
+            {
+                var budgetSnap = _budget.GetBudgetSnapshot();
+                if (!budgetSnap.IsNearLimit && !budgetSnap.IsOverLimit)
+                {
+                    activeModel = _settings.AdvancedComputerUseModelId;
+                    if (!history.ModelUsed.Contains(activeModel, StringComparison.OrdinalIgnoreCase))
+                        history.ModelUsed = $"{history.ModelUsed}->{activeModel}";
+                    ResetChainForFreshContext();
+                    LogDiag($"[Strategy Mode] Elevated turn-based strategy/board match ('{currentSnap.ActiveWindowTitle}') to {activeModel} (Medium) with High-Detail board vision.");
+                }
+            }
             if (ShouldCompactResponseChain(step, stepsSinceCompaction, compactEvery, lastTurnInputTokens, prevResponseId != null, compactTokenLimit))
             {
                 if (taskNotes.Count == 0 && history.StepsExecuted.Count > 0)
@@ -1625,17 +1655,17 @@ public sealed class AgentOrchestrator : IDisposable
                                    !string.IsNullOrEmpty(_uiaCache.Tree) &&
                                    (_uiaCache.Tree.Contains("No accessible UIA", StringComparison.OrdinalIgnoreCase) ||
                                     _uiaCache.Tree.Count(ch => ch == '\n') < 8);
-            bool isRealtimeGameTurn = continuousLoop && sparseUiaCanvas &&
+            bool isRealtimeGameTurn = continuousLoop && sparseUiaCanvas && !isTurnBasedStrategy &&
                                       !UiAutomationEngine.IsBrowserProcess(currentSnap.ActiveProcessName);
             bool isReadingOrStroopTask = IsReadingOrVisualReasoningWindow(currentSnap.ActiveWindowTitle, originalGoal);
-            string? effortOverride = ComputeStepReasoningEffortOverride(step, turboMode || isRealtimeGameTurn, consecutiveNoEffect, consecutiveFailures, repeatedSignatureCount, isReadingOrStroopTask);
+            bool isTerraActive = activeModel.Contains("terra", StringComparison.OrdinalIgnoreCase);
+            string? effortOverride = ComputeStepReasoningEffortOverride(step, turboMode || isRealtimeGameTurn, consecutiveNoEffect, consecutiveFailures, repeatedSignatureCount, isReadingOrStroopTask, isTurnBasedStrategy, isTerraActive);
             int maxTurnActions = (turboMode || continuousLoop) ? 16 : 12;
             // Cost + Precision Sweet Spot: use fast economical "auto" (~750 image tokens, ~600ms faster) by default since
-            // 1:1 UIA click=(x,y) already gives 0px precision; automatically boost to "high" ONLY on miss/obstacle/crop or low-UIA canvas apps!
-            bool useHighDetail = storyboardOverrideForTurn != null || consecutiveNoEffect > 0 || consecutiveFailures > 0 ||
+            // 1:1 UIA click=(x,y) already gives 0px precision; automatically boost to "high" on strategy/board games, miss/obstacle/crop, or low-UIA canvas apps!
+            bool useHighDetail = storyboardOverrideForTurn != null || isTurnBasedStrategy || consecutiveNoEffect > 0 || consecutiveFailures > 0 ||
                                  currentSnap.IsRegionalCrop || (step == 1 && sparseUiaCanvas);
             // Skip re-attaching an unchanged screenshot right after a pure local file/clipboard/web-fetch tool step inside a chained Luna turn
-            bool isTerraActive = activeModel.Contains("terra", StringComparison.OrdinalIgnoreCase);
             ScreenSnapshot? screenshotForTurn = storyboardOverrideForTurn ??
                 ((isChainedTurn && !isTerraActive && skipRedundantImageNextTurn && !currentSnap.IsRegionalCrop && pendingToolOutputs?.Any(t => t.Native) != true)
                     ? null
@@ -1781,12 +1811,15 @@ public sealed class AgentOrchestrator : IDisposable
                     continue;
                 }
                 var center = _input.MapImageToScreen(crop.X, crop.Y, currentSnap);
-                var zoom = _screen.CaptureRegionalCrop(center.X, center.Y, Math.Clamp(crop.W, 80, 1200), Math.Clamp(crop.H, 80, 900));
+                bool showGrid = turn.RequestedCropShowGrid || isTurnBasedStrategy;
+                var zoom = _screen.CaptureRegionalCrop(center.X, center.Y, Math.Clamp(crop.W, 80, 1200), Math.Clamp(crop.H, 80, 900), showGrid: showGrid);
                 hasFreshSnapFromVerify = zoom != null;
                 currentSnap = zoom ?? currentSnap;
                 pendingToolOutputs = turn.ToolCallIds.Select(id => new ToolCallOutputItem(id,
-                    zoom == null ? "Crop unavailable." : "Use coordinates relative to this crop.")).ToList();
-                LogDiag($"[Vision] Crop delivered={hasFreshSnapFromVerify}.");
+                    zoom == null
+                        ? "Crop unavailable."
+                        : (showGrid ? "Use coordinates relative to this crop (100px pixel ruler grid overlaid for +-2px precision)." : "Use coordinates relative to this crop."))).ToList();
+                LogDiag($"[Vision] Crop delivered={hasFreshSnapFromVerify} (grid={showGrid}).");
                 continue;
             }
 
@@ -2011,24 +2044,26 @@ public sealed class AgentOrchestrator : IDisposable
                 return;
             }
 
-            // Track repeated action signatures (including wait-normalized core signatures & 2-step A->B->A->B ping-pong cycles!)
+            // Track repeated action signatures (including boundary-free geometric near-equivalence & 2-step A->B->A->B ping-pong cycles!)
             var actionSig = string.Join("|", turn.PlannedActions.Select(a =>
                 $"{a.Type}:{a.TargetName}:{a.X / 5}:{a.Y / 5}:{a.Text}:{string.Join("+", a.Keys ?? [])}:{a.Direction}:{a.AppOrPath}"));
             var coreSig = ComputeNormalizedCoreSignature(turn.PlannedActions);
-            if (string.Equals(actionSig, lastActionSignature, StringComparison.OrdinalIgnoreCase))
+            bool nearEquivalentRepeat = AreActionBatchesNearEquivalent(lastCoreActions, turn.PlannedActions, coordTolerancePx: 24);
+            if (string.Equals(actionSig, lastActionSignature, StringComparison.OrdinalIgnoreCase) || nearEquivalentRepeat)
                 repeatedSignatureCount++;
             else
             {
                 lastActionSignature = actionSig;
                 repeatedSignatureCount = 0;
             }
-            if (!string.IsNullOrEmpty(coreSig) && string.Equals(coreSig, lastCoreSignature, StringComparison.OrdinalIgnoreCase))
+            if ((!string.IsNullOrEmpty(coreSig) && string.Equals(coreSig, lastCoreSignature, StringComparison.OrdinalIgnoreCase)) || nearEquivalentRepeat)
                 sameCoreSigStreak++;
             else
             {
                 lastCoreSignature = coreSig;
                 sameCoreSigStreak = 0;
             }
+            lastCoreActions = turn.PlannedActions.ToList();
             if (!string.IsNullOrEmpty(coreSig))
             {
                 recentCoreSignatures.Enqueue(coreSig);
@@ -2444,9 +2479,10 @@ public sealed class AgentOrchestrator : IDisposable
                 if (consecutiveFailures > 0) _metrics.RecordRecovery();
                 consecutiveFailures = 0;
                 // Elastic Terra Auto-Downgrade: once Terra clears the hard obstacle (2 consecutive clean steps),
-                // automatically hand back to fast, economical gpt-6-luna Medium so long workflows NEVER stay stuck on Terra pricing!
+                // automatically hand back to fast, economical gpt-6-luna Medium — EXCEPT when pinned for a competitive strategy/board match!
                 if (activeModel.Equals(_settings.AdvancedComputerUseModelId, StringComparison.OrdinalIgnoreCase) &&
-                    initialRoute.PrimaryModel != ModelTier.TerraMedium)
+                    initialRoute.PrimaryModel != ModelTier.TerraMedium &&
+                    !keepTerraForStrategyGame)
                 {
                     terraConsecutiveSuccesses++;
                     if (terraConsecutiveSuccesses >= 2)
@@ -2720,6 +2756,11 @@ public sealed class AgentOrchestrator : IDisposable
           * For Reaction Time / color-flip wait: call watch_and_click_change(x, y, width, height, mode='fixed', repeat_count=1, click_first_x=..., click_first_y=...) — clicks Start and reacts on green in ~35-60ms!
           * For Sequence Memory / multi-level flashing tiles: Level 1 -> capture_temporal_events(roi, click_first_x/y=Start). Level 2+ -> ALWAYS pass click_sequence_before_watch=[{x,y}, ...] containing Level N's answer clicks inside capture_temporal_events so Level N completes and Level N+1's flashes record IMMEDIATELY with 0ms cloud gap! (OMIT click_first_x/y otherwise — NEVER pass 0!).
           * For typing tests, games, terminals, or web forms that block Ctrl+V paste: use type_text(mode='keystrokes').
+          * TURN-BASED STRATEGY & BOARD GAME RULE (Chess/Lichess/Chess.com, Checkers, Go, Sudoku, Minesweeper, Logic Boards):
+            1. COLOR & ORIENTATION FIRST: The pieces at the BOTTOM edge of the board are ALWAYS YOUR pieces (in chess, bottom-left rank '1' & file 'a' = White; bottom-left rank '8' & file 'h' = Black). Record your exact color & board orientation in progress_note on Turn 1 and NEVER try to move the opponent's pieces!
+            2. TURN DISCIPLINE: Check the tab title and active clock ('Sıra sizde' / 'Your turn' vs 'Rakip bekleniyor' / 'Waiting for opponent'). Whenever it is the opponent's turn, call ONLY wait_for_screen_change(timeout_ms=15000) — NEVER click board squares while waiting!
+            3. 4-POINT BLUNDER CHECK BEFORE EVERY MOVE: (a) Am I in check or pinned? (b) What did the opponent's last highlighted move attack or threaten? (c) Is my target square defended by an opponent pawn/knight/bishop/rook/queen that would win my piece for free? (d) Is there a free capture, fork, check, pin, or strong developing move?
+            4. CLEAN EXECUTION & ILLEGAL-MOVE RECOVERY: Execute moves with click(source_square_center) + click(target_square_center). If a move produces no board change, NEVER repeat the same illegal click/drag — click ONLY your source piece once to reveal its legal-move dots, or use request_regional_zoom(show_grid=true) if square centers are unclear!
         - Use copy_latest_download when copying a freshly downloaded file to Desktop/Documents. Use regional zoom only for tiny illegible controls.
         Verify the requested state (exact file/folder name, field value, player state or game turn). Never toggle twice blindly. If one method fails, DO NOT give up or blame Windows—persistently try 2–3 distinct in-scope alternative methods before reporting a blocker. Wait locally for external changes. Escalate only after distinct physical failures. Stop at OS UAC/admin denial or user denial.
         Call mark_task_complete ONLY after verifying the goal. COMPLETE FINAL REPORT RULE: 'summary' in mark_task_complete IS the user's final answer! For research, news, price, analysis, or multi-step tasks, NEVER write a hollow 1-line meta-status like 'tarandı ve toplandı' or 'kontrol edildi' — ALWAYS write a well-structured, bullet-pointed report with the actual verified headlines, numbers, facts, dates, and source names you found! Otherwise ask a question or report the specific blocker. No filler or promises. Save memory only on explicit request.
@@ -2808,11 +2849,26 @@ public sealed class AgentOrchestrator : IDisposable
     internal static (int MaxTurns, int MaxChars) ComputeAdaptiveConversationBudget(string? userCommand)
         => IsLongDocumentOrResearchGoal(userCommand) ? (16, 16000) : (12, 6500);
 
+    internal static bool IsTurnBasedStrategyOrBoardGame(string? windowTitle, string? goal)
+    {
+        var combined = $"{windowTitle} {goal}";
+        if (string.IsNullOrWhiteSpace(combined)) return false;
+        return Regex.IsMatch(combined,
+            @"(?i)\b(lichess|chess\.com|chess|satranç|satranc|sudoku|minesweeper|mayın\s*tarlası|checkers|dama|reversi|othello|baduk|backgammon|tavla|solitaire|scrabble|wordle|mahjong|connect\s*4|tic[\s-]*tac[\s-]*toe|strateji\s+oyun\w*|tahta\s+oyun\w*|sıra\s+sizde|rakip\s+bekleniyor)\b");
+    }
+
+    internal static bool IsCompetitiveStrategyWinGoal(string? goal)
+    {
+        if (string.IsNullOrWhiteSpace(goal)) return false;
+        return Regex.IsMatch(goal,
+            @"(?i)\b(gerçek\s+(?:bir\s+)?rakip\w*|kazan\w*|yenmeye\s+çalış|yen\b|usta|en\s+iyi\s+hamle|zor\s+bot|grandmaster|stockfish|beat\s+(?:him|her|the|a|opponent|bot)|win\s+(?:the\s+)?game|play\s+to\s+win)\b");
+    }
+
     internal static int GetCompactionIntervalSteps(bool continuousLoop, bool turboMode)
         => (continuousLoop || turboMode) ? 5 : 8;
 
-    internal static int GetCompactionIntervalSteps(bool continuousLoop, bool turboMode, bool isLongDocOrResearch)
-        => (continuousLoop || turboMode) ? 5 : (isLongDocOrResearch ? 10 : 8);
+    internal static int GetCompactionIntervalSteps(bool continuousLoop, bool turboMode, bool isLongDocOrResearch, bool isTurnBasedStrategy = false)
+        => isTurnBasedStrategy ? 10 : ((continuousLoop || turboMode) ? 5 : (isLongDocOrResearch ? 10 : 8));
 
     internal static bool ShouldCompactResponseChain(
         int step,
@@ -2829,8 +2885,14 @@ public sealed class AgentOrchestrator : IDisposable
         int consecutiveNoEffect,
         int consecutiveFailures = 0,
         int repeatedSignatureCount = 0,
-        bool isReadingOrVisualReasoning = false)
-        => (step > 1 && turboMode && !isReadingOrVisualReasoning && consecutiveNoEffect == 0 && consecutiveFailures == 0 && repeatedSignatureCount == 0) ? "low" : null;
+        bool isReadingOrVisualReasoning = false,
+        bool isTurnBasedStrategy = false,
+        bool isTerraActive = false)
+    {
+        if (isTurnBasedStrategy)
+            return isTerraActive ? null : "high"; // Luna High (~$0.03-0.05/game) for sharp tactics; Terra stays at configured Medium!
+        return (step > 1 && turboMode && !isReadingOrVisualReasoning && consecutiveNoEffect == 0 && consecutiveFailures == 0 && repeatedSignatureCount == 0) ? "low" : null;
+    }
 
     internal static bool IsReadingOrVisualReasoningWindow(string? windowTitle, string? goal)
     {
@@ -3024,6 +3086,45 @@ public sealed class AgentOrchestrator : IDisposable
         return result.Length <= 560 ? result : result[..557] + "...";
     }
 
+    /// <summary>
+    /// Boundary-free geometric proximity check for repeated action batches (eliminates integer-grid cliff bugs
+    /// where clicks 3px apart straddle a bucket boundary, while keeping distinct adjacent squares/buttons separate).
+    /// </summary>
+    internal static bool AreActionBatchesNearEquivalent(
+        IReadOnlyList<DesktopAction>? first,
+        IReadOnlyList<DesktopAction>? second,
+        int coordTolerancePx = 24)
+    {
+        if (first == null || second == null) return false;
+        var aList = first.Where(a => a.Type is not ("wait" or "wait_for_screen_change")).ToList();
+        var bList = second.Where(a => a.Type is not ("wait" or "wait_for_screen_change")).ToList();
+        if (aList.Count == 0 || aList.Count != bList.Count) return false;
+
+        int tol = Math.Clamp(coordTolerancePx, 0, 48);
+        for (int i = 0; i < aList.Count; i++)
+        {
+            var a = aList[i];
+            var b = bList[i];
+            if (!string.Equals(a.Type, b.Type, StringComparison.OrdinalIgnoreCase)) return false;
+            if (!string.Equals(a.TargetName ?? string.Empty, b.TargetName ?? string.Empty, StringComparison.OrdinalIgnoreCase)) return false;
+            if (!string.Equals(a.Text ?? string.Empty, b.Text ?? string.Empty, StringComparison.Ordinal)) return false;
+            if (!string.Equals(a.FindText ?? string.Empty, b.FindText ?? string.Empty, StringComparison.Ordinal)) return false;
+            if (a.StartLine != b.StartLine) return false;
+            if (!string.Equals(a.Direction ?? string.Empty, b.Direction ?? string.Empty, StringComparison.OrdinalIgnoreCase)) return false;
+            if (!string.Equals(a.AppOrPath ?? string.Empty, b.AppOrPath ?? string.Empty, StringComparison.OrdinalIgnoreCase)) return false;
+            if (!string.Equals(a.Mode ?? string.Empty, b.Mode ?? string.Empty, StringComparison.OrdinalIgnoreCase)) return false;
+            if (!string.Equals(string.Join("+", a.Keys ?? []), string.Join("+", b.Keys ?? []), StringComparison.OrdinalIgnoreCase)) return false;
+
+            if (a.X.HasValue != b.X.HasValue || a.Y.HasValue != b.Y.HasValue) return false;
+            if (a.X.HasValue && Math.Abs(a.X.Value - b.X!.Value) > tol) return false;
+            if (a.Y.HasValue && Math.Abs(a.Y.Value - b.Y!.Value) > tol) return false;
+            if (a.EndX.HasValue != b.EndX.HasValue || a.EndY.HasValue != b.EndY.HasValue) return false;
+            if (a.EndX.HasValue && Math.Abs(a.EndX.Value - b.EndX!.Value) > tol) return false;
+            if (a.EndY.HasValue && Math.Abs(a.EndY.Value - b.EndY!.Value) > tol) return false;
+        }
+        return true;
+    }
+
     internal static string ComputeNormalizedCoreSignature(IReadOnlyList<DesktopAction> actions)
     {
         static string ShortText(string? s)
@@ -3034,7 +3135,7 @@ public sealed class AgentOrchestrator : IDisposable
         }
         var parts = actions
             .Where(a => a.Type is not ("wait" or "wait_for_screen_change"))
-            .Select(a => $"{a.Type}:{a.TargetName}:{a.X / 10}:{a.Y / 10}:{ShortText(a.Text)}:{ShortText(a.FindText)}:{a.StartLine}:{string.Join("+", a.Keys ?? [])}:{a.Direction}:{a.AppOrPath}:{a.Mode}");
+            .Select(a => $"{a.Type}:{a.TargetName}:{(a.X.HasValue ? (a.X.Value + 12) / 24 : null)}:{(a.Y.HasValue ? (a.Y.Value + 12) / 24 : null)}:{ShortText(a.Text)}:{ShortText(a.FindText)}:{a.StartLine}:{string.Join("+", a.Keys ?? [])}:{a.Direction}:{a.AppOrPath}:{a.Mode}");
         return string.Join("|", parts);
     }
 

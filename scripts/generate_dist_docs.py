@@ -1,12 +1,12 @@
 import os
 
-dist_dir = os.path.join("dist", "CB Desktop Agent v1.7.1")
+dist_dir = os.path.join("dist", "CB Desktop Agent v1.8.0")
 os.makedirs(dist_dir, exist_ok=True)
 
 files = {
     "VERSION.txt": """CB Desktop Agent
-Version: 1.7.1
-Build Number: 1.7.1.20261228
+Version: 1.8.0
+Build Number: 1.8.0.20261228
 Build Date: 2026-12-28
 Target Platform: Windows 10 (19041+) & Windows 11 x64
 Runtime: .NET 10.0 (Self-Contained win-x64)
@@ -15,6 +15,13 @@ Developer: Cenk Barut
 
     "CHANGELOG.txt": """CB Desktop Agent — Changelog
 Developed by Cenk Barut
+
+[v1.8.0] — 2026-12-28
+Evrensel Strateji/Tahta Oyun Motoru, Koordinat Cetvelli Yakınlaştırma, Sıfır Sahte Takeover, Sıra-Farkında Stale Guard ve Akıllı Web Araştırma Önbelleği:
+- Evrensel Strateji / Tahta / Mantık Motoru & Koordinat Cetveli (T1): Satranç (Lichess, Chess.com), dama, go, sudoku, mayın tarlası ve mantık/tahta oyunlarında otomatik detail='high' keskin görüş, 5 yerine 10 adımlık uzun stratejik zincir, varsayılan gpt-6-luna (reasoning='high', ~$0.03-0.05/maç) taktik muhakemesi ve 'gerçek rakip / kazan / yen' gibi rekabetçi komutlarda (veya tekrarlı hatada) bütçe dahilinde gpt-6.1-terra (medium) maç içi kilidi eklendi. request_regional_zoom(show_grid=true) ile yalnızca bellek içi kırpma görseline 100px koordinat cetveli çizilerek +-2px tıklama isabeti sağlandı; 4 maddelik tehdit/blunder kontrolü ve renk/sıra disiplini eklendi.
+- Sıra-Durumu Farkında Stale Guard & 24px Hassas Tekrar Koruması (T2): 'Rakip bekleniyor' <-> 'Sıra sizde' / 'Your turn' <-> 'Waiting for opponent' sekme başlığı değişimleri aynı oyun içinde sahte iptal üretmezken bekleme anında uyanır; tekrarlı aksiyon imzası 24px yuvarlama kovasıyla 2-5px sapmalı yasa dışı hamle döngülerini anında yakalar.
+- Sıfır Sahte Takeover & Anlık $0 Kontrol Devri (T3): UserTakeoverMonitor artık CB Desktop Agent'ın kendi overlay/metin kutusuna yazı yazarken veya tıklarken sahte Takeover tetiklemez; laptop touchpad ufak temasları için fare hareket eşiği 18px -> 36px yükseltildi (tıklama ve harici klavye hâlâ anında durdurur). 'bana sal', 'sal bana', 'bırak bana', 'ben oynayayım', 'kontrolü bana ver' ifadeleri <1 ms / $0 ile anında kontrolü devreder; 'satranç açar mısın' ve 'lichess aç' <5 ms / $0 hızlı yola eklendi.
+- Akıllı Web Araştırma & Temiz Oyun Kapatma (T4-T5): fetch_web_page arama motoru URL'lerini (google.com/search vb.) boşa indirmeden navigate_url'ye yönlendirir ve oturumda HTTP 401/403/429 dönen siteleri (Reuters, AP vb.) 15 dk önbelleğe alarak tekrarlı 401/403 israfını keser; çok sekmeli doğrulama araştırmalarında ('güncel mi?') sekme geçişi engellenmez; close_window tam ekran oyunların (Unity/SDL/DirectX) kapanma süresini 1100ms'ye kadar bekleyerek sahte hata üretmez.
 
 [v1.7.1] — 2026-12-28
 Adaptif Bağlam Penceresi, Uzun Belge/Rapor Hafızası ve Sayfalamalı Derin Web Okuma Güncellemesi:

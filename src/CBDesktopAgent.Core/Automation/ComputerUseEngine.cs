@@ -465,9 +465,9 @@ public sealed class ComputerUseEngine
             return false;
 
         var goal = userTaskContext ?? string.Empty;
-        // Allow freely when the user's goal mentions tabs, switching sites/pages, closing/opening tabs, or web research/search
+        // Allow freely when the user's goal mentions tabs, switching sites/pages, closing/opening tabs, or web research/search/fact-checking
         if (System.Text.RegularExpressions.Regex.IsMatch(goal,
-            @"(?i)\b(sekme\w*|tab\w*|yeni\s+sekme|kapat\w*|close|geç\w*|dön\w*|switch|youtube|gmail|whatsapp|chatgpt|kanal|site\w*|sayfa\w*|tarayıcı\w*|brave|chrome|edge|firefox|human\s+benchmark|ara\b|arat\w*|araştır\w*|bul\w*|anket\w*|form\w*|internet\w*|web|search|find|browse|survey)\b"))
+            @"(?i)\b(sekme\w*|tab\w*|yeni\s+sekme|kapat\w*|close|geç\w*|dön\w*|switch|youtube|gmail|whatsapp|chatgpt|kanal|site\w*|sayfa\w*|tarayıcı\w*|brave|chrome|edge|firefox|human\s+benchmark|ara\b|arat\w*|araştır\w*|bul\w*|anket\w*|form\w*|internet\w*|web|search|find|browse|survey|güncel\s+mi|haber\w*|kaynak\w*|rapor\w*|karşılaştır\w*|doğrula\w*|kontrol\s+et|check|verify|news|source)\b"))
             return false;
 
         var t = (targetName ?? string.Empty).Trim();
@@ -556,6 +556,12 @@ public sealed class ComputerUseEngine
         var t = title.Trim();
         // 1. Strip leading unread badges like "(1) YouTube", "(12+) Gmail"
         t = System.Text.RegularExpressions.Regex.Replace(t, @"^\(\d+\+?\)\s*", "");
+        // 1b. Strip turn-based game / live status prefixes when the underlying game/page title stays identical
+        //     (e.g. "Rakip bekleniyor - Oyna Anon. • lichess.org" <-> "Sıra sizde - Oyna Anon. • lichess.org", "Your turn - Play ...").
+        t = System.Text.RegularExpressions.Regex.Replace(
+            t,
+            @"(?i)^(?:sıra\s+sizde|rakip\s+bekleniyor|rakibin\s+sırası|şah!?|your\s+turn|waiting\s+for\s+opponent|opponent'?s\s+turn|check!?|thinking\.{0,3})\s*[-–—|·•]\s*",
+            "");
         // 2. Strip Chromium memory usage / tab-state suffixes (e.g. " - Yüksek bellek kullanımı - 809 MB")
         t = System.Text.RegularExpressions.Regex.Replace(
             t,
@@ -2046,12 +2052,30 @@ public sealed class ComputerUseEngine
         Timeout = TimeSpan.FromSeconds(7)
     };
 
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (int StatusCode, DateTimeOffset UntilUtc)> FetchBlockedHosts =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    internal static void ClearFetchBlockedHostsForTest() => FetchBlockedHosts.Clear();
+
+    internal static void RecordFetchBlockedHostForTest(string host, int statusCode)
+        => FetchBlockedHosts[host] = (statusCode, DateTimeOffset.UtcNow.AddMinutes(15));
+
+    internal static bool IsSearchEngineFetchUrl(string rawUrl)
+        => System.Text.RegularExpressions.Regex.IsMatch(
+            (rawUrl ?? string.Empty).Trim(),
+            @"(?i)^https?://(?:www\.)?(?:google\.[^/]+/search|bing\.com/search|duckduckgo\.com/\?|yandex\.[^/]+/search)");
+
     internal static async Task<(bool Success, string Message)> FetchPublicWebPageTextAsync(string rawUrl, CancellationToken ct, int charOffset = 0)
     {
         if (!ActionSafetyPolicy.IsSafePublicHttpUrl(rawUrl, out var urlErr))
             return (false, urlErr);
 
+        if (IsSearchEngineFetchUrl(rawUrl))
+            return (false, "Search engine URLs cannot be fetched via static HTTP GET — use navigate_url to browse search results and call fetch_web_page ONLY on direct article/documentation URLs.");
+
         var uri = new Uri(rawUrl.Trim());
+        if (FetchBlockedHosts.TryGetValue(uri.Host, out var blocked) && blocked.UntilUtc > DateTimeOffset.UtcNow)
+            return (false, $"Host '{uri.Host}' already returned HTTP {blocked.StatusCode} in this session — do NOT retry fetch_web_page here; open it in the browser with navigate_url and read via Ctrl+A, Ctrl+C, read_clipboard or scrolling.");
         try
         {
             // DNS-level SSRF defense: verify resolved IP addresses are strictly public before connecting!
@@ -2073,7 +2097,12 @@ public sealed class ComputerUseEngine
 
             using var resp = await WebFetchHttpClient.SendAsync(req, System.Net.Http.HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
             if (!resp.IsSuccessStatusCode)
-                return (false, $"HTTP {(int)resp.StatusCode} from '{uri.Host}' — open this site in the browser with navigate_url and read it visually instead.");
+            {
+                int code = (int)resp.StatusCode;
+                if (code is 401 or 403 or 429)
+                    FetchBlockedHosts[uri.Host] = (code, DateTimeOffset.UtcNow.AddMinutes(15));
+                return (false, $"HTTP {code} from '{uri.Host}' — open this site in the browser with navigate_url and read via Ctrl+A, Ctrl+C, read_clipboard or visually instead (do NOT retry fetch_web_page on '{uri.Host}').");
+            }
 
             // Check final redirect destination is also public
             var finalUri = resp.RequestMessage?.RequestUri ?? uri;

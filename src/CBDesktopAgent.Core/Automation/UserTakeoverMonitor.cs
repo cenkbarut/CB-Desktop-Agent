@@ -90,6 +90,15 @@ public sealed class UserTakeoverMonitor : IDisposable
         if (_keyboardHook != IntPtr.Zero) { UnhookWindowsHookEx(_keyboardHook); _keyboardHook = IntPtr.Zero; }
     }
 
+    internal const double MouseMoveTakeoverThresholdPx = 36.0;
+
+    internal static bool IsOwnProcessWindowHandle(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero) return false;
+        GetWindowThreadProcessId(hwnd, out uint pid);
+        return pid == (uint)Environment.ProcessId;
+    }
+
     private IntPtr MouseHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
     {
         if (nCode >= 0 && _isAgentExecuting && _pauseOnUserInput)
@@ -100,6 +109,15 @@ public sealed class UserTakeoverMonitor : IDisposable
 
             if (!isAgentSynthetic)
             {
+                // NEVER treat clicks or movement over CB Desktop Agent's OWN overlay/input box as external takeover!
+                IntPtr underCursor = WindowFromPoint(info.pt);
+                if (IsOwnProcessWindowHandle(underCursor) || IsOwnProcessWindowHandle(GetForegroundWindow()))
+                {
+                    _lastPhysicalX = info.pt.X;
+                    _lastPhysicalY = info.pt.Y;
+                    return CallNextHookEx(_mouseHook, nCode, wParam, lParam);
+                }
+
                 int msg = wParam.ToInt32();
                 bool isClick = msg is WM_LBUTTONDOWN or WM_RBUTTONDOWN or WM_MBUTTONDOWN;
                 bool isSignificantMove = false;
@@ -116,7 +134,7 @@ public sealed class UserTakeoverMonitor : IDisposable
                         _lastPhysicalX = info.pt.X;
                         _lastPhysicalY = info.pt.Y;
                     }
-                    else if (double.Hypot(info.pt.X - _lastPhysicalX, info.pt.Y - _lastPhysicalY) >= 18)
+                    else if (double.Hypot(info.pt.X - _lastPhysicalX, info.pt.Y - _lastPhysicalY) >= MouseMoveTakeoverThresholdPx)
                     {
                         isSignificantMove = true;
                         _lastPhysicalX = info.pt.X;
@@ -143,14 +161,14 @@ public sealed class UserTakeoverMonitor : IDisposable
 
             if (!isAgentSynthetic)
             {
-                // Global Emergency Stop: Ctrl + Alt + Shift + Escape
+                // Global Emergency Stop: Ctrl + Alt + Shift + Escape (ALWAYS active even inside our own overlay!)
                 if (info.vkCode == 0x1B && IsPressed(0x11) && IsPressed(0x12) && IsPressed(0x10))
                 {
                     Task.Run(() => EmergencyStopTriggered?.Invoke());
                 }
-                else if (_isAgentExecuting && _pauseOnUserInput)
+                else if (_isAgentExecuting && _pauseOnUserInput && !IsOwnProcessWindowHandle(GetForegroundWindow()))
                 {
-                    // Ignore lone modifier presses unless user actually types
+                    // Ignore lone modifier presses unless user actually types into an EXTERNAL app
                     if (info.vkCode is not (0x10 or 0x11 or 0x12 or 0xA0 or 0xA1 or 0xA2 or 0xA3 or 0xA4 or 0xA5))
                     {
                         RaiseTakeoverThrottled($"keyboard_vk_{info.vkCode}");
@@ -214,4 +232,7 @@ public sealed class UserTakeoverMonitor : IDisposable
     [DllImport("user32.dll")] private static extern IntPtr DispatchMessage(ref MSG lpMsg);
     [DllImport("user32.dll")] private static extern bool PostThreadMessage(uint threadId, uint msg, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int vKey);
+    [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(POINT pt);
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
 }

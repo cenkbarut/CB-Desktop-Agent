@@ -557,7 +557,7 @@ public sealed class UiAutomationEngine
                 !PostMessage(hwnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero))
                 return (false, "Blocked or rejected window close.");
         }
-        bool closed = SpinWait.SpinUntil(() => handles.All(h => !IsWindowVisible(h)), 450);
+        bool closed = SpinWait.SpinUntil(() => handles.All(h => !IsWindow(h) || !IsWindowVisible(h)), 1100);
         return (closed, closed ? $"Closed {handles.Count} window(s)." : "Window still open. Check for unsaved changes.");
     }
 
@@ -1117,6 +1117,7 @@ public sealed class UiAutomationEngine
     [DllImport("user32.dll")] private static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
     [DllImport("user32.dll")] private static extern bool BringWindowToTop(IntPtr hWnd);
     [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+    [DllImport("user32.dll")] private static extern bool IsWindow(IntPtr hWnd);
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hWnd);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
     [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
