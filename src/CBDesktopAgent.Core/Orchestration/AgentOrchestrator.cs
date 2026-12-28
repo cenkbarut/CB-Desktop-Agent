@@ -1314,15 +1314,16 @@ public sealed class AgentOrchestrator : IDisposable
         var currentSnap = initialSnap;
         bool hasFreshSnapFromVerify = currentSnap != null;
         string originalGoal = userCommand;
-        var steeringHistory = new List<string>();
         var taskNotes = new List<string>();
         var visitedContexts = new List<string>();
         var recentCoreSignatures = new Queue<string>();
         var tried = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var approvedCategoriesForTask = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        IntPtr lockedTaskHwnd = initialSnap?.ActiveWindowHandle ?? IntPtr.Zero;
         bool verificationPending = false;
         int successfulStepsInTask = 0;
         int lastStepReached = 0;
+        int stepsSinceCompaction = 0;
         bool recordedSessionSummary = false;
         bool lastBatchHadHardError = false;
         int consecutiveFailures = 0;
@@ -1403,6 +1404,7 @@ public sealed class AgentOrchestrator : IDisposable
             lastSentOpenWindows = null;
             skipRedundantImageNextTurn = false;
             lastTurnInputTokens = 0;
+            stepsSinceCompaction = 0;
         }
 
         if (continuousLoop)
@@ -1416,6 +1418,7 @@ public sealed class AgentOrchestrator : IDisposable
         {
             ct.ThrowIfCancellationRequested();
             lastStepReached = step;
+            stepsSinceCompaction++;
             if (!_settings.ScreenTrackingEnabled || !_settings.ComputerControlEnabled)
             {
                 history.StatusSummary = "Kontrol veya ekran takibi kapalı.";
@@ -1430,6 +1433,27 @@ public sealed class AgentOrchestrator : IDisposable
                 RecordInterruptedSummary($"{pauseReason} Devam etmemi istersen söylemen yeterli.", emitToUi: true);
                 LogDiag($"[Guard] Checkpoint reached at step {step} (stagnation={stepsWithoutRealProgress}).");
                 return;
+            }
+
+            // Proactive OS Obstacle Recovery (P1): if Windows Notification/Calendar/Start shell flyout popped over the task
+            // while the user didn't ask for Start/Notifications, auto-dismiss it (ESC) and restore task window focus in <80ms!
+            if (lockedTaskHwnd != IntPtr.Zero && UiAutomationEngine.IsWindowStillVisible(lockedTaskHwnd) &&
+                !Regex.IsMatch(originalGoal, @"(?i)\b(bildirim|takvim|başlat\s+menü|start\s+menu|notification|calendar|saat)\b"))
+            {
+                var (fgNowHwnd, fgNowTitle, fgNowProc) = ScreenCaptureEngine.GetActiveWindowInfo();
+                if (IsBlockingWindowsShellFlyout(fgNowProc, fgNowTitle))
+                {
+                    try
+                    {
+                        await _input.PressHotkeyAsync(new[] { "Escape" }, ct).ConfigureAwait(false);
+                        await Task.Delay(35, ct).ConfigureAwait(false);
+                        UiAutomationEngine.TryFocus(lockedTaskHwnd);
+                        await Task.Delay(35, ct).ConfigureAwait(false);
+                        hasFreshSnapFromVerify = false;
+                        LogDiag($"[Obstacle] Auto-dismissed blocking Windows shell flyout ('{fgNowTitle}' [{fgNowProc}]) and restored task focus.");
+                    }
+                    catch { }
+                }
             }
             string? precomputedOpenWindows = null;
             bool wantHighQualityCapture = consecutiveNoEffect > 0 || consecutiveFailures > 0;
@@ -1473,54 +1497,62 @@ public sealed class AgentOrchestrator : IDisposable
             }
             RecordVisitedContext(currentSnap.ActiveWindowTitle);
 
-            // Smart Compaction: reset Responses chain every 5 steps in continuous/turbo visual loops (8 steps normally, or >=18k tokens)
-            // so stacked screenshots never bloat prefill latency (+350-550ms) while pinned Master Goal + TASK_SCRATCHPAD keep memory 100% intact!
+            // Smart Compaction (P5): uses real stepsSinceCompaction counter (NEVER double-fires back-to-back on step 8 & 9!)
+            // and auto-preserves verified step milestones when model omitted progress_note.
             int compactEvery = GetCompactionIntervalSteps(continuousLoop, turboMode);
-            if (step > 1 && prevResponseId != null && ((step - 1) % compactEvery == 0 || lastTurnInputTokens >= 18_000))
+            if (ShouldCompactResponseChain(step, stepsSinceCompaction, compactEvery, lastTurnInputTokens, prevResponseId != null))
             {
+                if (taskNotes.Count == 0 && history.StepsExecuted.Count > 0)
+                {
+                    var recentOk = history.StepsExecuted.Where(s => s.Contains("OK:")).TakeLast(3).ToList();
+                    if (recentOk.Count > 0)
+                        AppendTaskNote($"Auto-checkpoint before step {step}: {string.Join(" | ", recentOk)}");
+                }
                 ResetChainForFreshContext();
                 LogDiag($"[Compaction] Reset response chain at step {step} (every={compactEvery}) with pinned Master Goal + {taskNotes.Count} scratchpad note(s).");
             }
 
-            // Drain any live mid-loop steering instructions from the user (preserve original MASTER GOAL + accumulate guidance cleanly!)
+            // Drain ONLY newly arrived unconsumed mid-loop steering instructions (never infinitely replay old consumed rants!)
             string? liveSteering = null;
             lock (_diagLock)
             {
                 if (_midLoopSteeringQueue.Count > 0)
                 {
+                    var freshSteering = new List<string>();
                     while (_midLoopSteeringQueue.Count > 0)
                     {
                         var item = _midLoopSteeringQueue.Dequeue();
                         if (!string.IsNullOrWhiteSpace(item))
-                            steeringHistory.Add(item);
+                            freshSteering.Add(item.Trim());
                     }
-                    if (steeringHistory.Count > 2)
-                        steeringHistory.RemoveRange(0, steeringHistory.Count - 2);
-
-                    liveSteering = string.Join(" | ", steeringHistory);
-                    if (IsTurboSpeedRequested(liveSteering) && !turboMode)
+                    if (freshSteering.Count > 0)
                     {
-                        turboMode = true;
-                        LogDiag($"[Turbo Mode] Activated via live steering at step {step}: low reasoning + 12-action batching + 4ms pacing!");
-                        AssistantStreamUpdated?.Invoke("⚡ Hızlı Mod aktif — tempo artırıldı!", true);
+                        liveSteering = string.Join(" | ", freshSteering);
+                        AppendTaskNote($"User steering @{step}: {liveSteering}");
+                        if (IsTurboSpeedRequested(liveSteering) && !turboMode)
+                        {
+                            turboMode = true;
+                            LogDiag($"[Turbo Mode] Activated via live steering at step {step}: fast pacing + local reflex priority!");
+                            AssistantStreamUpdated?.Invoke("⚡ Hızlı Mod aktif — tempo artırıldı!", true);
+                        }
+                        if (IsContinuousLoopRequested(liveSteering) && !continuousLoop)
+                        {
+                            continuousLoop = true;
+                            _isContinuousLoopActive = true;
+                        }
+                        userCommand = originalGoal + "\nLatest user steering update (apply immediately while preserving compatible MASTER GOAL): " + liveSteering;
+                        _activeTaskGoal = userCommand;
+                        tried.Clear();
+                        recentCoreSignatures.Clear();
+                        consecutiveFailures = consecutiveNoEffect = repeatedSignatureCount = pingPongWarnings = sameCoreSigStreak = stepsWithoutRealProgress = 0;
+                        lastActionSignature = lastCoreSignature = null;
+                        verificationPending = false;
+                        if (obstacleNote == null || !obstacleNote.StartsWith("USER_HANDED_BACK_CONTROL:", StringComparison.Ordinal))
+                            obstacleNote = null;
+                        string shortSteer = liveSteering.Length > 52 ? liveSteering[..52] + "…" : liveSteering;
+                        StepProgressUpdated?.Invoke($"↳ {shortSteer}", false, false);
+                        LogDiag($"[Steering] Applied to turn {step}: {liveSteering}");
                     }
-                    if (IsContinuousLoopRequested(liveSteering) && !continuousLoop)
-                    {
-                        continuousLoop = true;
-                        _isContinuousLoopActive = true;
-                    }
-                    userCommand = originalGoal + "\nUser steering updates (reinforce MASTER GOAL; if a newer update explicitly shifts direction, follow the shift without losing compatible parts of MASTER GOAL): " + liveSteering;
-                    _activeTaskGoal = userCommand;
-                    tried.Clear();
-                    recentCoreSignatures.Clear();
-                    consecutiveFailures = consecutiveNoEffect = repeatedSignatureCount = pingPongWarnings = sameCoreSigStreak = stepsWithoutRealProgress = 0;
-                    lastActionSignature = lastCoreSignature = null;
-                    verificationPending = false;
-                    if (obstacleNote == null || !obstacleNote.StartsWith("USER_HANDED_BACK_CONTROL:", StringComparison.Ordinal))
-                        obstacleNote = null;
-                    string shortSteer = liveSteering.Length > 52 ? liveSteering[..52] + "…" : liveSteering;
-                    StepProgressUpdated?.Invoke($"↳ {shortSteer}", false, false);
-                    LogDiag($"[Steering] Applied to turn {step}: {liveSteering}");
                 }
             }
 
@@ -1539,7 +1571,7 @@ public sealed class AgentOrchestrator : IDisposable
             bool resetNext = true;
             bool firstChunk = true;
 
-            string? effortOverride = (turboMode && consecutiveNoEffect < 4) ? "low" : null;
+            string? effortOverride = ComputeStepReasoningEffortOverride(step, turboMode, consecutiveNoEffect, consecutiveFailures);
             int maxTurnActions = (turboMode || continuousLoop) ? 16 : 12;
             // Cost + Precision Sweet Spot: use fast economical "auto" (~750 image tokens, ~600ms faster) by default since
             // 1:1 UIA click=(x,y) already gives 0px precision; automatically boost to "high" ONLY on miss/obstacle/crop or low-UIA canvas apps!
@@ -1681,21 +1713,27 @@ public sealed class AgentOrchestrator : IDisposable
                 var roiRect = new System.Drawing.Rectangle(sLeft, sTop, roiW, roiH);
 
                 Func<Task>? preTrigger = null;
-                if (treq.ClickFirstX.HasValue && treq.ClickFirstY.HasValue)
+                if (IsValidTemporalClickFirst(treq.ClickFirstX, treq.ClickFirstY))
                 {
-                    var triggerAct = new DesktopAction { Type = "click", X = treq.ClickFirstX.Value, Y = treq.ClickFirstY.Value, Description = "Start temporal recording trigger" };
+                    var triggerAct = new DesktopAction { Type = "click", X = treq.ClickFirstX!.Value, Y = treq.ClickFirstY!.Value, Description = "Start temporal recording trigger" };
                     var (trigRisk, _, trigReason) = _safety.EvaluateAction(triggerAct, currentSnap.ActiveWindowTitle, userCommand, currentSnap.ActiveProcessName);
-                    if (trigRisk == ActionRiskLevel.SafeAuto)
+                    var (tx, ty) = _input.MapImageToScreen(treq.ClickFirstX.Value, treq.ClickFirstY.Value, currentSnap, edgeTolerancePx: 16);
+                    bool hitsTabStrip = UiAutomationEngine.TryGetWindowBounds(currentSnap.ActiveWindowHandle, out int wl, out int wt, out int ww, out _) &&
+                                        ComputerUseEngine.IsAccidentalBrowserTabStripClick(currentSnap.ActiveProcessName, tx, ty, wl, wt, ww, userCommand, null);
+                    if (trigRisk == ActionRiskLevel.SafeAuto && !hitsTabStrip)
                     {
-                        var (tx, ty) = _input.MapImageToScreen(treq.ClickFirstX.Value, treq.ClickFirstY.Value, currentSnap, edgeTolerancePx: 16);
                         preTrigger = async () =>
                         {
-                            await _input.ClickAsync(tx, ty, MouseSpeedMode.Instant, ct: ct, expectedWindow: currentSnap.ActiveWindowHandle, turbo: true).ConfigureAwait(false);
+                            using (ComputerUseEngine.EnterOverlayClickThrough())
+                            {
+                                await _input.ClickAsync(tx, ty, MouseSpeedMode.Instant, ct: ct, expectedWindow: currentSnap.ActiveWindowHandle, turbo: true).ConfigureAwait(false);
+                            }
+                            LogDiag($"[Temporal] Pre-trigger click at ({tx},{ty}).");
                         };
                     }
                     else
                     {
-                        LogDiag($"[Temporal] Skipped click_first due to safety policy: {trigReason}");
+                        LogDiag($"[Temporal] Skipped click_first ({treq.ClickFirstX},{treq.ClickFirstY}): {(hitsTabStrip ? "accidental tab-strip guard" : trigReason)}");
                     }
                 }
 
@@ -1703,15 +1741,27 @@ public sealed class AgentOrchestrator : IDisposable
                 var temporal = await _screen.CaptureTemporalEventsAsync(roiRect, currentSnap, treq.DurationMs, treq.MaxFrames, preTrigger, ct).ConfigureAwait(false);
                 if (temporal != null)
                 {
-                    storyboardOverrideForTurn = temporal.StoryboardSnapshot;
-                    hasFreshSnapFromVerify = true; // Keep currentSnap as full-screen coordinate frame so click=(x,y) from storyboard maps 1:1!
-                    string ledger = temporal.Events.Count == 0
-                        ? $"TEMPORAL_STORYBOARD: No transient visual flash/change occurred inside ROI during {temporal.DurationMs}ms ({temporal.SampledFrames} frames). Do NOT guess or hallucinate unseen flashes."
-                        : $"TEMPORAL_STORYBOARD ({temporal.Events.Count} chronological event(s) in {temporal.DurationMs}ms, {temporal.SampledFrames} local frames — ALL click=(x,y) coords are ALREADY in full screenshot 1:1 space; click them directly!): " +
-                          string.Join(" | ", temporal.Events.Select(e => $"#{e.Index} @{e.ElapsedMs}ms click=({e.ImageCenterX},{e.ImageCenterY}) box={e.BoxWidth}x{e.BoxHeight} diff={e.DiffRatio:P1}"));
-                    pendingToolOutputs = turn.ToolCallIds.Select(id => new ToolCallOutputItem(id, ledger)).ToList();
-                    obstacleNote = ledger;
-                    LogDiag($"[Vision] Temporal storyboard captured {temporal.Events.Count} event(s) in {temporal.DurationMs}ms ({temporal.SampledFrames} frames).");
+                    if (temporal.WindowOrTabChanged)
+                    {
+                        hasFreshSnapFromVerify = false;
+                        storyboardOverrideForTurn = null;
+                        string abortMsg = $"TEMPORAL_ABORTED: Active window/tab unexpectedly changed to '{temporal.ChangedToTitle}' during capture. Inspect the fresh screen and switch back to the target tab via browser_tabs(mode='switch') if needed — NEVER click blindly!";
+                        pendingToolOutputs = turn.ToolCallIds.Select(id => new ToolCallOutputItem(id, abortMsg)).ToList();
+                        obstacleNote = abortMsg;
+                        LogDiag($"[Vision] Temporal capture aborted on window/tab shift -> '{temporal.ChangedToTitle}'.");
+                    }
+                    else
+                    {
+                        storyboardOverrideForTurn = temporal.StoryboardSnapshot;
+                        hasFreshSnapFromVerify = true; // Keep currentSnap as full-screen coordinate frame so click=(x,y) from storyboard maps 1:1!
+                        string ledger = temporal.Events.Count == 0
+                            ? $"TEMPORAL_STORYBOARD: No transient visual flash/change occurred inside ROI during {temporal.DurationMs}ms ({temporal.SampledFrames} frames). Do NOT guess or hallucinate unseen flashes."
+                            : $"TEMPORAL_STORYBOARD ({temporal.Events.Count} chronological event(s) in {temporal.DurationMs}ms, {temporal.SampledFrames} local frames — ALL click=(x,y) coords are ALREADY in full screenshot 1:1 space ({currentSnap.Width}x{currentSnap.Height}); click them directly in chronological order!): " +
+                              string.Join(" | ", temporal.Events.Select(e => $"#{e.Index} @{e.ElapsedMs}ms click=({e.ImageCenterX},{e.ImageCenterY}) box={e.BoxWidth}x{e.BoxHeight} diff={e.DiffRatio:P1}"));
+                        pendingToolOutputs = turn.ToolCallIds.Select(id => new ToolCallOutputItem(id, ledger)).ToList();
+                        obstacleNote = ledger;
+                        LogDiag($"[Vision] Temporal storyboard captured {temporal.Events.Count} event(s) in {temporal.DurationMs}ms ({temporal.SampledFrames} frames).");
+                    }
                 }
                 else
                 {
@@ -1778,6 +1828,21 @@ public sealed class AgentOrchestrator : IDisposable
                     continue;
                 }
 
+                // Anti-hallucination guard: never let mark_task_complete claim victory right after an unresolved hard action error!
+                if (turn.TaskCompleted && lastBatchHadHardError && narrationNudgeCount < 2 && !ct.IsCancellationRequested)
+                {
+                    narrationNudgeCount++;
+                    LogDiag($"[Verification Guard] Step {step}: blocked mark_task_complete right after hard action error (nudge #{narrationNudgeCount}).");
+                    if (turn.ToolCallIds.Count > 0)
+                        pendingToolOutputs = turn.ToolCallIds
+                            .Select(id => new ToolCallOutputItem(id, "Completion rejected: your previous action failed. Inspect the screen, recover via an alternative method, or report the honest blocker."))
+                            .ToList();
+                    obstacleNote = "VERIFICATION_GUARD: Your last action FAILED with an error and no successful recovery step ran after it. NEVER claim completion on a failed step — inspect the fresh screen, fix the issue via a different method, or report the exact blocker honestly.";
+                    currentSnap = await _screen.CaptureNowAsync(includeOcr: false, ct: ct).ConfigureAwait(false) ?? currentSnap;
+                    hasFreshSnapFromVerify = true;
+                    continue;
+                }
+
                 bool unverifiedZeroProgress = verificationPending && successfulStepsInTask == 0 && lastBatchHadHardError;
                 bool answeredPureQuestion = !turn.TaskCompleted && !unverifiedZeroProgress &&
                     history.StepsExecuted.Count == 0 && !string.IsNullOrWhiteSpace(turn.AssistantText) &&
@@ -1795,7 +1860,6 @@ public sealed class AgentOrchestrator : IDisposable
                 {
                     _lastTarget = currentSnap.ActiveWindowTitle;
                     _lastTargetAt = Environment.TickCount64;
-                    SaveReusableRecipe(userCommand, history.StepsExecuted);
                 }
                 return;
             }
@@ -1832,7 +1896,9 @@ public sealed class AgentOrchestrator : IDisposable
                     AssistantStreamUpdated?.Invoke(history.StatusSummary, true);
                     return;
                 }
-                pendingToolOutputs = turn.ToolCallIds.Select(id => new ToolCallOutputItem(id, "Repeat blocked. Use another method.")).ToList();
+                string triedHint = tried.Count > 0 ? $" Already failed: [{string.Join(", ", tried.TakeLast(4))}]." : "";
+                obstacleNote = $"REPEAT_BLOCKED:{triedHint} Your exact previous action failed/had no effect. Pivot IMMEDIATELY to a different in-scope method (browser_tabs, ui_invoke, focus_window, keyboard shortcut, dismiss blocking popup with ESC, or request_regional_zoom).";
+                pendingToolOutputs = turn.ToolCallIds.Select(id => new ToolCallOutputItem(id, $"Repeat blocked.{triedHint} Switch to a different method now.")).ToList();
                 continue;
             }
             // Detect 2-step A->B->A->B ping-pong cycles (e.g., Alt+Tab <-> same click) in non-continuous tasks!
@@ -1898,7 +1964,7 @@ public sealed class AgentOrchestrator : IDisposable
             var stepResultLines = batchResults.Select(r => $"[S{step}/{r.LayerUsed}] {(r.Success ? "OK" : "ERR")}: {r.Message}").ToList();
             history.StepsExecuted.AddRange(stepResultLines);
 
-            // Auto-record verified local file tool milestones into taskNotes so compaction never loses file paths/writes!
+            // Auto-record verified local file & tab milestones into taskNotes and update lockedTaskHwnd on intentional window switches!
             for (int rIdx = 0; rIdx < batchResults.Count && rIdx < turn.PlannedActions.Count; rIdx++)
             {
                 if (!batchResults[rIdx].Success) continue;
@@ -1907,6 +1973,15 @@ public sealed class AgentOrchestrator : IDisposable
                     AppendTaskNote($"S{step}: {batchResults[rIdx].Message}");
                 else if (actType == "read_text_file")
                     AppendTaskNote($"S{step}: Read '{turn.PlannedActions[rIdx].AppOrPath}' (lines {turn.PlannedActions[rIdx].StartLine ?? 1}+).");
+                else if (actType == "browser_tabs")
+                    AppendTaskNote($"S{step}: {batchResults[rIdx].Message}");
+                else if (actType is "focus_window" or "open_app" or "close_window")
+                {
+                    var (newHwnd, _, newProc) = ScreenCaptureEngine.GetActiveWindowInfo();
+                    if (newHwnd != IntPtr.Zero && !newProc.Equals("CBDesktopAgent", StringComparison.OrdinalIgnoreCase) &&
+                        !IsBlockingWindowsShellFlyout(newProc, string.Empty))
+                        lockedTaskHwnd = newHwnd;
+                }
             }
 
             if (batch.IsCancellationRequested)
@@ -1973,7 +2048,7 @@ public sealed class AgentOrchestrator : IDisposable
             bool allDeterministicSucceeded = batchResults.Count > 0 && batchResults.All(r => r.Success) &&
                 turn.PlannedActions.Where(a => !a.Type.StartsWith("wait")).All(a =>
                     a.Type is "ui_invoke" or "ui_set_value" or "media_state" or "volume_up" or "volume_down" or
-                    "volume_mute" or "set_volume" or "maximize_window" or "focus_window" or
+                    "volume_mute" or "set_volume" or "maximize_window" or "focus_window" or "browser_tabs" or
                     "list_directory" or "read_text_file" or "write_text_file" or "read_clipboard" or "copy_latest_download");
             if (batchResults.Any(r => r.Success))
                 successfulStepsInTask++;
@@ -2070,11 +2145,14 @@ public sealed class AgentOrchestrator : IDisposable
             if (verificationPending)
                 tried.Add(string.Join("+", turn.PlannedActions.Where(a => !a.Type.StartsWith("wait")).Select(a => a.Type)));
             else tried.Clear();
+            string failedMethodsHint = tried.Count > 0
+                ? $" ALREADY_FAILED_METHODS (DO NOT REPEAT): [{string.Join(", ", tried.TakeLast(4))}]."
+                : string.Empty;
             if ((repeatedSignatureCount >= 1 || sameCoreSigStreak >= 3) && obstacleNote == null && !continuousLoop)
             {
                 obstacleNote = sameCoreSigStreak >= 3
-                    ? "EFFICIENCY_CHECK: You executed the exact same target action 4+ times in a row. Stop repeating it—switch to a faster direct tool (read_text_file / write_text_file / read_clipboard / focus_window) or call mark_task_complete if the goal is satisfied."
-                    : "EFFICIENCY_CHECK: You repeated the exact same action. Do NOT loop—choose a smarter direct shortcut/UIA/local-file action, or if the user's request is ambiguous, stop and ask 1 short question.";
+                    ? $"EFFICIENCY_CHECK: You executed the exact same target action 4+ times in a row.{failedMethodsHint} Stop repeating it—switch to a faster direct tool (browser_tabs / read_text_file / write_text_file / read_clipboard / focus_window / ui_invoke / keyboard shortcut) or call mark_task_complete if the goal is satisfied."
+                    : $"EFFICIENCY_CHECK: You repeated the exact same action.{failedMethodsHint} Do NOT loop—choose a smarter direct shortcut/UIA/browser_tabs/local-file action, or if the user's request is ambiguous, stop and ask 1 short question.";
                 LogDiag($"[Efficiency] Step {step}: repeated action signature detected (#{Math.Max(repeatedSignatureCount, sameCoreSigStreak)}).");
             }
             pendingToolOutputs = turn.ToolCallIds.Select(id =>
@@ -2094,7 +2172,7 @@ public sealed class AgentOrchestrator : IDisposable
             if (batchHadError && obstacleNote == null)
             {
                 var errDetail = batchResults.LastOrDefault(r => !r.Success)?.Message ?? "Action failed";
-                obstacleNote = $"LAST_ACTION_ERROR: {errDetail}. Keep MASTER GOAL intact and immediately try a DIFFERENT method (e.g., focus_window from OPEN WINDOWS, list_directory/read_text_file/write_text_file for local files, ui_invoke, or fresh visual click). Try 2-3 distinct methods before ever giving up!";
+                obstacleNote = $"LAST_ACTION_ERROR: {errDetail}.{failedMethodsHint} Keep MASTER GOAL intact and immediately pivot to a DIFFERENT in-scope method (e.g., browser_tabs, focus_window, ui_invoke, keyboard shortcut, dismiss blocking popup/banner, list_directory/read_text_file/write_text_file, or request_regional_zoom). Never loop on a failing path!";
             }
             // Never escalate to expensive Terra merely because of local policy/path/focus errors—reserve Terra strictly for genuine repeated visual/UI obstacles!
             if (((batchHadError && !nonEscalatableLocalErrorOnly) || consecutiveNoEffect >= 2) && !continuousLoop && !batch.IsCancellationRequested && !abortedByFocusShift)
@@ -2254,20 +2332,6 @@ public sealed class AgentOrchestrator : IDisposable
         return await req.Decision.Task.ConfigureAwait(false);
     }
 
-    private void SaveReusableRecipe(string userCommand, List<string> steps)
-    {
-        var compact = string.Join(" -> ", steps.Take(6));
-        _memory.UpsertMemory(new MemoryEntry
-        {
-            Category = "recipe",
-            Topic = userCommand.Length > 60 ? userCommand[..60] : userCommand,
-            Keywords = string.Join(",", userCommand.Split(' ', StringSplitOptions.RemoveEmptyEntries).Take(6)),
-            Content = $"Verified workflow (re-verify UI before replay): {compact}",
-            Source = "agent_verified",
-            Importance = 3
-        });
-    }
-
     private void FinalizeTask(TaskHistoryEntry history, Stopwatch sw)
     {
         sw.Stop();
@@ -2391,11 +2455,19 @@ public sealed class AgentOrchestrator : IDisposable
         - On multi-item tasks (e.g., reading several emails/pages then writing a report), ALWAYS pass a concise progress_note in execute_desktop_actions capturing the key facts you already extracted so your working memory stays 100% intact across turns!
         - SECTION COMPLETENESS RULE: On any multi-item page, form, checklist, wizard, or practice suite, BEFORE clicking a page-advance button ('Next', 'Save & Next', 'Continue', 'İleri', 'Sonraki'), scroll through the ENTIRE current view/section and complete every actionable unfinished item shown (check any visible progress bar/counter or 'To do' markers first). Only skip a genuinely non-GUI item (e.g. external code/DevTools-only task), record why in progress_note, and then advance.
         - LIVE STATUS RULE: Set a brief 3-6 word user-language description on the first action of each turn (e.g. 'Gmail açılıyor', 'Rapor dosyası güncelleniyor' in Turkish or matching the user's language) so the compact live step strip stays clear.
-        - GROUNDING & MULTI-TAB RULE: Never invent or guess text, numbers, or UI elements not visible in the screenshot or tool outputs; when switching or closing specific browser tabs, read exact TabItem names, [selected] states, and click=(x,y) coordinates from UIA CONTROLS first instead of clicking tabs blindly.
+        - GROUNDING & MULTI-TAB RULE (GOAL-LOCK & OBSTACLE DOCTRINE):
+          * NEVER invent, fabricate, or claim unverified text, results, or actions. Only report what is visibly confirmed on screen or in tool outputs.
+          * STRICT GOAL LOCK: Execute ONLY what CURRENT USER GOAL asks — NEVER stray to unrelated tabs, apps, sidebars, settings, or buttons outside the task!
+          * PROACTIVE OBSTACLE CLEARING: Whenever a real in-path obstacle physically blocks the current goal (cookie banner, ad/promo modal, login nudge, popup dialog, Windows notification/calendar flyout, wrong tab/window on top), dismiss ONLY that obstacle directly (ESC, click its X/Kapat/Atla/Reddet button, focus_window, or browser_tabs) and immediately resume the exact goal!
+          * LOOP ESCAPE: If an action fails or has zero effect, NEVER repeat the same failing step — immediately pivot to an alternative in-scope tool (browser_tabs, ui_invoke, keyboard shortcut, focus_window, scroll, or request_regional_zoom).
+        - DETERMINISTIC BROWSER TAB RULE:
+          * Whenever switching tabs, listing tabs, closing specific tabs, or keeping 1+ specific tabs ("X ve Y hariç hepsini kapat"), ALWAYS use browser_tabs(mode='list'|'switch'|'close_matching'|'keep_only', keep_tabs=[...], target_tabs=[...]) or middle_click on a tab!
+          * NEVER use right-click 'Diğer sekmeleri kapat' / 'Close other tabs' when the user asks to keep 2 or more tabs — that context menu mathematically destroys every kept tab except one!
         - LIVE VISION, REFLEX & KEYSTROKE RULE:
-          * For fleeting visual events (flashing memory tiles, disappearing Windows toasts/error pop-ups, quick animations), call capture_temporal_events on that ROI (pass click_first_x/y to click Start right before recording!) to receive a numbered Storyboard + exact chronological click=(x,y) coordinates in 1 turn.
-          * For rapid visual-reflex tasks inside a screen region (reaction-time green screen -> mode='fixed', repeat_count=1; spawning targets or appearing pop-up buttons -> mode='centroid', repeat_count=N), use watch_and_click_change (~50-180ms local reaction at $0 cost) OR batch [wait_for_screen_change, click] in 1 call!
-          * For typing tests, games, terminals, or web forms that block Ctrl+V clipboard paste, use type_text with mode='keystrokes' (physical key events with exact punctuation).
+          * For Aim Trainer / rapid spawning targets inside a region: ALWAYS call watch_and_click_change(x, y, width, height, mode='centroid', repeat_count=30, click_first_x=..., click_first_y=...) in ONE single call (it clicks Target #1 and chains all remaining targets locally at ~50-110ms at $0 cost, stopping cleanly on the results screen)! NEVER click 30 targets one-by-one from the cloud!
+          * For Reaction Time / color-flip wait: call watch_and_click_change(x, y, width, height, mode='fixed', repeat_count=1, click_first_x=..., click_first_y=...) — clicks Start and reacts on green in ~35-60ms!
+          * For Sequence Memory / fleeting flashes / disappearing Windows toasts or error pop-ups: call capture_temporal_events(x, y, width, height, duration_ms=..., max_frames=...) (pass click_first_x/y ONLY when clicking a Start button; OMIT click_first_x/y completely otherwise — NEVER pass 0!). All returned click=(x,y) coordinates are ALREADY in full screenshot 1:1 space; click them directly!
+          * For typing tests, games, terminals, or web forms that block Ctrl+V paste: use type_text(mode='keystrokes').
         - Use copy_latest_download when copying a freshly downloaded file to Desktop/Documents. Use regional zoom only for tiny illegible controls.
         Verify the requested state (exact file/folder name, field value, player state or game turn). Never toggle twice blindly. If one method fails, DO NOT give up or blame Windows—persistently try 2–3 distinct in-scope alternative methods before reporting a blocker. Wait locally for external changes. Escalate only after distinct physical failures. Stop at OS UAC/admin denial or user denial.
         Call mark_task_complete with a concise summary only after verifying the goal. Otherwise ask a question or report the specific blocker. No filler or promises. Save memory only on explicit request.
@@ -2433,12 +2505,19 @@ public sealed class AgentOrchestrator : IDisposable
         {
             "open_app" => turkish ? $"{(pathName.Length > 0 ? pathName : "Uygulama")} açılıyor" : $"Opening {(pathName.Length > 0 ? pathName : "app")}",
             "focus_window" => turkish ? $"{(tName.Length > 0 ? tName : "Pencere")} odaklanıyor" : $"Switching to {(tName.Length > 0 ? tName : "window")}",
+            "browser_tabs" => primary.Mode switch
+            {
+                "keep_only" => turkish ? "İstenmeyen sekmeler kapatılıyor" : "Closing unwanted tabs",
+                "close_matching" => turkish ? "Seçili sekmeler kapatılıyor" : "Closing matching tabs",
+                "switch" => turkish ? $"{(tName.Length > 0 ? tName : "Sekme")} sekmesine geçiliyor" : $"Switching to {(tName.Length > 0 ? tName : "tab")}",
+                _ => turkish ? "Açık sekmeler kontrol ediliyor" : "Checking open browser tabs"
+            },
             "list_directory" => turkish ? $"{(pathName.Length > 0 ? pathName : "Klasör")} listeleniyor" : $"Listing {(pathName.Length > 0 ? pathName : "folder")}",
             "read_text_file" => turkish ? $"{(pathName.Length > 0 ? pathName : "Dosya")} okunuyor" : $"Reading {(pathName.Length > 0 ? pathName : "file")}",
             "write_text_file" => turkish ? $"{(pathName.Length > 0 ? pathName : "Dosya")} güncelleniyor" : $"Updating {(pathName.Length > 0 ? pathName : "file")}",
             "read_clipboard" => turkish ? "Pano içeriği okunuyor" : "Reading clipboard",
             "copy_latest_download" => turkish ? "Son indirilen dosya kopyalanıyor" : "Copying latest download",
-            "ui_invoke" or "click" or "double_click" or "right_click" =>
+            "ui_invoke" or "click" or "double_click" or "right_click" or "middle_click" =>
                 tName.Length > 0
                     ? (turkish ? $"'{tName}' tıklanıyor" : $"Clicking '{tName}'")
                     : (turkish ? "Hedef öğeye tıklanıyor" : "Clicking target"),
@@ -2463,6 +2542,28 @@ public sealed class AgentOrchestrator : IDisposable
 
     internal static int GetCompactionIntervalSteps(bool continuousLoop, bool turboMode)
         => (continuousLoop || turboMode) ? 5 : 8;
+
+    internal static bool ShouldCompactResponseChain(int step, int stepsSinceCompaction, int compactEvery, long lastTurnInputTokens, bool hasPrevResponseId)
+        => step > 1 && hasPrevResponseId && (stepsSinceCompaction >= compactEvery || lastTurnInputTokens >= 18_000);
+
+    internal static string? ComputeStepReasoningEffortOverride(int step, bool turboMode, int consecutiveNoEffect, int consecutiveFailures = 0)
+        => (step > 1 && turboMode && consecutiveNoEffect == 0 && consecutiveFailures == 0) ? "low" : null;
+
+    internal static bool IsValidTemporalClickFirst(int? x, int? y)
+        => x.HasValue && y.HasValue && x.Value > 0 && y.Value > 0;
+
+    internal static bool IsBlockingWindowsShellFlyout(string? procName, string? title)
+    {
+        var p = (procName ?? string.Empty).Trim();
+        if (p.Equals("ShellExperienceHost", StringComparison.OrdinalIgnoreCase) ||
+            p.Equals("StartMenuExperienceHost", StringComparison.OrdinalIgnoreCase) ||
+            p.Equals("SearchHost", StringComparison.OrdinalIgnoreCase))
+            return true;
+        var t = (title ?? string.Empty).Trim();
+        return t.Contains("Windows Kabuk", StringComparison.OrdinalIgnoreCase) ||
+               t.Contains("Bildirim Merkezi", StringComparison.OrdinalIgnoreCase) ||
+               t.Contains("Notification Center", StringComparison.OrdinalIgnoreCase);
+    }
 
     internal static int ComputePostBatchVerifyDelayMs(bool turboMode, bool endedWithWait, bool lastTurnHadMouseClick)
     {

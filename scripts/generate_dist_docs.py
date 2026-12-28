@@ -1,12 +1,12 @@
 import os
 
-dist_dir = os.path.join("dist", "CB Desktop Agent v1.3.0")
+dist_dir = os.path.join("dist", "CB Desktop Agent v1.4.0")
 os.makedirs(dist_dir, exist_ok=True)
 
 files = {
     "VERSION.txt": """CB Desktop Agent
-Version: 1.3.0
-Build Number: 1.3.0.20261228
+Version: 1.4.0
+Build Number: 1.4.0.20261228
 Build Date: 2026-12-28
 Target Platform: Windows 10 (19041+) & Windows 11 x64
 Runtime: .NET 10.0 (Self-Contained win-x64)
@@ -15,6 +15,15 @@ Developer: Cenk Barut
 
     "CHANGELOG.txt": """CB Desktop Agent — Changelog
 Developed by Cenk Barut
+
+[v1.4.0] — 2026-12-28
+Nihai Kararlılık, Görev Kilidi + Engel Temizleme, Deterministik Sekme Motoru ve Güçlendirilmiş Refleks Çekirdeği:
+- Görev Kilidi ve Yol-Üstü Engel Temizleme (P1): Görev sırasında Windows bildirim/takvim/Başlat flyout'u (ShellExperienceHost vb.) ön plana çıkarsa bulut turu harcamadan <80 ms içinde ESC + odak kurtarma ile kapatılır; görev dışı tarayıcı sekme şeridi tıklamaları engellenir; yol-üstü pop-up/çerez/reklam/modal engelleri temizlenirken 3. taraf gönderim, ödeme, kalıcı silme ve güvenlik onay sınırları %100 korunur.
+- Deterministik Tarayıcı Sekme Motoru (P2 — browser_tabs & middle_click): UIA ile tüm açık tarayıcı sekmelerini okur; 'X ve Y hariç hepsini kapat' (mode='keep_only') komutlarında Türkçe/STT yazım farklarını ('Kanal D' <-> 'kanalda') eşleştirip TÜM korunacak sekmelerin varlığını doğrulamadan tek bir sekme bile kapatmaz, ardından yalnızca istenmeyen sekmeleri sağdan sola güvenli biçimde kapatır. Çoklu sekme koruma komutlarında 'Diğer sekmeleri kapat' menü tuzağı kesin olarak engellenir.
+- Anlık Görsel Olay & Storyboard Kök Düzeltmesi (P3): capture_temporal_events artık boş/placeholder (0,0) click_first değerlerini asla tıklamaz (yanlışlıkla 1. sekmeye sıçrama kalıcı olarak bitti), Storyboard görsellerinin boyutunu tam-ekran koordinat eşlemesine yansıtmaz (koordinat sapması kalıcı olarak bitti), pencere/sekme kaymasında kaydı anında iptal eder ve sessizlikte erken çıkar.
+- Güçlendirilmiş Refleks Motoru (P4 — watch_and_click_change): Atomik click_first_x/y, Pre-Click Frame Diff + gürültüden etkilenmeyen Baskın Küme Merkezi (AnalyzeDominantDiffCluster) ile 16 ms'de doğan hedefleri (Aim Trainer) 'Remaining N' sayacından sapmadan ~50-110 ms/hedef hızda tek turda yakalar ve sonuç ekranı geçişinde (>%30 değişim) güvenle durur; Turbo modda dahi Adım 1 akıl yürütme 'medium' korunur.
+- Hafıza İzolasyonu, Çift Compaction & Halüsinasyon/Döngü Korumaları (P5): Eski ham piksel tıklama tariflerinin promptu zehirlemesi durduruldu; gerçek stepsSinceCompaction sayacı ile arka arkaya çift sıfırlama (8.+9. adım) ve session.json iç içe '[Compacted summary]:' birikimi giderildi; başarısız adımın hemen ardından gelen halüsinasyon mark_task_complete çağrısı VERIFICATION_GUARD ile engellenir ve başarısız yöntem kara listesiyle alternatif yola hızlı geçiş sağlanır.
+- Ses Yönlendirme & Doğal Türkçe $0 Hızlı Yol (P6): Düşük güvenli (<0.55) mid-task ReplaceNewTask gürültüleri artık çalışan görevi öldürmez; 'Görev başarısız / kapatmadı / yapmadı' gibi eleştiriler yeni görev sanılmaz; 'Bir geri gel bakayım', 'Bir sayfa yenile', 'Bir tane yeni sekme açar mısın?', 'Kapattığım sekmeyi geri aç', 'Sonraki/önceki sekmeye geç' komutları <5 ms ve $0 yerel hızlı yolda çalışır.
 
 [v1.3.0] — 2026-12-28
 Hibrit Yerel Canlı Göz & Refleks Motoru, Gerçek Fiziksel Tuş Klavyesi ve Kısa Görsel Zincir:

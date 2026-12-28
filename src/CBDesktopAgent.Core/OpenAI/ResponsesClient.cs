@@ -577,15 +577,20 @@ public sealed class ResponsesClient
                         }
                         NormalizeActionFields(a);
                         // UIA and keyboard actions must never inherit incidental visual coordinates.
-                        if (a.Type is not ("click" or "double_click" or "right_click" or "move" or "drag" or "scroll" or
+                        if (a.Type is not ("click" or "double_click" or "right_click" or "middle_click" or "move" or "drag" or "scroll" or
                             "continuous_scroll" or "window_move" or "window_resize" or "watch_and_click_change"))
                             a.X = a.Y = null;
                         if (string.IsNullOrWhiteSpace(a.TargetAutomationId)) a.TargetAutomationId = null;
                         if (string.IsNullOrWhiteSpace(a.TargetControlType)) a.TargetControlType = null;
                         if (string.IsNullOrWhiteSpace(a.TargetName)) a.TargetName = null;
                         a.CallId = callId;
-                        a.SourceImageWidth = screenshot?.Width;
-                        a.SourceImageHeight = screenshot?.Height;
+                        // CRITICAL: Never stamp composite temporal storyboard dimensions (e.g. 778x252) onto actions!
+                        // Storyboard click=(x,y) coords are ALREADY in full-screen 1:1 space (currentSnap).
+                        if (screenshot != null && !screenshot.IsTemporalStoryboard)
+                        {
+                            a.SourceImageWidth = screenshot.Width;
+                            a.SourceImageHeight = screenshot.Height;
+                        }
 
                         // If model put a sequence of non-modifier keys into one hotkey (e.g. ["LEFT","UP","LEFT","UP","LEFT","UP"] in Turbo game mode),
                         // expand cleanly into sequential single-key actions instead of failing ValidAction!
@@ -638,6 +643,12 @@ public sealed class ResponsesClient
                 int maxF = ReadRoundedNullableInt(args["max_frames"]) ?? 6;
                 int? cfx = ReadRoundedNullableInt(args["click_first_x"]);
                 int? cfy = ReadRoundedNullableInt(args["click_first_y"]);
+                // Never treat placeholder 0 or negative coordinates as an intentional click_first target!
+                if (!cfx.HasValue || !cfy.HasValue || cfx.Value <= 0 || cfy.Value <= 0)
+                {
+                    cfx = null;
+                    cfy = null;
+                }
                 temporalReq = (x, y, w, h, dur, maxF, cfx, cfy);
             }
             else if (fnName == "escalate_to_terra")
@@ -715,6 +726,8 @@ public sealed class ResponsesClient
     private static DesktopAction? MapNativeComputerAction(JsonNode act, ScreenSnapshot? screenshot, string? callId)
     {
         string type = act["type"]?.GetValue<string>() ?? string.Empty;
+        int? srcW = (screenshot != null && !screenshot.IsTemporalStoryboard) ? screenshot.Width : null;
+        int? srcH = (screenshot != null && !screenshot.IsTemporalStoryboard) ? screenshot.Height : null;
         return type switch
         {
             "click" => new DesktopAction
@@ -722,8 +735,8 @@ public sealed class ResponsesClient
                 Type = act["button"]?.GetValue<string>() == "right" ? "right_click" : "click",
                 X = ReadRoundedNullableInt(act["x"]),
                 Y = ReadRoundedNullableInt(act["y"]),
-                SourceImageWidth = screenshot?.Width,
-                SourceImageHeight = screenshot?.Height,
+                SourceImageWidth = srcW,
+                SourceImageHeight = srcH,
                 CallId = callId
             },
             "double_click" => new DesktopAction
@@ -731,8 +744,8 @@ public sealed class ResponsesClient
                 Type = "double_click",
                 X = ReadRoundedNullableInt(act["x"]),
                 Y = ReadRoundedNullableInt(act["y"]),
-                SourceImageWidth = screenshot?.Width,
-                SourceImageHeight = screenshot?.Height,
+                SourceImageWidth = srcW,
+                SourceImageHeight = srcH,
                 CallId = callId
             },
             "move" => new DesktopAction
@@ -740,8 +753,8 @@ public sealed class ResponsesClient
                 Type = "move",
                 X = ReadRoundedNullableInt(act["x"]),
                 Y = ReadRoundedNullableInt(act["y"]),
-                SourceImageWidth = screenshot?.Width,
-                SourceImageHeight = screenshot?.Height,
+                SourceImageWidth = srcW,
+                SourceImageHeight = srcH,
                 CallId = callId
             },
             "scroll" => new DesktopAction
@@ -751,8 +764,8 @@ public sealed class ResponsesClient
                 Y = ReadRoundedNullableInt(act["y"]),
                 DeltaX = ReadRoundedNullableInt(act["scroll_x"]) ?? 0,
                 DeltaY = ReadRoundedNullableInt(act["scroll_y"]) ?? 300,
-                SourceImageWidth = screenshot?.Width,
-                SourceImageHeight = screenshot?.Height,
+                SourceImageWidth = srcW,
+                SourceImageHeight = srcH,
                 CallId = callId
             },
             "type" => new DesktopAction { Type = "type_text", Text = act["text"]?.GetValue<string>(), CallId = callId },
@@ -808,6 +821,13 @@ public sealed class ResponsesClient
         if (a.Type == "list_directory" && string.IsNullOrWhiteSpace(a.AppOrPath))
             a.AppOrPath = "desktop";
 
+        // Never treat (0,0) or non-positive click_first coordinates as an intentional trigger click
+        if (!a.ClickFirstX.HasValue || !a.ClickFirstY.HasValue || a.ClickFirstX.Value <= 0 || a.ClickFirstY.Value <= 0)
+        {
+            a.ClickFirstX = null;
+            a.ClickFirstY = null;
+        }
+
         // Normalize set_volume from text ("50%") if delta_y omitted
         if (a.Type == "set_volume" && !a.DeltaY.HasValue && !string.IsNullOrWhiteSpace(a.Text))
         {
@@ -819,11 +839,12 @@ public sealed class ResponsesClient
 
     internal static bool ValidAction(DesktopAction a) => a.Type switch
     {
-        "click" or "double_click" or "right_click" or "move" => a.X >= 0 && a.Y >= 0,
+        "click" or "double_click" or "right_click" or "middle_click" or "move" => a.X >= 0 && a.Y >= 0,
         "drag" => a.X >= 0 && a.Y >= 0 && a.EndX >= 0 && a.EndY >= 0,
         "ui_invoke" or "ui_set_value" => (!string.IsNullOrWhiteSpace(a.TargetName) ||
             !string.IsNullOrWhiteSpace(a.TargetAutomationId)) && (a.Type != "ui_set_value" || a.Text != null),
         "focus_window" or "close_all_windows" => !string.IsNullOrWhiteSpace(a.TargetName),
+        "browser_tabs" => true,
         "type_text" => !string.IsNullOrEmpty(a.Text),
         "hotkey" => a.Keys is { Count: > 0 and <= 5 } && a.Keys.All(k => Automation.NativeInputEngine.TryMapVirtualKey(k, out _)),
         "open_app" => !string.IsNullOrWhiteSpace(a.AppOrPath),
@@ -877,11 +898,11 @@ public sealed class ResponsesClient
                                 {
                                     ["type"] = "string",
                                     ["enum"] = new JsonArray(
-                                        "ui_invoke", "ui_set_value", "click", "double_click", "right_click",
+                                        "ui_invoke", "ui_set_value", "click", "double_click", "right_click", "middle_click",
                                         "move", "drag", "scroll", "continuous_scroll", "type_text", "hotkey", "select_all",
                                         "copy", "paste", "delete_selection", "open_app", "copy_latest_download",
                                         "list_directory", "read_text_file", "write_text_file", "read_clipboard",
-                                        "focus_window", "maximize_window", "window_move", "window_resize",
+                                        "focus_window", "browser_tabs", "maximize_window", "window_move", "window_resize",
                                         "close_window", "close_all_windows", "wait", "wait_for_screen_change",
                                         "watch_and_click_change", "volume_up", "volume_down", "volume_mute", "set_volume")
                                 },
@@ -904,8 +925,13 @@ public sealed class ResponsesClient
                                 ["target_automation_id"] = new JsonObject { ["type"] = "string" },
                                 ["app_or_path"] = new JsonObject { ["type"] = "string", ["description"] = "App name/path, URL, or user-profile file/folder path (supports Desktop\\..., Documents\\..., Downloads\\..., %USERPROFILE%)." },
                                 ["arguments"] = new JsonObject { ["type"] = "string" },
-                                ["mode"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("create", "overwrite", "append", "replace", "keystrokes", "auto", "centroid", "fixed"), ["description"] = "write_text_file: create/overwrite/append/replace; type_text: keystrokes (physical keys, bypasses paste blocks) or auto; watch_and_click_change: centroid (new target center) or fixed (ROI center)." },
-                                ["repeat_count"] = new JsonObject { ["type"] = "integer", ["description"] = "For watch_and_click_change: max visual-change clicks to execute locally at ~50-180ms ($0 cost, 1..35)." },
+                                ["mode"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("create", "overwrite", "append", "replace", "keystrokes", "auto", "centroid", "fixed", "list", "switch", "close_matching", "keep_only"), ["description"] = "write_text_file: create/overwrite/append/replace; type_text: keystrokes/auto; watch_and_click_change: centroid (new target center) or fixed (ROI center); browser_tabs: list/switch/close_matching/keep_only." },
+                                ["repeat_count"] = new JsonObject { ["type"] = "integer", ["description"] = "For watch_and_click_change: max visual-change clicks to execute locally at ~40-120ms ($0 cost, 1..35)." },
+                                ["click_first_x"] = new JsonObject { ["type"] = "integer", ["description"] = "Optional screenshot X (>0) to click INSIDE watch_and_click_change immediately before watching (e.g. Aim Trainer Target #1 or Reaction Time Start). OMIT completely if not needed; NEVER pass 0." },
+                                ["click_first_y"] = new JsonObject { ["type"] = "integer", ["description"] = "Optional screenshot Y (>0) to click INSIDE watch_and_click_change immediately before watching. OMIT completely if not needed; NEVER pass 0." },
+                                ["wait_transitions"] = new JsonObject { ["type"] = "integer", ["description"] = "For watch_and_click_change mode='fixed': number of color/state transitions to wait for after click_first (default 1; Reaction Time blue->red settles automatically before watching red->green)." },
+                                ["keep_tabs"] = new JsonObject { ["type"] = "array", ["items"] = new JsonObject { ["type"] = "string" }, ["description"] = "For browser_tabs mode='keep_only': list of tab title keywords to KEEP (e.g. ['Daha 17', 'Kanal D']); surgically closes all other tabs ONLY after verifying every keep target exists!" },
+                                ["target_tabs"] = new JsonObject { ["type"] = "array", ["items"] = new JsonObject { ["type"] = "string" }, ["description"] = "For browser_tabs mode='close_matching': list of tab title keywords to close." },
                                 ["find_text"] = new JsonObject { ["type"] = "string", ["description"] = "Exact substring to replace when write_text_file mode='replace'." },
                                 ["start_line"] = new JsonObject { ["type"] = "integer", ["description"] = "1-based start line for read_text_file." },
                                 ["max_lines"] = new JsonObject { ["type"] = "integer", ["description"] = "Max lines to read for read_text_file (default 140)." },
@@ -957,8 +983,8 @@ public sealed class ResponsesClient
                     ["height"] = new JsonObject { ["type"] = "integer", ["description"] = "ROI height in screenshot coordinates." },
                     ["duration_ms"] = new JsonObject { ["type"] = "integer", ["description"] = "Watch duration in ms (600..8000, default 3500)." },
                     ["max_frames"] = new JsonObject { ["type"] = "integer", ["description"] = "Max distinct flash/change key frames to record (2..9, default 6)." },
-                    ["click_first_x"] = new JsonObject { ["type"] = "integer", ["description"] = "Optional screenshot X to click immediately before starting recording (e.g. Start button)." },
-                    ["click_first_y"] = new JsonObject { ["type"] = "integer", ["description"] = "Optional screenshot Y to click immediately before starting recording." }
+                    ["click_first_x"] = new JsonObject { ["type"] = "integer", ["description"] = "Optional screenshot X (>0) to click immediately before starting recording (e.g. Start button). OMIT completely if no pre-click is needed — NEVER pass 0." },
+                    ["click_first_y"] = new JsonObject { ["type"] = "integer", ["description"] = "Optional screenshot Y (>0) to click immediately before starting recording. OMIT completely if no pre-click is needed — NEVER pass 0." }
                 },
                 ["required"] = new JsonArray("x", "y", "width", "height")
             }

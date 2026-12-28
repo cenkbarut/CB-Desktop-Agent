@@ -17,6 +17,7 @@ public sealed class NativeInputEngine
     private readonly HashSet<ushort> _pressedVirtualKeys = new();
     private bool _leftButtonDown;
     private bool _rightButtonDown;
+    private bool _middleButtonDown;
     private readonly object _stateLock = new();
 
     public (int X, int Y) MapImageToScreen(int imageX, int imageY, ScreenSnapshot? snapshot, int? explicitImgW = null, int? explicitImgH = null, bool clampToBounds = false, int edgeTolerancePx = 0)
@@ -108,13 +109,13 @@ public sealed class NativeInputEngine
         }
     }
 
-    public async Task ClickAsync(int x, int y, MouseSpeedMode speed, bool rightClick = false, bool doubleClick = false, CancellationToken ct = default, IntPtr expectedWindow = default, bool turbo = false)
+    public async Task ClickAsync(int x, int y, MouseSpeedMode speed, bool rightClick = false, bool doubleClick = false, CancellationToken ct = default, IntPtr expectedWindow = default, bool turbo = false, bool middleClick = false)
     {
         await MoveMouseAsync(x, y, speed, ct, turbo).ConfigureAwait(false);
         await Task.Delay(turbo ? 1 : 2, ct).ConfigureAwait(false);
 
-        uint downFlag = rightClick ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_LEFTDOWN;
-        uint upFlag = rightClick ? MOUSEEVENTF_RIGHTUP : MOUSEEVENTF_LEFTUP;
+        uint downFlag = middleClick ? MOUSEEVENTF_MIDDLEDOWN : (rightClick ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_LEFTDOWN);
+        uint upFlag = middleClick ? MOUSEEVENTF_MIDDLEUP : (rightClick ? MOUSEEVENTF_RIGHTUP : MOUSEEVENTF_LEFTUP);
 
         int clicks = doubleClick ? 2 : 1;
         for (int c = 0; c < clicks; c++)
@@ -124,14 +125,18 @@ public sealed class NativeInputEngine
                 throw new InvalidOperationException("Window changed or click target obscured.");
             lock (_stateLock)
             {
-                if (rightClick) _rightButtonDown = true; else _leftButtonDown = true;
+                if (middleClick) _middleButtonDown = true;
+                else if (rightClick) _rightButtonDown = true;
+                else _leftButtonDown = true;
             }
             SendMouseFlags(downFlag);
             await Task.Delay(turbo ? 3 : 6, ct).ConfigureAwait(false);
             SendMouseFlags(upFlag);
             lock (_stateLock)
             {
-                if (rightClick) _rightButtonDown = false; else _leftButtonDown = false;
+                if (middleClick) _middleButtonDown = false;
+                else if (rightClick) _rightButtonDown = false;
+                else _leftButtonDown = false;
             }
             if (c + 1 < clicks)
                 await Task.Delay(turbo ? 18 : 32, ct).ConfigureAwait(false);
@@ -449,15 +454,17 @@ public sealed class NativeInputEngine
     public void ReleaseAllKeysAndButtons()
     {
         ushort[] keysToRelease;
-        bool relLeft, relRight;
+        bool relLeft, relRight, relMiddle;
         lock (_stateLock)
         {
             keysToRelease = _pressedVirtualKeys.ToArray();
             _pressedVirtualKeys.Clear();
             relLeft = _leftButtonDown;
             relRight = _rightButtonDown;
+            relMiddle = _middleButtonDown;
             _leftButtonDown = false;
             _rightButtonDown = false;
+            _middleButtonDown = false;
         }
 
         foreach (var vk in keysToRelease)
@@ -472,6 +479,7 @@ public sealed class NativeInputEngine
 
         try { if (relLeft) SendMouseFlags(MOUSEEVENTF_LEFTUP); } catch (System.ComponentModel.Win32Exception) { }
         try { if (relRight) SendMouseFlags(MOUSEEVENTF_RIGHTUP); } catch (System.ComponentModel.Win32Exception) { }
+        try { if (relMiddle) SendMouseFlags(MOUSEEVENTF_MIDDLEUP); } catch (System.ComponentModel.Win32Exception) { }
     }
 
     internal static bool IsTargetPoint(IntPtr expected, int x, int y)
@@ -645,6 +653,8 @@ public sealed class NativeInputEngine
     private const uint MOUSEEVENTF_LEFTUP = 0x0004;
     private const uint MOUSEEVENTF_RIGHTDOWN = 0x0008;
     private const uint MOUSEEVENTF_RIGHTUP = 0x0010;
+    private const uint MOUSEEVENTF_MIDDLEDOWN = 0x0020;
+    private const uint MOUSEEVENTF_MIDDLEUP = 0x0040;
     private const uint MOUSEEVENTF_WHEEL = 0x0800;
     private const uint MOUSEEVENTF_HWHEEL = 0x01000;
     private const uint MOUSEEVENTF_VIRTUALDESK = 0x4000;

@@ -211,14 +211,55 @@ public sealed class MemoryStore : IDisposable
         return list;
     }
 
+    internal static bool IsLegacyPixelRecipe(MemoryEntry entry)
+    {
+        if (entry == null) return false;
+        if (!string.Equals(entry.Category, "recipe", StringComparison.OrdinalIgnoreCase))
+            return false;
+        return string.Equals(entry.Source, "agent_verified", StringComparison.OrdinalIgnoreCase) ||
+               (entry.Content?.StartsWith("Verified workflow (re-verify UI before replay):", StringComparison.OrdinalIgnoreCase) ?? false);
+    }
+
+    internal static List<string> CompactSessionTurns(IReadOnlyList<string> turns)
+    {
+        var result = turns.ToList();
+        if (result.Count <= 20) return result;
+
+        var oldest = result.Take(8)
+            .Select(t => StripCompactedPrefix(t))
+            .Where(t => !string.IsNullOrWhiteSpace(t))
+            .ToList();
+        result.RemoveRange(0, 8);
+
+        var joined = string.Join(" | ", oldest);
+        // Keep the freshest tail of the compacted window so old chatter never crowds out recent turns
+        if (joined.Length > 360)
+            joined = "…" + joined[^359..];
+        if (!string.IsNullOrWhiteSpace(joined))
+            result.Insert(0, $"[Compacted summary]: {joined}");
+        return result;
+    }
+
+    private static string StripCompactedPrefix(string turn)
+    {
+        var s = (turn ?? string.Empty).Trim();
+        const string prefix = "[Compacted summary]:";
+        while (s.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            s = s[prefix.Length..].TrimStart();
+        return s;
+    }
+
     /// <summary>
     /// Fast FTS5 + keyword retrieval that selects ONLY relevant memories for the current query.
-    /// Keeps prompt token overhead minimal and cache-friendly.
+    /// Filters out legacy coordinate-hardcoded auto-saved recipes so stale pixel clicks NEVER poison new runs!
     /// </summary>
     public List<MemoryEntry> SearchRelevant(string query, int maxResults = 6)
     {
         if (string.IsNullOrWhiteSpace(query))
-            return GetAllMemories(Math.Min(maxResults, 4));
+            return GetAllMemories(Math.Min(maxResults * 3, 24))
+                .Where(m => !IsLegacyPixelRecipe(m))
+                .Take(Math.Min(maxResults, 4))
+                .ToList();
 
         var tokens = query
             .Split(new[] { ' ', '\t', '\r', '\n', ',', '.', '?', '!', ':', ';', '/', '\\', '"', '\'' }, StringSplitOptions.RemoveEmptyEntries)
@@ -234,6 +275,7 @@ public sealed class MemoryStore : IDisposable
 
         string ftsQuery = string.Join(" OR ", tokens.Select(t => $"\"{t}\"*"));
         var list = new List<MemoryEntry>();
+        int fetchCap = Math.Max(maxResults * 4, 24);
 
         lock (_lock)
         {
@@ -246,13 +288,22 @@ public sealed class MemoryStore : IDisposable
                     FROM memories m
                     JOIN memories_fts f ON m.id = f.rowid
                     WHERE memories_fts MATCH $q
+                      AND NOT (m.category = 'recipe' AND m.source = 'agent_verified')
                     ORDER BY m.importance DESC, m.updated_at DESC
                     LIMIT $lim
                     """;
                 cmd.Parameters.AddWithValue("$q", ftsQuery);
-                cmd.Parameters.AddWithValue("$lim", maxResults);
+                cmd.Parameters.AddWithValue("$lim", fetchCap);
                 using var r = cmd.ExecuteReader();
-                while (r.Read()) list.Add(ReadEntry(r));
+                while (r.Read())
+                {
+                    var entry = ReadEntry(r);
+                    if (!IsLegacyPixelRecipe(entry))
+                    {
+                        list.Add(entry);
+                        if (list.Count >= maxResults) break;
+                    }
+                }
             }
             catch
             {
@@ -262,14 +313,23 @@ public sealed class MemoryStore : IDisposable
                 cmd.CommandText = """
                     SELECT id, category, topic, keywords, content, source, importance, created_at, updated_at
                     FROM memories
-                    WHERE topic LIKE $p OR keywords LIKE $p OR content LIKE $p
+                    WHERE (topic LIKE $p OR keywords LIKE $p OR content LIKE $p)
+                      AND NOT (category = 'recipe' AND source = 'agent_verified')
                     ORDER BY importance DESC, updated_at DESC
                     LIMIT $lim
                     """;
                 cmd.Parameters.AddWithValue("$p", $"%{tokens[0]}%");
-                cmd.Parameters.AddWithValue("$lim", maxResults);
+                cmd.Parameters.AddWithValue("$lim", fetchCap);
                 using var r = cmd.ExecuteReader();
-                while (r.Read()) list.Add(ReadEntry(r));
+                while (r.Read())
+                {
+                    var entry = ReadEntry(r);
+                    if (!IsLegacyPixelRecipe(entry))
+                    {
+                        list.Add(entry);
+                        if (list.Count >= maxResults) break;
+                    }
+                }
             }
         }
         return list;
@@ -302,10 +362,12 @@ public sealed class MemoryStore : IDisposable
         var lower = (userQuery ?? string.Empty).ToLowerInvariant();
         bool asksAboutMemory = lower.Contains("hafıza") || lower.Contains("hatırl") || lower.Contains("memory") || lower.Contains("unut") || lower.Contains("ne biliyorsun");
 
-        var hits = asksAboutMemory ? GetAllMemories(10) : SearchRelevant(userQuery ?? string.Empty, 5);
+        var hits = asksAboutMemory
+            ? GetAllMemories(30).Where(m => !IsLegacyPixelRecipe(m)).Take(10).ToList()
+            : SearchRelevant(userQuery ?? string.Empty, 5);
         // Always fall back to top high-importance profile/preference memories if FTS had 0 exact keyword hits
         if (hits.Count == 0)
-            hits = GetAllMemories(12).Where(m => m.Category is "profile" or "preference").Take(4).ToList();
+            hits = GetAllMemories(30).Where(m => !IsLegacyPixelRecipe(m) && m.Category is "profile" or "preference").Take(4).ToList();
 
         var sb = new StringBuilder();
         foreach (var m in hits)
@@ -356,12 +418,12 @@ public sealed class MemoryStore : IDisposable
         lock (_lock)
         {
             _currentSessionTurns.Add($"{role}: {safe}");
-            // Context compaction: bound session history while preserving rich recent context
+            // Single-layer context compaction: never recursively nest "[Compacted summary]:" prefixes!
             if (_currentSessionTurns.Count > 20)
             {
-                var compacted = string.Join(" | ", _currentSessionTurns.Take(8));
-                _currentSessionTurns.RemoveRange(0, 8);
-                _currentSessionTurns.Insert(0, $"[Compacted summary]: {(compacted.Length > 400 ? compacted[..400] : compacted)}");
+                var compacted = CompactSessionTurns(_currentSessionTurns);
+                _currentSessionTurns.Clear();
+                _currentSessionTurns.AddRange(compacted);
             }
             try
             {

@@ -66,8 +66,17 @@ public sealed class LocalFastPathExecutor
         var cmd = userCommand.Trim();
         var lower = Regex.Replace(cmd.Replace('’', '\'').ToLowerInvariant().TrimEnd('.', '!', '?'), @"\s+", " ");
         lower = Regex.Replace(lower, @"^(?:lütfen |please )| (?:lütfen|please)$", "");
-        lower = Regex.Replace(lower, @"\baç(?:ar mısın|abilir misin|ıyor musun|sana)$", "aç");
-        if (lower.IndexOfAny([',', ';']) >= 0 || Regex.IsMatch(lower, @"\b(ama|fakat|yerine|değil|mu|mı|mi|mü|but|instead)\b"))
+        // Strip natural Turkish politeness suffixes ONLY on unambiguous imperative action verbs
+        // (real yes/no questions like "açık mı", "kapalı mı", "var mı" are untouched and still blocked below!)
+        lower = Regex.Replace(lower, @"\b(aç)(?:ar\s*mısın|abilir\s*misin|ıyor\s*musun|sana)\b", "$1");
+        lower = Regex.Replace(lower, @"\b(kapat)(?:ır\s*mısın|abilir\s*misin|sana)\b", "$1");
+        lower = Regex.Replace(lower, @"\b(gel)(?:ir\s*misin|ebilir\s*misin|sene)\b", "$1");
+        lower = Regex.Replace(lower, @"\b(dön)(?:er\s*misin|ebilir\s*misin|sene)\b", "$1");
+        lower = Regex.Replace(lower, @"\b(git|gid)(?:er\s*misin|ebilir\s*misin|sene)\b", "git");
+        lower = Regex.Replace(lower, @"\b(yenile)(?:r\s*misin|yebilir\s*misin|sene)\b", "$1");
+        lower = Regex.Replace(lower, @"\b(geç)(?:er\s*misin|ebilir\s*misin|sene)\b", "$1");
+        lower = Regex.Replace(lower, @"\s+(?:bakayım|bakalım|kanka|abi)$", "").Trim();
+        if (lower.IndexOfAny([',', ';']) >= 0 || Regex.IsMatch(lower, @"\b(ama|fakat|yerine|değil|hariç|dışında|mu|mı|mi|mü|but|instead|except)\b"))
             return new(false, "", new());
 
         // Reject multi-step commands ("ve", "sonra", "and", "then") from fast-path so Luna/Terra handles full plan
@@ -175,14 +184,26 @@ public sealed class LocalFastPathExecutor
             return new LocalFastMatch(true, "Tümü seçiliyor (Ctrl+A).", new() { new DesktopAction { Type = "select_all" } });
         if (lower is "geri al" or "undo")
             return new LocalFastMatch(true, "Geri alınıyor (Ctrl+Z).", new() { new DesktopAction { Type = "hotkey", Keys = new() { "Ctrl", "Z" } } });
-        if (lower is "geri gel" or "geri dön" or "geri git" or "önceki sayfaya dön" or "önceki sayfaya git" or "go back")
+
+        // Normalize natural Turkish casual fillers ("bir / bi / bir tane / hadi") for instant $0 browser navigation shortcuts
+        var navNorm = Regex.Replace(lower, @"^(?:(?:hadi|şimdi)\s+)?(?:bir\s+tane|bi\s+tane|bir|bi)\s+", "").Trim();
+        navNorm = Regex.Replace(navNorm, @"\b(?:sayfayı|sayfa)\s+(?:bir|bi)\s+yenile$", "sayfayı yenile");
+        navNorm = Regex.Replace(navNorm, @"\b(?:bir|bi)\s+(geri|ileri|yenile)\b", "$1").Trim();
+
+        if (navNorm is "geri gel" or "geri dön" or "geri git" or "önceki sayfaya dön" or "önceki sayfaya git" or "go back")
             return new LocalFastMatch(true, "Önceki sayfaya dönülüyor (Alt+Left).", new() { new DesktopAction { Type = "hotkey", Keys = new() { "Alt", "Left" }, Description = "Önceki sayfaya dönülüyor" } });
-        if (lower is "ileri git" or "sonraki sayfaya git" or "go forward")
+        if (navNorm is "ileri git" or "sonraki sayfaya git" or "go forward")
             return new LocalFastMatch(true, "Sonraki sayfaya gidiliyor (Alt+Right).", new() { new DesktopAction { Type = "hotkey", Keys = new() { "Alt", "Right" }, Description = "Sonraki sayfaya gidiliyor" } });
-        if (lower is "sayfayı yenile" or "yenile" or "refresh" or "refresh page" or "reload page")
+        if (navNorm is "sayfayı yenile" or "sayfa yenile" or "yenile" or "refresh" or "refresh page" or "reload page")
             return new LocalFastMatch(true, "Sayfa yenileniyor (F5).", new() { new DesktopAction { Type = "hotkey", Keys = new() { "F5" }, Description = "Sayfa yenileniyor" } });
-        if (lower is "yeni sekme aç" or "yeni sekme" or "new tab" or "open new tab")
+        if (navNorm is "yeni sekme aç" or "yeni sekme" or "new tab" or "open new tab")
             return new LocalFastMatch(true, "Yeni sekme açılıyor (Ctrl+T).", new() { new DesktopAction { Type = "hotkey", Keys = new() { "Ctrl", "T" }, Description = "Yeni sekme açılıyor" } });
+        if (navNorm is "kapattığım sekmeyi geri aç" or "son kapatılan sekmeyi aç" or "kapatılan sekmeyi geri aç" or "kapatılan sekmeyi aç" or "yanlışlıkla kapattığım sekmeyi geri aç" or "sekmeyi geri aç" or "reopen closed tab")
+            return new LocalFastMatch(true, "Son kapatılan sekme geri açılıyor (Ctrl+Shift+T).", new() { new DesktopAction { Type = "hotkey", Keys = new() { "Ctrl", "Shift", "T" }, Description = "Kapatılan sekme geri açılıyor" } });
+        if (navNorm is "sonraki sekmeye geç" or "sonraki sekme" or "next tab")
+            return new LocalFastMatch(true, "Sonraki sekmeye geçiliyor (Ctrl+Tab).", new() { new DesktopAction { Type = "hotkey", Keys = new() { "Ctrl", "Tab" }, Description = "Sonraki sekmeye geçiliyor" } });
+        if (navNorm is "önceki sekmeye geç" or "önceki sekme" or "previous tab")
+            return new LocalFastMatch(true, "Önceki sekmeye geçiliyor (Ctrl+Shift+Tab).", new() { new DesktopAction { Type = "hotkey", Keys = new() { "Ctrl", "Shift", "Tab" }, Description = "Önceki sekmeye geçiliyor" } });
         if (lower is "pencereyi sola yasla" or "sola yasla" or "snap left")
             return new LocalFastMatch(true, "Pencere sola yaslanıyor (Win+Left).", new() { new DesktopAction { Type = "hotkey", Keys = new() { "Win", "Left" }, Description = "Pencere sola yaslanıyor" } });
         if (lower is "pencereyi sağa yasla" or "sağa yasla" or "snap right")

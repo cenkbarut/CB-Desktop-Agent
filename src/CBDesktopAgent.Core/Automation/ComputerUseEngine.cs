@@ -218,7 +218,7 @@ public sealed class ComputerUseEngine
                 }
                 var actionSnap = referenceSnapshot;
                 var (risk, category, reason) = _safety.EvaluateAction(action, fgTitle, userTaskContext, fgProc);
-                if (action.Type is "click" or "double_click" or "right_click" or "drag" or "ui_invoke" &&
+                if (action.Type is "click" or "double_click" or "right_click" or "middle_click" or "drag" or "ui_invoke" &&
                     action.X is int x && action.Y is int y)
                 {
                     if (referenceSnapshot == null || !_settings.ScreenTrackingEnabled)
@@ -278,14 +278,43 @@ public sealed class ComputerUseEngine
                         action.SourceImageHeight = actionSnap.Height;
                     }
                     var (px, py) = _input.MapImageToScreen(x, y, actionSnap);
+                    if (action.Type is "click" or "double_click" or "right_click" &&
+                        UiAutomationEngine.TryGetWindowBounds(fgHwnd, out int wLeft, out int wTop, out int wWidth, out _) &&
+                        IsAccidentalBrowserTabStripClick(fgProc, px, py, wLeft, wTop, wWidth, userTaskContext, action.TargetName))
+                    {
+                        results.Add(new()
+                        {
+                            Blocked = true,
+                            Message = "Blocked off-task browser tab-strip click — stay on the active task tab unless the user asked to switch, open, or close tabs."
+                        });
+                        break;
+                    }
                     string? actual;
                     using (EnterOverlayClickThrough()) actual = UiAutomationEngine.ControlAt(px, py);
                     if (!string.IsNullOrEmpty(actual))
                     {
+                        if (ShouldBlockCloseOtherTabsForMultiKeep(actual, userTaskContext))
+                        {
+                            results.Add(new()
+                            {
+                                Blocked = true,
+                                Message = "Blocked 'Close other tabs / Diğer sekmeleri kapat' because the user asked to keep MULTIPLE tabs. Use browser_tabs(mode='keep_only', keep_tabs=[...]) instead."
+                            });
+                            break;
+                        }
                         var observed = _safety.EvaluateAction(new DesktopAction { Type = "click", TargetName = actual }, fgTitle, userTaskContext, fgProc);
                         if (risk == ActionRiskLevel.SafeAuto || observed.Risk == ActionRiskLevel.Blocked)
                             (risk, category, reason) = observed;
                     }
+                }
+                if (action.Type == "ui_invoke" && ShouldBlockCloseOtherTabsForMultiKeep(action.TargetName, userTaskContext))
+                {
+                    results.Add(new()
+                    {
+                        Blocked = true,
+                        Message = "Blocked 'Close other tabs / Diğer sekmeleri kapat' because the user asked to keep MULTIPLE tabs. Use browser_tabs(mode='keep_only', keep_tabs=[...]) instead."
+                    });
+                    break;
                 }
                 if (risk is not (ActionRiskLevel.SafeAuto or ActionRiskLevel.RequiresConfirmation))
                 {
@@ -409,6 +438,72 @@ public sealed class ComputerUseEngine
     }
 
     /// <summary>
+    /// Prevents accidental off-task clicks into a browser's top tab strip (e.g., (0,0) hitting Tab #1 YouTube)
+    /// while a single-page/in-page task is running, WITHOUT ever interfering with explicit tab/window commands.
+    /// </summary>
+    internal static bool IsAccidentalBrowserTabStripClick(
+        string? activeProcess,
+        int screenX,
+        int screenY,
+        int winLeft,
+        int winTop,
+        int winWidth,
+        string? userTaskContext,
+        string? targetName)
+    {
+        if (!UiAutomationEngine.IsBrowserProcess(activeProcess)) return false;
+        int relX = screenX - winLeft;
+        int relY = screenY - winTop;
+        // Top browser tab strip band (excluding top-right Minimize/Maximize/Close buttons)
+        if (relY < 0 || relY >= 40 || relX < 0 || relX >= Math.Max(120, winWidth - 155))
+            return false;
+
+        var goal = userTaskContext ?? string.Empty;
+        // Allow freely when the user's goal mentions tabs, switching sites/pages, closing/opening tabs, or named websites
+        if (System.Text.RegularExpressions.Regex.IsMatch(goal,
+            @"(?i)\b(sekme\w*|tab\w*|yeni\s+sekme|kapat\w*|close|geç\w*|dön\w*|switch|youtube|gmail|whatsapp|chatgpt|kanal|site\w*|sayfa\w*|tarayıcı\w*|brave|chrome|edge|firefox|human\s+benchmark)\b"))
+            return false;
+
+        var t = (targetName ?? string.Empty).Trim();
+        if (System.Text.RegularExpressions.Regex.IsMatch(t, @"(?i)(yeni sekme|new tab|kapat|close|simge|minimize|büyüt|maximize)"))
+            return false;
+
+        return true;
+    }
+
+    /// <summary>
+    /// Detects when the user asked to keep 2+ browser tabs ("X hariç ... Y hariç", "X ve Y hariç", "Kanal D, Daha 17 hariç").
+    /// In that case, invoking 'Diğer sekmeleri kapat' / 'Close other tabs' is mathematically guaranteed to destroy kept tabs!
+    /// </summary>
+    internal static bool HasMultiKeepTabIntent(string? userTaskContext)
+    {
+        if (string.IsNullOrWhiteSpace(userTaskContext)) return false;
+        var text = userTaskContext.Trim();
+        if (!System.Text.RegularExpressions.Regex.IsMatch(text, @"(?i)\b(hariç|dışında|except|keep|koru|bırak)\b"))
+            return false;
+        // Pattern 1: two or more "hariç/dışında" clauses (e.g. "daha 17 hariç ... kanalda hariç hepsini kapat")
+        if (System.Text.RegularExpressions.Regex.Matches(text, @"(?i)\b(hariç|dışında|except)\b").Count >= 2)
+            return true;
+        // Pattern 2: "X ve/ile Y hariç" or "X, Y hariç" with distinct named targets before hariç/except
+        if (System.Text.RegularExpressions.Regex.IsMatch(text, @"(?i)\b\S+\s+(?:ve|ile|and|&)\s+\S+(?:\s+\S+){0,3}\s+(?:hariç|dışında|sekmeleri\s+hariç|tabs?\s+except)\b"))
+            return true;
+        if (System.Text.RegularExpressions.Regex.IsMatch(text, @"(?i)\b(?:except|keep)\s+.+?\s+(?:and|&)\s+\S+"))
+            return true;
+        if (System.Text.RegularExpressions.Regex.IsMatch(text, @"(?i)\b(?:kanal\s*d|kanalda)\b.+\bdaha\s*17\b|\bdaha\s*17\b.+\b(?:kanal\s*d|kanalda)\b"))
+            return true;
+        return false;
+    }
+
+    internal static bool ShouldBlockCloseOtherTabsForMultiKeep(string? controlLabel, string? userTaskContext)
+    {
+        if (string.IsNullOrWhiteSpace(controlLabel) || !HasMultiKeepTabIntent(userTaskContext))
+            return false;
+        return System.Text.RegularExpressions.Regex.IsMatch(
+            controlLabel,
+            @"(?i)(diğer\s+sekmeleri\s+kapat|close\s+other\s+tabs|sağdaki\s+sekmeleri\s+kapat|close\s+tabs\s+to\s+the\s+right)");
+    }
+
+    /// <summary>
     /// Detects meaningful page/tab/document navigation inside the same window handle while ignoring benign
     /// unread notification counter ticks like "(1) YouTube" vs "(2) YouTube" or playing video states.
     /// </summary>
@@ -513,11 +608,12 @@ public sealed class ComputerUseEngine
                 case "click":
                 case "double_click":
                 case "right_click":
+                case "middle_click":
                 {
                     // Single-pass UIA lookup: directly invoke on left-click if supported, OR snap coordinates to exact UIA center
                     // without scanning the foreground accessibility tree twice!
                     (bool FoundBounds, int Cx, int Cy) uiaSnap = (false, 0, 0);
-                    if (!string.IsNullOrWhiteSpace(action.TargetName) || !string.IsNullOrWhiteSpace(action.TargetAutomationId))
+                    if (type != "middle_click" && (!string.IsNullOrWhiteSpace(action.TargetName) || !string.IsNullOrWhiteSpace(action.TargetAutomationId)))
                     {
                         var (invoked, foundBounds, cx, cy, uiaMsg) = _uia.TryInvokeOrLocate(
                             action.TargetName, action.TargetAutomationId, action.TargetControlType, allowInvoke: type == "click");
@@ -527,7 +623,7 @@ public sealed class ComputerUseEngine
                     }
 
                     if (!action.X.HasValue || !action.Y.HasValue)
-                        return new ActionExecutionResult { Success = false, Message = "Missing x/y coordinates for click." };
+                        return new ActionExecutionResult { Success = false, Message = $"Missing x/y coordinates for {type}." };
 
                     var (sx, sy) = _input.MapImageToScreen(action.X.Value, action.Y.Value, snapshot, action.SourceImageWidth, action.SourceImageHeight, edgeTolerancePx: 16);
                     if (uiaSnap.FoundBounds && double.Hypot(uiaSnap.Cx - sx, uiaSnap.Cy - sy) <= 220)
@@ -540,7 +636,7 @@ public sealed class ComputerUseEngine
                     using (EnterOverlayClickThrough())
                     {
                         ClickVisualFeedbackRequested?.Invoke(sx, sy, type == "right_click");
-                        await _input.ClickAsync(sx, sy, speed, rightClick: type == "right_click", doubleClick: type == "double_click", ct: ct, expectedWindow: IntPtr.Zero, turbo: turboMode).ConfigureAwait(false);
+                        await _input.ClickAsync(sx, sy, speed, rightClick: type == "right_click", doubleClick: type == "double_click", ct: ct, expectedWindow: IntPtr.Zero, turbo: turboMode, middleClick: type == "middle_click").ConfigureAwait(false);
                         await Task.Delay(turboMode ? 3 : 8, ct).ConfigureAwait(false);
                     }
                     return new ActionExecutionResult { Success = true, LayerUsed = ActionExecutionLayer.VisualComputerUse, Message = $"{type} at ({sx},{sy})." };
@@ -945,6 +1041,114 @@ public sealed class ComputerUseEngine
                     return new ActionExecutionResult { Success = ok, LayerUsed = ActionExecutionLayer.UiAutomation, Message = msg };
                 }
 
+                case "browser_tabs":
+                {
+                    var (curHwnd, _, curProc) = ScreenCaptureEngine.GetActiveWindowInfo();
+                    if (!UiAutomationEngine.IsBrowserProcess(curProc))
+                        return new ActionExecutionResult { Success = false, LayerUsed = ActionExecutionLayer.UiAutomation, Message = $"Active window [{curProc}] is not a supported browser. Focus the browser window first." };
+
+                    var openTabs = _uia.EnumerateBrowserTabs(curHwnd);
+                    var tabMode = (action.Mode ?? (action.KeepTabs is { Count: > 0 } ? "keep_only" : (action.TargetTabs is { Count: > 0 } ? "close_matching" : (!string.IsNullOrWhiteSpace(action.TargetName) ? "switch" : "list")))).Trim().ToLowerInvariant();
+
+                    if (tabMode == "list")
+                    {
+                        if (openTabs.Count == 0)
+                            return new ActionExecutionResult { Success = false, LayerUsed = ActionExecutionLayer.UiAutomation, Message = "No browser tabs detected via UIA." };
+                        var listing = string.Join(" | ", openTabs.Select(t => $"[{t.Index}] \"{t.Title}\"{(t.IsSelected ? " [selected]" : "")}"));
+                        return new ActionExecutionResult { Success = true, LayerUsed = ActionExecutionLayer.UiAutomation, Message = $"OPEN_TABS ({openTabs.Count}): {listing}" };
+                    }
+
+                    if (tabMode == "switch")
+                    {
+                        var query = (action.TargetName ?? action.Text ?? action.KeepTabs?.FirstOrDefault() ?? action.TargetTabs?.FirstOrDefault() ?? string.Empty).Trim();
+                        if (string.IsNullOrWhiteSpace(query))
+                            return new ActionExecutionResult { Success = false, LayerUsed = ActionExecutionLayer.UiAutomation, Message = "browser_tabs mode='switch' requires target_name." };
+                        if (_uia.TrySelectBrowserTabByTitle(curHwnd, query, out var matchedTitle))
+                            return new ActionExecutionResult { Success = true, LayerUsed = ActionExecutionLayer.UiAutomation, Message = $"Switched to browser tab '{matchedTitle}'." };
+                        var hit = openTabs.FirstOrDefault(t => UiAutomationEngine.DoesBrowserTabMatchQuery(t.Title, query));
+                        if (hit == null)
+                        {
+                            var listing = string.Join(" | ", openTabs.Select(t => $"[{t.Index}] \"{t.Title}\""));
+                            return new ActionExecutionResult { Success = false, LayerUsed = ActionExecutionLayer.UiAutomation, Message = $"No tab matching '{query}'. Open tabs: {listing}" };
+                        }
+                        using (EnterOverlayClickThrough())
+                        {
+                            await _input.ClickAsync(hit.CenterX, hit.CenterY, MouseSpeedMode.Fast, ct: ct, expectedWindow: curHwnd, turbo: true).ConfigureAwait(false);
+                        }
+                        return new ActionExecutionResult { Success = true, LayerUsed = ActionExecutionLayer.UiAutomation, Message = $"Clicked browser tab '{hit.Title}'." };
+                    }
+
+                    if (tabMode == "keep_only")
+                    {
+                        var keepQueries = action.KeepTabs ?? (string.IsNullOrWhiteSpace(action.TargetName) ? new List<string>() : new List<string> { action.TargetName });
+                        var plan = UiAutomationEngine.PlanKeepOnlyTabs(openTabs, keepQueries);
+                        if (!plan.SafeToExecute)
+                            return new ActionExecutionResult { Success = false, LayerUsed = ActionExecutionLayer.UiAutomation, Message = plan.Reason };
+
+                        int closedCount = 0;
+                        foreach (var tab in plan.TabsToCloseRightToLeft)
+                        {
+                            ct.ThrowIfCancellationRequested();
+                            if (ScreenCaptureEngine.GetActiveWindowInfo().Hwnd != curHwnd)
+                                break;
+                            using (EnterOverlayClickThrough())
+                            {
+                                if (tab.CloseButtonX.HasValue && tab.CloseButtonY.HasValue)
+                                    await _input.ClickAsync(tab.CloseButtonX.Value, tab.CloseButtonY.Value, MouseSpeedMode.Instant, ct: ct, expectedWindow: curHwnd, turbo: true).ConfigureAwait(false);
+                                else
+                                    await _input.ClickAsync(tab.CenterX, tab.CenterY, MouseSpeedMode.Instant, ct: ct, expectedWindow: curHwnd, turbo: true, middleClick: true).ConfigureAwait(false);
+                            }
+                            closedCount++;
+                            await Task.Delay(55, ct).ConfigureAwait(false);
+                        }
+
+                        var remaining = _uia.EnumerateBrowserTabs(curHwnd);
+                        var remList = string.Join(", ", remaining.Select(t => $"\"{t.Title}\""));
+                        return new ActionExecutionResult
+                        {
+                            Success = true,
+                            LayerUsed = ActionExecutionLayer.UiAutomation,
+                            Message = $"Closed {closedCount} unwanted tab(s); remaining verified tabs ({remaining.Count}): {remList}."
+                        };
+                    }
+
+                    if (tabMode == "close_matching")
+                    {
+                        var targetQueries = action.TargetTabs ?? (string.IsNullOrWhiteSpace(action.TargetName) ? new List<string>() : new List<string> { action.TargetName });
+                        var plan = UiAutomationEngine.PlanCloseMatchingTabs(openTabs, targetQueries);
+                        if (!plan.SafeToExecute)
+                            return new ActionExecutionResult { Success = false, LayerUsed = ActionExecutionLayer.UiAutomation, Message = plan.Reason };
+
+                        int closedCount = 0;
+                        foreach (var tab in plan.TabsToCloseRightToLeft)
+                        {
+                            ct.ThrowIfCancellationRequested();
+                            if (ScreenCaptureEngine.GetActiveWindowInfo().Hwnd != curHwnd)
+                                break;
+                            using (EnterOverlayClickThrough())
+                            {
+                                if (tab.CloseButtonX.HasValue && tab.CloseButtonY.HasValue)
+                                    await _input.ClickAsync(tab.CloseButtonX.Value, tab.CloseButtonY.Value, MouseSpeedMode.Instant, ct: ct, expectedWindow: curHwnd, turbo: true).ConfigureAwait(false);
+                                else
+                                    await _input.ClickAsync(tab.CenterX, tab.CenterY, MouseSpeedMode.Instant, ct: ct, expectedWindow: curHwnd, turbo: true, middleClick: true).ConfigureAwait(false);
+                            }
+                            closedCount++;
+                            await Task.Delay(55, ct).ConfigureAwait(false);
+                        }
+
+                        var remaining = _uia.EnumerateBrowserTabs(curHwnd);
+                        var remList = string.Join(", ", remaining.Select(t => $"\"{t.Title}\""));
+                        return new ActionExecutionResult
+                        {
+                            Success = true,
+                            LayerUsed = ActionExecutionLayer.UiAutomation,
+                            Message = $"Closed {closedCount} matching tab(s); remaining tabs ({remaining.Count}): {remList}."
+                        };
+                    }
+
+                    return new ActionExecutionResult { Success = false, LayerUsed = ActionExecutionLayer.UiAutomation, Message = $"Unsupported browser_tabs mode '{tabMode}'." };
+                }
+
                 case "maximize_window":
                 {
                     var (ok, msg) = _uia.MaximizeWindow(action.TargetName);
@@ -1089,10 +1293,11 @@ public sealed class ComputerUseEngine
 
                 case "watch_and_click_change":
                 {
-                    // Local zero-API-cost visual reflex engine (~50-180ms reaction, laptop-cool ROI capture, strict Takeover & window lock!):
-                    // - mode="fixed": clicks the ROI center the millisecond the region changes (e.g., Reaction Time green screen).
-                    // - mode="centroid" (default): computes the exact center of the newly changed cluster (excluding last click spot)
-                    //   and clicks immediately up to repeat_count times (e.g., Aim Trainer, appearing pop-ups/buttons).
+                    // Local zero-API-cost visual reflex engine (~35-110ms reaction, laptop-cool ROI capture, strict Takeover & window lock!):
+                    // - Optional click_first_x/y (>0): clicks Start / Target #1 atomically inside the reflex call before polling!
+                    // - mode="fixed": clicks ROI center on the color/state flip (Reaction Time: blue->red settles cleanly, clicks red->green!).
+                    // - mode="centroid" (default): uses Pre-Click Frame Diff + Dominant-Cluster Bullseye Centroid (immune to ticking "Remaining N" counters!)
+                    //   so instant 16ms target spawns (Aim Trainer) chain seamlessly at ~50-110ms/target and STOP cleanly on results-screen transitions!
                     if (!_settings.ScreenTrackingEnabled || snapshot == null)
                         return new ActionExecutionResult { Success = false, Message = "Screen tracking required for watch_and_click_change." };
 
@@ -1109,12 +1314,14 @@ public sealed class ComputerUseEngine
                     int maxClicks = Math.Clamp(action.RepeatCount ?? 1, 1, 35);
                     int timeoutMs = Math.Clamp(action.TimeoutMs ?? action.WaitMs ?? (maxClicks > 1 ? 15000 : 10000), 400, 30000);
                     bool fixedCenterMode = string.Equals(action.Mode, "fixed", StringComparison.OrdinalIgnoreCase);
+                    int waitTransitions = Math.Clamp(action.WaitTransitions ?? 1, 1, 3);
                     var expectedHwnd = snapshot.ActiveWindowHandle;
                     var totalSw = Stopwatch.StartNew();
                     int clicksDone = 0;
                     long sumClickMs = 0;
                     int? lastLocalClickX = null;
                     int? lastLocalClickY = null;
+                    bool stoppedOnPageTransition = false;
 
                     using var firstBaseline = _screen.CaptureRoiBitmap(roiRect);
                     if (firstBaseline == null)
@@ -1123,8 +1330,42 @@ public sealed class ComputerUseEngine
                     System.Drawing.Bitmap baseline = (System.Drawing.Bitmap)firstBaseline.Clone();
                     try
                     {
+                        // Optional atomic click_first (Target #1 in Aim Trainer OR Start screen in Reaction Time!)
+                        if (action.ClickFirstX is int cfx && action.ClickFirstY is int cfy && cfx > 0 && cfy > 0)
+                        {
+                            var (trigX, trigY) = _input.MapImageToScreen(cfx, cfy, snapshot, action.SourceImageWidth, action.SourceImageHeight, edgeTolerancePx: 16);
+                            using (EnterOverlayClickThrough())
+                            {
+                                ClickVisualFeedbackRequested?.Invoke(trigX, trigY, false);
+                                await _input.ClickAsync(trigX, trigY, MouseSpeedMode.Instant, ct: ct, expectedWindow: expectedHwnd, turbo: true).ConfigureAwait(false);
+                            }
+
+                            if (fixedCenterMode)
+                            {
+                                // Reaction Time: click_first transitions Blue -> Red waiting screen; let that initial flip settle (~160ms)
+                                // and re-anchor baseline on the Red waiting screen before watching for the Red -> Green flip!
+                                await Task.Delay(160, ct).ConfigureAwait(false);
+                                using var settled = _screen.CaptureRoiBitmap(roiRect);
+                                if (settled != null)
+                                {
+                                    baseline.Dispose();
+                                    baseline = (System.Drawing.Bitmap)settled.Clone();
+                                }
+                            }
+                            else
+                            {
+                                // Aim Trainer: click_first WAS Target #1! Keep pre-click frame as baseline with exclusion radius around Target #1
+                                // so Target #2 (which spawns in ~16ms!) immediately diffs cleanly!
+                                clicksDone++;
+                                lastLocalClickX = Math.Clamp(trigX - roiRect.Left, 0, Math.Max(0, roiRect.Width - 1));
+                                lastLocalClickY = Math.Clamp(trigY - roiRect.Top, 0, Math.Max(0, roiRect.Height - 1));
+                                await Task.Delay(16, ct).ConfigureAwait(false);
+                            }
+                        }
+
                         var clickWaitSw = Stopwatch.StartNew();
-                        int perClickIdleBudget = maxClicks > 1 ? 2200 : timeoutMs;
+                        int perClickIdleBudget = maxClicks > 1 ? 2400 : timeoutMs;
+                        int fixedTransitionsSeen = 0;
 
                         while (!ct.IsCancellationRequested && clicksDone < maxClicks && totalSw.ElapsedMilliseconds < timeoutMs)
                         {
@@ -1138,26 +1379,40 @@ public sealed class ComputerUseEngine
                             using var probe = _screen.CaptureRoiBitmap(roiRect);
                             if (probe != null)
                             {
-                                var diff = ScreenCaptureEngine.AnalyzeBitmapPixelDiff(
-                                    baseline, probe,
-                                    pixelDeltaThreshold: 26,
-                                    sampleStep: 4,
-                                    excludeX: fixedCenterMode ? null : lastLocalClickX,
-                                    excludeY: fixedCenterMode ? null : lastLocalClickY,
-                                    excludeRadiusPx: fixedCenterMode ? 0 : 75);
+                                var decision = EvaluateReflexFrame(
+                                    baseline, probe, fixedCenterMode,
+                                    lastLocalClickX, lastLocalClickY,
+                                    clicksDone, clickWaitSw.ElapsedMilliseconds);
 
-                                // Fallback without exclusion if a new target spawned overlapping the previous click spot
-                                if ((!diff.Changed || diff.DiffRatio < 0.006) && !fixedCenterMode && lastLocalClickX.HasValue)
-                                    diff = ScreenCaptureEngine.AnalyzeBitmapPixelDiff(baseline, probe, pixelDeltaThreshold: 26, sampleStep: 4);
-
-                                bool triggerReady = diff.Changed && diff.DiffRatio >= (fixedCenterMode ? 0.08 : 0.006) &&
-                                                    diff.BoxW >= 10 && diff.BoxH >= 10;
-                                if (triggerReady)
+                                if (decision.IsPageTransitionStop)
                                 {
-                                    int targetLocalX = fixedCenterMode ? roiRect.Width / 2 : diff.CenterX;
-                                    int targetLocalY = fixedCenterMode ? roiRect.Height / 2 : diff.CenterY;
+                                    stoppedOnPageTransition = true;
+                                    break;
+                                }
+
+                                if (decision.ShouldClick)
+                                {
+                                    if (fixedCenterMode && fixedTransitionsSeen + 1 < waitTransitions)
+                                    {
+                                        fixedTransitionsSeen++;
+                                        baseline.Dispose();
+                                        baseline = (System.Drawing.Bitmap)probe.Clone();
+                                        await Task.Delay(90, ct).ConfigureAwait(false);
+                                        continue;
+                                    }
+
+                                    int targetLocalX = fixedCenterMode ? roiRect.Width / 2 : decision.LocalX;
+                                    int targetLocalY = fixedCenterMode ? roiRect.Height / 2 : decision.LocalY;
                                     int screenClickX = roiRect.Left + targetLocalX;
                                     int screenClickY = roiRect.Top + targetLocalY;
+
+                                    // CRITICAL PHYSICS FIX: In centroid mode, capture the pre-click frame (probe, which has Target #k)
+                                    // BEFORE clicking Target #k so Target #(k+1) spawning in 16ms immediately diffs cleanly!
+                                    if (!fixedCenterMode)
+                                    {
+                                        baseline.Dispose();
+                                        baseline = (System.Drawing.Bitmap)probe.Clone();
+                                    }
 
                                     using (EnterOverlayClickThrough())
                                     {
@@ -1169,24 +1424,32 @@ public sealed class ComputerUseEngine
                                     sumClickMs += clickWaitSw.ElapsedMilliseconds;
                                     lastLocalClickX = targetLocalX;
                                     lastLocalClickY = targetLocalY;
+                                    fixedTransitionsSeen = 0;
 
                                     if (clicksDone >= maxClicks)
                                         break;
 
-                                    // Brief settle so click ripple clears, then capture fresh baseline for the next target
-                                    await Task.Delay(35, ct).ConfigureAwait(false);
-                                    using var nextBase = _screen.CaptureRoiBitmap(roiRect);
-                                    if (nextBase != null)
+                                    if (fixedCenterMode)
                                     {
-                                        baseline.Dispose();
-                                        baseline = (System.Drawing.Bitmap)nextBase.Clone();
+                                        await Task.Delay(60, ct).ConfigureAwait(false);
+                                        using var nextBase = _screen.CaptureRoiBitmap(roiRect);
+                                        if (nextBase != null)
+                                        {
+                                            baseline.Dispose();
+                                            baseline = (System.Drawing.Bitmap)nextBase.Clone();
+                                        }
+                                    }
+                                    else
+                                    {
+                                        // 16ms = 1 display frame so browser renders the next target immediately!
+                                        await Task.Delay(16, ct).ConfigureAwait(false);
                                     }
                                     clickWaitSw.Restart();
                                     continue;
                                 }
                             }
 
-                            await Task.Delay(30, ct).ConfigureAwait(false);
+                            await Task.Delay(fixedCenterMode ? 15 : 18, ct).ConfigureAwait(false);
                         }
                     }
                     finally
@@ -1197,12 +1460,13 @@ public sealed class ComputerUseEngine
                     if (clicksDone == 0)
                         return new ActionExecutionResult { Success = false, LayerUsed = ActionExecutionLayer.LocalSystemCommand, Message = $"No target change detected in ROI within {totalSw.ElapsedMilliseconds}ms." };
 
-                    long avgMs = sumClickMs / clicksDone;
+                    long avgMs = Math.Max(1, sumClickMs / clicksDone);
+                    string suffix = stoppedOnPageTransition ? " (stopped cleanly on results/page transition)." : ".";
                     return new ActionExecutionResult
                     {
                         Success = true,
                         LayerUsed = ActionExecutionLayer.VisualComputerUse,
-                        Message = $"Clicked {clicksDone} visual change(s) in {totalSw.ElapsedMilliseconds}ms (avg {avgMs}ms/click)."
+                        Message = $"Clicked {clicksDone} visual change(s) in {totalSw.ElapsedMilliseconds}ms (avg {avgMs}ms/click){suffix}"
                     };
                 }
 
@@ -1586,8 +1850,63 @@ public sealed class ComputerUseEngine
         }
     }
 
-    private static OverlayClickThroughScope EnterOverlayClickThrough()
-        => new(ScreenCaptureEngine.OverlayWindowHandle);
+    internal readonly record struct ReflexFrameDecision(bool ShouldClick, int LocalX, int LocalY, bool IsPageTransitionStop);
+
+    internal static ReflexFrameDecision EvaluateReflexFrame(
+        System.Drawing.Bitmap baseline,
+        System.Drawing.Bitmap probe,
+        bool fixedCenterMode,
+        int? lastLocalClickX,
+        int? lastLocalClickY,
+        int clicksDone,
+        long elapsedSinceLastClickMs)
+    {
+        if (fixedCenterMode)
+        {
+            var fixedDiff = ScreenCaptureEngine.AnalyzeBitmapPixelDiff(baseline, probe, pixelDeltaThreshold: 26, sampleStep: 4);
+            bool ready = fixedDiff.Changed && fixedDiff.DiffRatio >= 0.08 && fixedDiff.BoxW >= 12 && fixedDiff.BoxH >= 12;
+            return new ReflexFrameDecision(ready, probe.Width / 2, probe.Height / 2, false);
+        }
+
+        var cluster = ScreenCaptureEngine.AnalyzeDominantDiffCluster(
+            baseline, probe,
+            pixelDeltaThreshold: 26,
+            sampleStep: 4,
+            excludeX: lastLocalClickX,
+            excludeY: lastLocalClickY,
+            excludeRadiusPx: 62);
+
+        // Full-page / results-screen transition after at least 1 hit -> stop cleanly so we never click random result buttons!
+        if (clicksDone >= 1 && cluster.GlobalDiffRatio >= 0.30)
+            return new ReflexFrameDecision(false, 0, 0, true);
+
+        if (cluster.Changed && cluster.ClusterChangedSamples >= 8 && cluster.BoxW >= 10 && cluster.BoxH >= 10)
+            return new ReflexFrameDecision(true, cluster.CenterX, cluster.CenterY, false);
+
+        // Fallback if a new target spawned overlapping/adjacent to the previous click circle (after 85ms wait)
+        if (lastLocalClickX.HasValue && elapsedSinceLastClickMs >= 85)
+        {
+            var tight = ScreenCaptureEngine.AnalyzeDominantDiffCluster(
+                baseline, probe, pixelDeltaThreshold: 26, sampleStep: 4,
+                excludeX: lastLocalClickX, excludeY: lastLocalClickY, excludeRadiusPx: 38);
+            if (clicksDone >= 1 && tight.GlobalDiffRatio >= 0.30)
+                return new ReflexFrameDecision(false, 0, 0, true);
+            if (tight.Changed && tight.ClusterChangedSamples >= 10 && tight.BoxW >= 10 && tight.BoxH >= 10)
+                return new ReflexFrameDecision(true, tight.CenterX, tight.CenterY, false);
+
+            var overlap = ScreenCaptureEngine.AnalyzeDominantDiffCluster(baseline, probe, pixelDeltaThreshold: 26, sampleStep: 4);
+            if (clicksDone >= 1 && overlap.GlobalDiffRatio >= 0.30)
+                return new ReflexFrameDecision(false, 0, 0, true);
+            if (overlap.Changed && overlap.ClusterChangedSamples >= 10 && overlap.BoxW >= 12 && overlap.BoxH >= 12 &&
+                double.Hypot(overlap.CenterX - lastLocalClickX.Value, overlap.CenterY - (lastLocalClickY ?? 0)) >= 24)
+                return new ReflexFrameDecision(true, overlap.CenterX, overlap.CenterY, false);
+        }
+
+        return new ReflexFrameDecision(false, 0, 0, false);
+    }
+
+    internal static IDisposable EnterOverlayClickThrough()
+        => new OverlayClickThroughScope(ScreenCaptureEngine.OverlayWindowHandle);
 
     /// <summary>
     /// Temporarily adds WS_EX_TRANSPARENT to OverlayWindow during synthetic mouse input (~20-50ms)

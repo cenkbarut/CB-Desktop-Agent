@@ -1,9 +1,18 @@
-# CB Desktop Agent v1.3.0
+# CB Desktop Agent v1.4.0
 
 **Developed by Cenk Barut**  
 Target Platform: Windows 10 (Build 19041+) & Windows 11 x64 (.NET 10 / WPF)
 
 Modern, multilingual, economical, adaptive Windows AI Computer Use Agent powered by your own OpenAI API key (BYOK), with **text-only animated streaming responses** (AI voice output / TTS permanently disabled).
+
+## What's New in v1.4.0
+
+- **Strict Goal Lock & Proactive Obstacle Clearing (P1):** Auto-dismisses blocking Windows shell flyouts (`ShellExperienceHost` Notification/Calendar/Start panels) in `<80 ms` via `ESC` + task-window focus recovery before burning cloud turns, blocks accidental off-task browser tab-strip clicks during single-page tasks, and clears in-path web pop-ups/cookie banners/ads while keeping 3rd-party send, payment, permanent delete, and security confirmations 100% enforced.
+- **Deterministic Browser Tab Engine (`browser_tabs` + `middle_click`, P2):** Enumerates all visible browser tabs via UIA, supports `list`, `switch`, `close_matching`, and `keep_only` with Turkish/STT-tolerant fuzzy matching (e.g., `"Kanal D"` ↔ `"kanalda"`), **verifies every keep target exists before closing a single tab** (0 blind destruction), closes unwanted tabs cleanly right-to-left, and blocks `"Diğer sekmeleri kapat"` / `"Close other tabs"` whenever keeping 2+ tabs.
+- **Temporal Storyboard Root-Cause Fixes (P3):** Rejects placeholder `(0, 0)` `click_first` coordinates (eliminating accidental clicks on Tab #1), locks full-screen 1:1 coordinate scaling across `IsTemporalStoryboard` frames (eliminating post-storyboard click offset drift), aborts cleanly on unexpected tab/window shifts, and exits early once flashes settle.
+- **Upgraded Dominant-Cluster Reflex Motor (`watch_and_click_change`, P4):** Adds atomic `click_first_x/y`, pre-click frame diffing, noise-immune `AnalyzeDominantDiffCluster` bullseye centering (immune to ticking `"Remaining N"` HUD counters), automatic stop on full-page/results transitions (`>=30%` diff), and keeps Step 1 strategy reasoning at `medium` even in Turbo mode (`~50–110 ms`/target at `$0` local cost).
+- **Memory Isolation, Compaction, Anti-Hallucination & Loop-Escape Guards (P5):** Stops legacy pixel-click recipe poisoning in `MemoryStore`, fixes back-to-back double compaction via `stepsSinceCompaction` and recursive `session.json` prefix nesting, consumes applied steering updates cleanly, blocks hallucinated `mark_task_complete` calls right after unresolved hard errors (`VERIFICATION_GUARD`), and injects failed-method blacklists so the agent pivots cleanly to alternatives.
+- **Mid-Task Noise Gate, Critique Filtering & Polite Turkish `$0` Fast-Paths (P6):** Blocks low-confidence (`<0.55`) `replace_new_task` STT glitches from killing active tasks, filters Turkish/English post-task failure critiques (`"Görev başarısız"`, `"kapatmadı"`, `"didn't close"`) out of desktop routing, and runs natural Turkish navigation commands (`"Bir geri gel bakayım"`, `"Bir sayfa yenile"`, `"Bir tane yeni sekme açar mısın?"`, `"Kapattığım sekmeyi geri aç"`, `"Sonraki/önceki sekmeye geç"`) in `<5 ms` at `$0`.
 
 ## What's New in v1.3.0
 

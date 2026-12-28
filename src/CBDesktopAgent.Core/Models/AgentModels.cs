@@ -80,10 +80,25 @@ public sealed class DesktopAction
     public string? Description { get; set; }
 
     [JsonPropertyName("mode")]
-    public string? Mode { get; set; } // write_text_file: create/overwrite/append/replace; type_text: keystrokes/auto; watch_and_click_change: centroid/fixed
+    public string? Mode { get; set; } // write_text_file: create/overwrite/append/replace; type_text: keystrokes/auto; watch_and_click_change: centroid/fixed; browser_tabs: list/switch/close_matching/keep_only
 
     [JsonPropertyName("repeat_count")]
     public int? RepeatCount { get; set; }
+
+    [JsonPropertyName("click_first_x")]
+    public int? ClickFirstX { get; set; }
+
+    [JsonPropertyName("click_first_y")]
+    public int? ClickFirstY { get; set; }
+
+    [JsonPropertyName("wait_transitions")]
+    public int? WaitTransitions { get; set; }
+
+    [JsonPropertyName("keep_tabs")]
+    public List<string>? KeepTabs { get; set; }
+
+    [JsonPropertyName("target_tabs")]
+    public List<string>? TargetTabs { get; set; }
 
     [JsonPropertyName("find_text")]
     public string? FindText { get; set; }
@@ -151,6 +166,7 @@ public sealed class ScreenSnapshot
     public ulong PerceptualHash { get; init; }
     public double ChangeRatioFromPrevious { get; init; }
     public bool IsRegionalCrop { get; init; }
+    public bool IsTemporalStoryboard { get; init; }
     public int CropOffsetX { get; init; }
     public int CropOffsetY { get; init; }
     public DateTimeOffset CapturedAt { get; init; } = DateTimeOffset.UtcNow;

@@ -16,6 +16,21 @@ public sealed record UiElementSummary(
     bool IsEnabled,
     string StateTag = "");
 
+public sealed record BrowserTabInfo(
+    int Index,
+    string Title,
+    bool IsSelected,
+    int Left,
+    int Top,
+    int Width,
+    int Height,
+    int? CloseButtonX = null,
+    int? CloseButtonY = null)
+{
+    public int CenterX => Left + Width / 2;
+    public int CenterY => Top + Height / 2;
+}
+
 /// <summary>
 /// Tier-1 Windows UI Automation engine.
 /// Directly reads accessibility trees and invokes controls / sets values / manages windows
@@ -636,6 +651,315 @@ public sealed class UiAutomationEngine
     }
 
     public static bool IsWindowStillVisible(IntPtr hwnd) => hwnd != IntPtr.Zero && IsWindowVisible(hwnd);
+
+    public static bool IsBrowserProcess(string? procName)
+    {
+        var p = (procName ?? string.Empty).Trim().ToLowerInvariant();
+        if (p.EndsWith(".exe", StringComparison.Ordinal)) p = p[..^4];
+        return p is "chrome" or "brave" or "msedge" or "firefox" or "opera" or "vivaldi" or "arc";
+    }
+
+    public static bool TryGetWindowBounds(IntPtr hwnd, out int left, out int top, out int width, out int height)
+    {
+        left = top = width = height = 0;
+        if (hwnd == IntPtr.Zero || !GetWindowRect(hwnd, out RECT r)) return false;
+        left = r.Left;
+        top = r.Top;
+        width = Math.Max(0, r.Right - r.Left);
+        height = Math.Max(0, r.Bottom - r.Top);
+        return width > 0 && height > 0;
+    }
+
+    /// <summary>
+    /// Enumerates ALL visible browser tabs (TabItem) in the target browser window via UIA,
+    /// including each tab's selection state, exact center, and optional child Close ('Kapat'/'Close') button.
+    /// Ordered left-to-right by screen X so closing right-to-left never shifts remaining tab coordinates!
+    /// </summary>
+    public List<BrowserTabInfo> EnumerateBrowserTabs(IntPtr hwnd)
+    {
+        var tabs = new List<BrowserTabInfo>();
+        if (hwnd == IntPtr.Zero || IsOwnProcessWindow(hwnd)) return tabs;
+        try
+        {
+            var root = AutomationElement.FromHandle(hwnd);
+            if (root == null) return tabs;
+
+            var tabCond = new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.TabItem);
+            var rawTabs = root.FindAll(TreeScope.Descendants, tabCond);
+            var collected = new List<(string Title, bool Selected, int L, int T, int W, int H, int? Cx, int? Cy)>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (AutomationElement el in rawTabs)
+            {
+                try
+                {
+                    var cur = el.Current;
+                    var rect = cur.BoundingRectangle;
+                    if (rect.IsEmpty || rect.Width < 12 || rect.Height < 10 || cur.IsOffscreen) continue;
+                    var name = (cur.Name ?? string.Empty).Trim();
+                    if (name.Length == 0) continue;
+
+                    // Deduplicate by name + bucketed horizontal slot
+                    string key = $"{name}|{(int)rect.Left / 12}|{(int)rect.Top / 12}";
+                    if (!seen.Add(key)) continue;
+
+                    bool selected = false;
+                    if (el.TryGetCurrentPattern(SelectionItemPattern.Pattern, out object selObj) && selObj is SelectionItemPattern sel)
+                        selected = sel.Current.IsSelected;
+
+                    int? closeX = null, closeY = null;
+                    try
+                    {
+                        var btnCond = new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button);
+                        foreach (AutomationElement childBtn in el.FindAll(TreeScope.Children, btnCond))
+                        {
+                            var bName = (childBtn.Current.Name ?? string.Empty).Trim();
+                            var bRect = childBtn.Current.BoundingRectangle;
+                            if (!bRect.IsEmpty && bRect.Width > 4 && bRect.Height > 4 &&
+                                (bName.Contains("Kapat", StringComparison.OrdinalIgnoreCase) ||
+                                 bName.Contains("Close", StringComparison.OrdinalIgnoreCase) ||
+                                 bName.Equals("×", StringComparison.Ordinal)))
+                            {
+                                closeX = (int)Math.Round(bRect.Left + bRect.Width / 2.0);
+                                closeY = (int)Math.Round(bRect.Top + bRect.Height / 2.0);
+                                break;
+                            }
+                        }
+                    }
+                    catch { }
+
+                    collected.Add((name, selected, (int)rect.Left, (int)rect.Top, (int)rect.Width, (int)rect.Height, closeX, closeY));
+                }
+                catch { }
+            }
+
+            int idx = 1;
+            foreach (var t in collected.OrderBy(x => x.T / 20).ThenBy(x => x.L))
+                tabs.Add(new BrowserTabInfo(idx++, t.Title, t.Selected, t.L, t.T, t.W, t.H, t.Cx, t.Cy));
+        }
+        catch { }
+        return tabs;
+    }
+
+    public bool TrySelectBrowserTabByTitle(IntPtr hwnd, string query, out string matchedTitle)
+    {
+        matchedTitle = string.Empty;
+        if (hwnd == IntPtr.Zero || string.IsNullOrWhiteSpace(query)) return false;
+        try
+        {
+            var root = AutomationElement.FromHandle(hwnd);
+            if (root == null) return false;
+            var tabCond = new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.TabItem);
+            foreach (AutomationElement el in root.FindAll(TreeScope.Descendants, tabCond))
+            {
+                try
+                {
+                    var name = (el.Current.Name ?? string.Empty).Trim();
+                    if (name.Length == 0 || el.Current.IsOffscreen) continue;
+                    if (!DoesBrowserTabMatchQuery(name, query)) continue;
+                    if (el.TryGetCurrentPattern(SelectionItemPattern.Pattern, out object selObj) && selObj is SelectionItemPattern sel)
+                    {
+                        sel.Select();
+                        matchedTitle = name;
+                        return true;
+                    }
+                    if (el.TryGetCurrentPattern(InvokePattern.Pattern, out object invObj) && invObj is InvokePattern inv)
+                    {
+                        inv.Invoke();
+                        matchedTitle = name;
+                        return true;
+                    }
+                }
+                catch { }
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    /// <summary>
+    /// Normalizes Turkish/English tab names & voice STT strings for resilient deterministic matching:
+    /// folds Turkish diacritics/I-ı, strips punctuation, and allows compact matching (e.g., "Kanal D" <-> "kanalda",
+    /// "Daha 17 - YouTube" <-> "daha 17, 31. bölüm").
+    /// </summary>
+    internal static string NormalizeTabMatchText(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return string.Empty;
+        var sb = new StringBuilder(raw.Length);
+        foreach (char ch in raw.Trim())
+        {
+            char mapped = ch switch
+            {
+                'İ' or 'I' or 'ı' => 'i',
+                'Ç' or 'ç' => 'c',
+                'Ğ' or 'ğ' => 'g',
+                'Ö' or 'ö' => 'o',
+                'Ş' or 'ş' => 's',
+                'Ü' or 'ü' => 'u',
+                _ => char.ToLowerInvariant(ch)
+            };
+            sb.Append(char.IsLetterOrDigit(mapped) ? mapped : ' ');
+        }
+        return System.Text.RegularExpressions.Regex.Replace(sb.ToString(), @"\s+", " ").Trim();
+    }
+
+    private static readonly HashSet<string> TabStopWords = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "sekme", "sekmesi", "sekmesini", "sekmeleri", "tab", "sayfa", "sayfasi", "haric", "disinda",
+        "ve", "ile", "son", "bolum", "bolumu", "video", "videosu", "sitesi", "site", "pencere", "brave", "chrome", "edge"
+    };
+
+    private static string StripTurkishLocativeOrCaseSuffix(string compact)
+    {
+        if (compact.Length < 5) return compact;
+        foreach (var suffix in new[] { "daki", "deki", "taki", "teki", "dan", "den", "tan", "ten", "da", "de", "ta", "te", "yi", "yu", "ya", "ye", "ni", "nu", "na", "ne" })
+        {
+            if (compact.EndsWith(suffix, StringComparison.Ordinal) && compact.Length - suffix.Length >= 4)
+                return compact[..^suffix.Length];
+        }
+        return compact;
+    }
+
+    internal static bool DoesBrowserTabMatchQuery(string tabTitle, string query)
+    {
+        var normTitle = NormalizeTabMatchText(tabTitle);
+        var normQuery = NormalizeTabMatchText(query);
+        if (normTitle.Length == 0 || normQuery.Length == 0) return false;
+
+        var tTokens = normTitle.Split(' ', StringSplitOptions.RemoveEmptyEntries)
+            .Where(t => !TabStopWords.Contains(t))
+            .ToList();
+
+        // Short 1-2 char queries (e.g. "X" for X/Twitter) MUST match as a whole word token, never as a substring inside "Excel"/"Firefox"!
+        if (normQuery.Length <= 2)
+            return tTokens.Any(t => t.Equals(normQuery, StringComparison.Ordinal));
+
+        // 1. Direct normalized substring match
+        if (normTitle.Contains(normQuery, StringComparison.Ordinal) ||
+            (normTitle.Length >= 4 && normQuery.Contains(normTitle, StringComparison.Ordinal)))
+            return true;
+
+        // 2. Space-stripped compact match + Turkish STT suffix tolerance (e.g. "Kanal D" -> "kanald" matches STT "kanalda"!)
+        var compactTitle = normTitle.Replace(" ", "");
+        var compactQuery = normQuery.Replace(" ", "");
+        var strippedQuery = StripTurkishLocativeOrCaseSuffix(compactQuery);
+        if (compactQuery.Length >= 4 &&
+            (compactTitle.Contains(compactQuery, StringComparison.Ordinal) ||
+             (strippedQuery.Length >= 4 && compactTitle.Contains(strippedQuery, StringComparison.Ordinal))))
+            return true;
+
+        // 3. Significant token overlap for longer spoken titles (e.g., query "daha 17 31 bolum" matching "Daha 17 - YouTube")
+        var qTokens = normQuery.Split(' ', StringSplitOptions.RemoveEmptyEntries)
+            .Where(t => (t.Length >= 2 || char.IsDigit(t[0])) && !TabStopWords.Contains(t))
+            .Distinct()
+            .ToList();
+        var filteredTTokens = tTokens.Where(t => t.Length >= 2 || char.IsDigit(t[0])).ToList();
+        if (qTokens.Count == 0 || filteredTTokens.Count == 0) return false;
+
+        int matchedCount = 0;
+        bool hasAlphaMatch = false;
+        foreach (var qt in qTokens)
+        {
+            string qtStripped = StripTurkishLocativeOrCaseSuffix(qt);
+            bool hit = filteredTTokens.Any(tt =>
+                tt.Equals(qt, StringComparison.Ordinal) ||
+                tt.Equals(qtStripped, StringComparison.Ordinal) ||
+                (qt.Length >= 4 && tt.StartsWith(qt, StringComparison.Ordinal)) ||
+                (qtStripped.Length >= 4 && tt.StartsWith(qtStripped, StringComparison.Ordinal)));
+            if (hit)
+            {
+                matchedCount++;
+                if (qt.Any(char.IsLetter)) hasAlphaMatch = true;
+            }
+        }
+
+        // Require at least 1 alphabetic anchor AND either >=2 matching tokens or >=50% of query tokens
+        if (hasAlphaMatch && (matchedCount >= 2 || (qTokens.Count <= 2 && matchedCount == qTokens.Count)))
+            return true;
+
+        return false;
+    }
+
+    /// <summary>
+    /// Deterministically computes which browser tabs to keep and which to close (ordered right-to-left).
+    /// SAFETY GUARANTEE:
+    /// - EVERY requested keep query MUST match at least one open tab; otherwise aborts with 0 tabs closed!
+    /// - NEVER returns a plan that closes ALL open tabs!
+    /// </summary>
+    internal static (bool SafeToExecute, List<BrowserTabInfo> TabsToKeep, List<BrowserTabInfo> TabsToCloseRightToLeft, List<string> UnmatchedQueries, string Reason) PlanKeepOnlyTabs(
+        IReadOnlyList<BrowserTabInfo> openTabs,
+        IReadOnlyList<string> keepQueries)
+    {
+        var cleanQueries = (keepQueries ?? Array.Empty<string>())
+            .Where(q => !string.IsNullOrWhiteSpace(q))
+            .Select(q => q.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        if (openTabs == null || openTabs.Count == 0)
+            return (false, new(), new(), cleanQueries, "No visible browser tabs detected via UIA.");
+        if (cleanQueries.Count == 0)
+            return (false, new(), new(), new(), "keep_tabs list is empty; refusing to close tabs without explicit keep targets.");
+
+        var keptIndices = new HashSet<int>();
+        var unmatched = new List<string>();
+        foreach (var q in cleanQueries)
+        {
+            var hits = openTabs.Where(t => DoesBrowserTabMatchQuery(t.Title, q)).ToList();
+            if (hits.Count == 0)
+                unmatched.Add(q);
+            else
+                foreach (var h in hits) keptIndices.Add(h.Index);
+        }
+
+        if (unmatched.Count > 0)
+        {
+            var tabList = string.Join(" | ", openTabs.Select(t => $"[{t.Index}] \"{t.Title}\"{(t.IsSelected ? " [selected]" : "")}"));
+            return (false, new(), new(), unmatched,
+                $"Safety abort (0 tabs closed): requested keep target(s) not found among open tabs: {string.Join(", ", unmatched)}. Open tabs: {tabList}");
+        }
+
+        var toKeep = openTabs.Where(t => keptIndices.Contains(t.Index)).ToList();
+        var toClose = openTabs
+            .Where(t => !keptIndices.Contains(t.Index))
+            .OrderByDescending(t => t.CenterX)
+            .ToList();
+
+        if (toKeep.Count == 0 || toClose.Count == openTabs.Count)
+            return (false, toKeep, new(), new(), "Safety abort: refusing to close every open browser tab.");
+
+        return (true, toKeep, toClose, new(),
+            $"Verified keep ({toKeep.Count}): {string.Join(", ", toKeep.Select(t => $"\"{t.Title}\""))}; closing ({toClose.Count}) right-to-left.");
+    }
+
+    internal static (bool SafeToExecute, List<BrowserTabInfo> TabsToCloseRightToLeft, string Reason) PlanCloseMatchingTabs(
+        IReadOnlyList<BrowserTabInfo> openTabs,
+        IReadOnlyList<string> targetQueries)
+    {
+        var cleanQueries = (targetQueries ?? Array.Empty<string>())
+            .Where(q => !string.IsNullOrWhiteSpace(q))
+            .Select(q => q.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        if (openTabs == null || openTabs.Count == 0)
+            return (false, new(), "No visible browser tabs detected via UIA.");
+        if (cleanQueries.Count == 0)
+            return (false, new(), "target_tabs list is empty.");
+
+        var toClose = openTabs
+            .Where(t => cleanQueries.Any(q => DoesBrowserTabMatchQuery(t.Title, q)))
+            .OrderByDescending(t => t.CenterX)
+            .ToList();
+
+        if (toClose.Count == 0)
+        {
+            var tabList = string.Join(" | ", openTabs.Select(t => $"[{t.Index}] \"{t.Title}\""));
+            return (false, new(), $"No open tab matched {string.Join(", ", cleanQueries)}. Open tabs: {tabList}");
+        }
+
+        return (true, toClose, $"Matched {toClose.Count} tab(s) to close right-to-left.");
+    }
 
     internal static (string Query, string? ProcHint) NormalizeWindowQuery(string titleContains)
     {

@@ -61,18 +61,69 @@ public sealed class AdaptiveModelRouter
         RegexOptions.Compiled);
 
     private static readonly Regex ConversationalCommentaryRegex = new(
-        @"(?i)(?:\b(?:helal\s+olsun|aferin|eline\s+sağlık|bravo|harikasın|süpersin|güzel\s+geçti|iyi\s+geçti|anladığım\s+kadarıyla|sıkıntı\s+yaşıyorsun|açacağım|göstereceğim|deneyeceğim|bakacağım|alacağım|geçemedik|yapamadık|yapamadım|kaldın\s+sen|ama\s+neyse)\b)",
+        @"(?i)(?:\b(?:helal\s+olsun|aferin|eline\s+sağlık|bravo|harikasın|süpersin|güzel\s+geçti|iyi\s+geçti|anladığım\s+kadarıyla|sıkıntı\s+yaşıyorsun|açacağım|göstereceğim|deneyeceğim|bakacağım|alacağım|geçemedik|yapamadık|yapamadım|kaldın\s+sen|ama\s+neyse|görev\s+başarısız|başarısız|hatalı|yanlış\s+(?:yaptın|anladın|kapattın|açtın|tıkladın|seçtin)|sapıtıyorsun|kafayı\s+yedin|niye\s+böyle|ne\s+alaka|neyi\s+yanlış\s+anlıyorsun|task\s+failed|you\s+didn'?t|that\s+was\s+wrong)\b)",
         RegexOptions.Compiled);
+
+    // Strip negated Turkish/English report verbs ("kapatmadı", "açmadı", "yapmadı", "didn't close")
+    // before checking affirmative RoutineDesktopIndicators so post-task failure critiques NEVER launch new rogue actions!
+    private static readonly Regex NegatedTurkishReportVerbRegex = new(
+        @"(?i)\b(?:[a-zçğıöşü]{2,}(?:madı\w*|medi\w*|mamış\w*|memiş\w*|mıyor\w*|miyor\w*|muyor\w*|müyor\w*)|(?:didn'?t|did\s+not|failed\s+to)\s+[a-z]{2,})\b",
+        RegexOptions.Compiled);
+
+    internal static string StripNegatedTurkishReportVerbs(string? text)
+        => string.IsNullOrWhiteSpace(text) ? string.Empty : NegatedTurkishReportVerbRegex.Replace(text, " ");
+
+    internal static bool IsVagueCutOffUtterance(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return false;
+        var clean = Regex.Replace(text.Trim().ToLowerInvariant().TrimEnd('.', '!', '?'), @"\s+", " ");
+        // Catch cut-off "bir şey yap(ma)" or "ben bildiriyorum, bir şey yap" with no actual target/app!
+        return Regex.IsMatch(clean, @"^(?:(?:ben\s+)?bildiriyorum[, ]+)?(?:bir\s+şey|bi\s*şey|bişey)\s+yap$");
+    }
 
     internal static bool IsConversationalCommentary(string? text)
     {
         if (string.IsNullOrWhiteSpace(text)) return false;
         var trimmed = text.Trim();
+        if (IsVagueCutOffUtterance(trimmed)) return true;
         if (!ConversationalCommentaryRegex.IsMatch(trimmed)) return false;
+        // Strip negated past/progressive verbs first ("kapatmadı" is NOT an imperative "kapat"!)
+        var stripped = StripNegatedTurkishReportVerbs(trimmed);
         // If user ALSO gave an explicit imperative command to the agent ("başka test açacağım, hadi başla"), let desktop routing win!
-        if (Regex.IsMatch(trimmed, @"(?i)\b(başla\w*|tıklar\s*mısın|yapar\s*mısın|açar\s*mısın|kapat(?:ır\s*mısın)?|yazar\s*mısın|kaydır\w*|durdur\w*|devam\s+et|dene\s*$|start|click|open)\b"))
+        if (Regex.IsMatch(stripped, @"(?i)\b(başla\w*|tıklar\s*mısın|yapar\s*mısın|açar\s*mısın|kapat(?:ır\s*mısın|\s+şimdi|\s+tekrar|$)|yazar\s*mısın|kaydır\w*|durdur\w*|devam\s+et|tekrar\s+(?:yap|dene|kapat|aç)|dene\s*$|start|click|open)\b"))
             return false;
         return true;
+    }
+
+    internal static MidTaskSpeechAction ResolveMidTaskDecision(
+        string chosen,
+        double conf,
+        double noiseProb,
+        string lowerUtterance)
+    {
+        if (noiseProb >= 0.72 || chosen == "ignore_noise")
+            return MidTaskSpeechAction.IgnoreNoise;
+
+        if (chosen == "steer_active_task" && conf < 0.45 && !ExplicitMidTaskSteerKeywords.IsMatch(lowerUtterance))
+            return MidTaskSpeechAction.IgnoreNoise;
+
+        // Guard active tasks against ultra-low-confidence (<0.55) misheard STT glitches killing a running task (e.g. "Bir sayfa indi." conf=0.15)!
+        if (chosen == "replace_new_task")
+        {
+            bool hasClearSwitchOrVerb = InstantMidTaskSwitchRegex.IsMatch(lowerUtterance) ||
+                                        ExplicitImperativeActionRegex.IsMatch(StripNegatedTurkishReportVerbs(lowerUtterance));
+            if (conf < 0.35 && !InstantMidTaskSwitchRegex.IsMatch(lowerUtterance))
+                return MidTaskSpeechAction.IgnoreNoise;
+            if (conf < 0.55 && !hasClearSwitchOrVerb)
+                return MidTaskSpeechAction.IgnoreNoise;
+        }
+
+        return chosen switch
+        {
+            "replace_new_task" => MidTaskSpeechAction.ReplaceNewTask,
+            "parallel_chat" => MidTaskSpeechAction.ParallelChat,
+            _ => MidTaskSpeechAction.SteerActiveTask
+        };
     }
 
     internal static bool IsReadOnlyScreenQuestion(string? text)
@@ -163,18 +214,14 @@ public sealed class AdaptiveModelRouter
             double conf = ans.Confidence ?? 0.0;
             var chosen = ans.Choice ?? "steer_active_task";
 
-            // ONLY drop genuine noise/filler — NEVER interrupt with canned robotic "Clarify" text when user gave real speech!
-            if (noiseProb >= 0.72 || chosen == "ignore_noise")
-                return (MidTaskSpeechAction.IgnoreNoise, $"Decisions mid-task noise={noiseProb:F2}, conf={conf:F2}, choice={chosen}.");
+            var resolved = ResolveMidTaskDecision(chosen, conf, noiseProb, lower);
+            if (resolved == MidTaskSpeechAction.IgnoreNoise)
+                return (MidTaskSpeechAction.IgnoreNoise, $"Decisions mid-task filtered (noise={noiseProb:F2}, conf={conf:F2}, choice={chosen}).");
 
-            // Drop very-low-confidence (<0.45) ambiguous STT glitches (e.g., "Biraz daha iyi." conf=0.33) so they never pollute an active batch!
-            if (chosen == "steer_active_task" && conf < 0.45 && !ExplicitMidTaskSteerKeywords.IsMatch(lower))
-                return (MidTaskSpeechAction.IgnoreNoise, $"Decisions low-confidence steering glitch ignored (conf={conf:F2}).");
-
-            return chosen switch
+            return resolved switch
             {
-                "replace_new_task" => (MidTaskSpeechAction.ReplaceNewTask, $"Decisions ({dec.LatencyMs}ms, conf={conf:F2}) -> replace_new_task."),
-                "parallel_chat" => (MidTaskSpeechAction.ParallelChat, $"Decisions ({dec.LatencyMs}ms, conf={conf:F2}) -> parallel_chat."),
+                MidTaskSpeechAction.ReplaceNewTask => (MidTaskSpeechAction.ReplaceNewTask, $"Decisions ({dec.LatencyMs}ms, conf={conf:F2}) -> replace_new_task."),
+                MidTaskSpeechAction.ParallelChat => (MidTaskSpeechAction.ParallelChat, $"Decisions ({dec.LatencyMs}ms, conf={conf:F2}) -> parallel_chat."),
                 _ => (MidTaskSpeechAction.SteerActiveTask, $"Decisions ({dec.LatencyMs}ms, conf={conf:F2}) -> steer_active_task.")
             };
         }
@@ -229,9 +276,10 @@ public sealed class AdaptiveModelRouter
 
         bool isText = origin == InputOrigin.Text;
         bool isReadOnlyQuestion = IsReadOnlyScreenQuestion(userCommand) || IsConversationalCommentary(userCommand);
-        bool hasComplexSignal = !isReadOnlyQuestion && ComplexIndicators.Matches(userCommand).Select(m => m.Value).Distinct().Count() >= 2;
+        string commandForPositiveSignals = StripNegatedTurkishReportVerbs(userCommand);
+        bool hasComplexSignal = !isReadOnlyQuestion && ComplexIndicators.Matches(commandForPositiveSignals).Select(m => m.Value).Distinct().Count() >= 2;
         bool hasLiveLookupSignal = LiveWebLookupIndicators.IsMatch(userCommand);
-        bool hasRoutineSignal = !isReadOnlyQuestion && (RoutineDesktopIndicators.IsMatch(userCommand) || hasLiveLookupSignal);
+        bool hasRoutineSignal = !isReadOnlyQuestion && (RoutineDesktopIndicators.IsMatch(commandForPositiveSignals) || hasLiveLookupSignal);
         bool hasChatSignal = isReadOnlyQuestion || (ChatOnlyIndicators.IsMatch(userCommand) && !hasRoutineSignal);
         if (Regex.IsMatch(userCommand, @"(?i)\b(şimdi buraya ne yazmak istersin|ne düşünüyorsun|ne görüyorsun|what do you see|ne yazmamı önerirsin)\b") &&
             !Regex.IsMatch(userCommand, @"(?i)\b(sonra|ardından|then|ve|and)\b"))

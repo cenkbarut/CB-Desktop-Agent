@@ -269,6 +269,14 @@ public sealed class ActionSafetyPolicy
         if (control && Match(label, @"^(yorum yap|post comment|reply|yanıtla|comment)\b") &&
             Asked(@"\b(beğen\w*|göster|oku|bak|like|show|read)\b") && !Asked(@"\b(yorum yap|yanıtla|reply|post)\b"))
             return Deny("comment");
+        if (action.Type == "browser_tabs")
+        {
+            var tabMode = (action.Mode ?? "list").Trim().ToLowerInvariant();
+            if (tabMode is "keep_only" or "close_matching" &&
+                !Asked(@"\b(kapat\w*|close|temizle\w*|hariç|dışında|except|keep|koru|bırak|sekme\w*|tab\w*)\b"))
+                return Deny("unrequested tab close");
+            return (ActionRiskLevel.SafeAuto, "routine", "Browser tab operation within active task scope.");
+        }
         if (action.Type == "close_all_windows" && (label.Length == 0 ||
             !Asked(@"\b(tüm|hepsi\w*|bütün|tamamen|all|every)\b") || !Asked(@"\b(kapat\w*|close)\b")))
             return Deny("bulk close");
@@ -318,8 +326,8 @@ public sealed class ActionSafetyPolicy
             !Asked(@"\b(üzerine yaz|overwrite|replace|değiştir|move|taşı|kaydet\w*|rapor\w*|güncelle\w*|işle\w*|düzenle\w*|ekle\w*|save|update|write)\b"))
             return Deny("overwrite/move");
         if ((action.Type == "close_window" || keys is "alt+f4" or "ctrl+w") &&
-            !Match(title, @"(?i)lisans|license|satın al|unlock|popup|uyarı|bilgi|dialog|modal|cookie|izin") &&
-            !Match(label + " " + action.Description, @"(?i)popup|modal|banner|cookie|reklam|ad|dialog|bildirim") &&
+            !Match(title, @"(?i)lisans|license|satın al|unlock|popup|uyarı|bilgi|dialog|modal|cookie|çerez|izin|bildirim|takvim|kabuk|shell") &&
+            !Match(label + " " + action.Description, @"(?i)popup|modal|banner|cookie|çerez|reklam|ad|dialog|bildirim|takvim|toast|flyout|engel|obstacle|overlay|skip|atla|dismiss") &&
             !Asked(@"\b(kapat\w*|çık\w*|close|exit|quit|leave|dismiss|schließen|fermer|cerrar|chiudi|fechar|закро\w*|关闭|閉じ\w*|أغلق|փակիր)\b"))
             return Deny("close");
 

@@ -393,7 +393,175 @@ public sealed class ScreenCaptureEngine : IDisposable
         ScreenSnapshot StoryboardSnapshot,
         List<TemporalFrameEvent> Events,
         long DurationMs,
-        int SampledFrames);
+        int SampledFrames,
+        bool WindowOrTabChanged = false,
+        string? ChangedToTitle = null);
+
+    public sealed record DominantDiffCluster(
+        bool Changed,
+        int CenterX,
+        int CenterY,
+        int BoxW,
+        int BoxH,
+        int ClusterChangedSamples,
+        double GlobalDiffRatio);
+
+    /// <summary>
+    /// Fast (<1.5ms CPU via LockBits), noise-immune dominant-cluster pixel diff analyzer.
+    /// Bins changed pixels into a 32x32 coarse grid and picks the densest 3x3 cluster so
+    /// tiny UI counters ("Remaining 29", timers, progress bars) NEVER skew the target bullseye!
+    /// Also reports GlobalDiffRatio so callers detect full-screen results transitions cleanly.
+    /// </summary>
+    internal static unsafe DominantDiffCluster AnalyzeDominantDiffCluster(
+        Bitmap baseline,
+        Bitmap current,
+        int pixelDeltaThreshold = 26,
+        int sampleStep = 4,
+        int? excludeX = null,
+        int? excludeY = null,
+        int excludeRadiusPx = 0)
+    {
+        if (baseline.Width != current.Width || baseline.Height != current.Height || baseline.Width <= 0 || baseline.Height <= 0)
+            return new DominantDiffCluster(false, 0, 0, 0, 0, 0, 0);
+
+        int w = baseline.Width;
+        int h = baseline.Height;
+        int step = Math.Clamp(sampleStep, 1, 16);
+        int exR2 = excludeRadiusPx > 0 ? excludeRadiusPx * excludeRadiusPx : 0;
+        const int cellSize = 32;
+        int cols = (w + cellSize - 1) / cellSize;
+        int rows = (h + cellSize - 1) / cellSize;
+        var gridCounts = new int[cols * rows];
+        var rect = new Rectangle(0, 0, w, h);
+
+        BitmapData? bData = null;
+        BitmapData? cData = null;
+        try
+        {
+            bData = baseline.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+            cData = current.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+
+            byte* bPtr = (byte*)bData.Scan0;
+            byte* cPtr = (byte*)cData.Scan0;
+            int bStride = bData.Stride;
+            int cStride = cData.Stride;
+            int threshold3 = pixelDeltaThreshold * 3;
+
+            int globalChanged = 0, total = 0;
+            for (int y = 0; y < h; y += step)
+            {
+                byte* bRow = bPtr + y * bStride;
+                byte* cRow = cPtr + y * cStride;
+                int gRow = (y / cellSize) * cols;
+                for (int x = 0; x < w; x += step)
+                {
+                    total++;
+                    int off = x * 3;
+                    int diff = Math.Abs(bRow[off] - cRow[off]) +
+                               Math.Abs(bRow[off + 1] - cRow[off + 1]) +
+                               Math.Abs(bRow[off + 2] - cRow[off + 2]);
+                    if (diff < threshold3) continue;
+
+                    globalChanged++;
+                    if (exR2 > 0 && excludeX.HasValue && excludeY.HasValue)
+                    {
+                        int ddx = x - excludeX.Value;
+                        int ddy = y - excludeY.Value;
+                        if (ddx * ddx + ddy * ddy <= exR2)
+                            continue;
+                    }
+                    gridCounts[gRow + (x / cellSize)]++;
+                }
+            }
+
+            if (globalChanged == 0 || total == 0)
+                return new DominantDiffCluster(false, 0, 0, 0, 0, 0, 0);
+
+            double globalRatio = (double)globalChanged / total;
+
+            // Find the 3x3 coarse cell neighborhood with the highest changed-pixel density
+            int bestCol = -1, bestRow = -1, bestScore = 0;
+            for (int r = 0; r < rows; r++)
+            {
+                for (int c = 0; c < cols; c++)
+                {
+                    int centerCount = gridCounts[r * cols + c];
+                    if (centerCount == 0) continue;
+                    int score = 0;
+                    int r0 = Math.Max(0, r - 1), r1 = Math.Min(rows - 1, r + 1);
+                    int c0 = Math.Max(0, c - 1), c1 = Math.Min(cols - 1, c + 1);
+                    for (int rr = r0; rr <= r1; rr++)
+                        for (int cc = c0; cc <= c1; cc++)
+                            score += gridCounts[rr * cols + cc];
+                    if (score > bestScore)
+                    {
+                        bestScore = score;
+                        bestCol = c;
+                        bestRow = r;
+                    }
+                }
+            }
+
+            if (bestCol < 0 || bestScore == 0)
+                return new DominantDiffCluster(false, 0, 0, 0, 0, 0, globalRatio);
+
+            // Second tight pass ONLY inside a +/-2 cell (<=160x160px) window around the peak cluster for exact sub-pixel centroid
+            int winMinX = Math.Max(0, (bestCol - 2) * cellSize);
+            int winMaxX = Math.Min(w - 1, (bestCol + 3) * cellSize - 1);
+            int winMinY = Math.Max(0, (bestRow - 2) * cellSize);
+            int winMaxY = Math.Min(h - 1, (bestRow + 3) * cellSize - 1);
+            int startY = (winMinY / step) * step;
+            int startX = (winMinX / step) * step;
+
+            long sumX = 0, sumY = 0;
+            int minX = w, minY = h, maxX = -1, maxY = -1;
+            int clusterChanged = 0;
+
+            for (int y = startY; y <= winMaxY; y += step)
+            {
+                byte* bRow = bPtr + y * bStride;
+                byte* cRow = cPtr + y * cStride;
+                for (int x = startX; x <= winMaxX; x += step)
+                {
+                    if (exR2 > 0 && excludeX.HasValue && excludeY.HasValue)
+                    {
+                        int ddx = x - excludeX.Value;
+                        int ddy = y - excludeY.Value;
+                        if (ddx * ddx + ddy * ddy <= exR2)
+                            continue;
+                    }
+                    int off = x * 3;
+                    int diff = Math.Abs(bRow[off] - cRow[off]) +
+                               Math.Abs(bRow[off + 1] - cRow[off + 1]) +
+                               Math.Abs(bRow[off + 2] - cRow[off + 2]);
+                    if (diff >= threshold3)
+                    {
+                        clusterChanged++;
+                        sumX += x;
+                        sumY += y;
+                        if (x < minX) minX = x;
+                        if (y < minY) minY = y;
+                        if (x > maxX) maxX = x;
+                        if (y > maxY) maxY = y;
+                    }
+                }
+            }
+
+            if (clusterChanged == 0)
+                return new DominantDiffCluster(false, 0, 0, 0, 0, 0, globalRatio);
+
+            int cx = (int)Math.Round((double)sumX / clusterChanged);
+            int cy = (int)Math.Round((double)sumY / clusterChanged);
+            int bw = Math.Max(1, maxX - minX + step);
+            int bh = Math.Max(1, maxY - minY + step);
+            return new DominantDiffCluster(true, cx, cy, bw, bh, clusterChanged, globalRatio);
+        }
+        finally
+        {
+            if (bData != null) baseline.UnlockBits(bData);
+            if (cData != null) current.UnlockBits(cData);
+        }
+    }
 
     /// <summary>
     /// Fast, laptop-cool (1-2ms CPU via LockBits stride sampling) pixel diff analyzer between two equal-sized bitmaps.
@@ -568,6 +736,10 @@ public sealed class ScreenCaptureEngine : IDisposable
         var keyFrames = new List<(Bitmap Frame, TemporalFrameEvent Meta)>();
         Bitmap? baseline = null;
         Bitmap? lastCaptured = null;
+        var initialHwnd = referenceSnapshot.ActiveWindowHandle;
+        var initialTitle = referenceSnapshot.ActiveWindowTitle;
+        bool windowOrTabChanged = false;
+        string? changedToTitle = null;
 
         try
         {
@@ -577,16 +749,27 @@ public sealed class ScreenCaptureEngine : IDisposable
             if (triggerActionBeforeWatch != null)
             {
                 await triggerActionBeforeWatch().ConfigureAwait(false);
-                await Task.Delay(55, ct).ConfigureAwait(false);
-                // Re-anchor baseline right after trigger click settles if Start button disappeared
-                using var postTrigger = CaptureRoiBitmap(roiScreenBounds);
-                if (postTrigger != null)
+                await Task.Delay(75, ct).ConfigureAwait(false);
+
+                var (postHwnd, postTitle, _) = GetActiveWindowInfo();
+                if ((initialHwnd != IntPtr.Zero && postHwnd != initialHwnd) ||
+                    Automation.ComputerUseEngine.IsSignificantTitleChange(initialTitle, postTitle))
                 {
-                    var triggerDiff = AnalyzeBitmapPixelDiff(baseline, postTrigger, pixelDeltaThreshold: 26, sampleStep: 4);
-                    if (triggerDiff.Changed && triggerDiff.DiffRatio > 0.04)
+                    windowOrTabChanged = true;
+                    changedToTitle = postTitle;
+                }
+                else
+                {
+                    // Re-anchor baseline right after trigger click settles (e.g., Start button disappears -> empty 3x3 grid)
+                    using var postTrigger = CaptureRoiBitmap(roiScreenBounds);
+                    if (postTrigger != null)
                     {
-                        baseline.Dispose();
-                        baseline = (Bitmap)postTrigger.Clone();
+                        var triggerDiff = AnalyzeBitmapPixelDiff(baseline, postTrigger, pixelDeltaThreshold: 26, sampleStep: 4);
+                        if (triggerDiff.Changed && triggerDiff.DiffRatio > 0.04)
+                        {
+                            baseline.Dispose();
+                            baseline = (Bitmap)postTrigger.Clone();
+                        }
                     }
                 }
             }
@@ -594,30 +777,58 @@ public sealed class ScreenCaptureEngine : IDisposable
             var sw = Stopwatch.StartNew();
             int sampled = 0;
             long lastEventMs = -500;
+            long lastReturnedToBaselineMs = -1;
             bool inActiveFlash = false;
 
-            while (!ct.IsCancellationRequested && sw.ElapsedMilliseconds < clampedDuration && keyFrames.Count < clampedMaxFrames)
+            while (!ct.IsCancellationRequested && !windowOrTabChanged && sw.ElapsedMilliseconds < clampedDuration && keyFrames.Count < clampedMaxFrames)
             {
+                // Abort immediately if the active window or browser tab unexpectedly switched during recording
+                if (sampled % 4 == 0)
+                {
+                    var (curHwnd, curTitle, _) = GetActiveWindowInfo();
+                    if ((initialHwnd != IntPtr.Zero && curHwnd != initialHwnd) ||
+                        Automation.ComputerUseEngine.IsSignificantTitleChange(initialTitle, curTitle))
+                    {
+                        windowOrTabChanged = true;
+                        changedToTitle = curTitle;
+                        break;
+                    }
+                }
+
                 using var probe = CaptureRoiBitmap(roiScreenBounds);
                 sampled++;
                 if (probe != null)
                 {
-                    var diffBase = AnalyzeBitmapPixelDiff(baseline, probe, pixelDeltaThreshold: 28, sampleStep: 4);
-                    bool significantVsBase = diffBase.Changed && diffBase.DiffRatio >= 0.008 && diffBase.BoxW >= 12 && diffBase.BoxH >= 12;
+                    var diffBase = AnalyzeDominantDiffCluster(baseline, probe, pixelDeltaThreshold: 28, sampleStep: 4);
+                    bool significantVsBase = diffBase.Changed && diffBase.ClusterChangedSamples >= 8 &&
+                                             diffBase.GlobalDiffRatio >= 0.006 && diffBase.GlobalDiffRatio <= 0.65 &&
+                                             diffBase.BoxW >= 14 && diffBase.BoxH >= 14;
 
                     if (significantVsBase)
                     {
+                        lastReturnedToBaselineMs = -1;
                         bool distinctFromLast = lastCaptured == null;
                         if (lastCaptured != null)
                         {
-                            var diffPrev = AnalyzeBitmapPixelDiff(lastCaptured, probe, pixelDeltaThreshold: 28, sampleStep: 4);
-                            distinctFromLast = diffPrev.Changed && diffPrev.DiffRatio >= 0.008 && (sw.ElapsedMilliseconds - lastEventMs) >= 180;
+                            var diffPrev = AnalyzeDominantDiffCluster(lastCaptured, probe, pixelDeltaThreshold: 28, sampleStep: 4);
+                            distinctFromLast = diffPrev.Changed && diffPrev.ClusterChangedSamples >= 8 &&
+                                               diffPrev.GlobalDiffRatio >= 0.008 && (sw.ElapsedMilliseconds - lastEventMs) >= 180;
                         }
 
                         if (!inActiveFlash || distinctFromLast)
                         {
-                            int screenCx = roiScreenBounds.Left + diffBase.CenterX;
-                            int screenCy = roiScreenBounds.Top + diffBase.CenterY;
+                            // Wait one crisp 35ms peak-settle tick so animations/flashes are captured at peak brightness!
+                            await Task.Delay(35, ct).ConfigureAwait(false);
+                            using var peakProbe = CaptureRoiBitmap(roiScreenBounds);
+                            var useFrame = peakProbe ?? probe;
+                            var peakDiff = peakProbe != null
+                                ? AnalyzeDominantDiffCluster(baseline, peakProbe, pixelDeltaThreshold: 28, sampleStep: 4)
+                                : diffBase;
+                            if (!peakDiff.Changed || peakDiff.ClusterChangedSamples < 6)
+                                peakDiff = diffBase;
+
+                            int screenCx = roiScreenBounds.Left + peakDiff.CenterX;
+                            int screenCy = roiScreenBounds.Top + peakDiff.CenterY;
                             int imgCx = referenceSnapshot.VirtualWidth > 0
                                 ? Math.Clamp((int)Math.Round((screenCx - referenceSnapshot.VirtualLeft) * (double)referenceSnapshot.Width / referenceSnapshot.VirtualWidth), 0, Math.Max(0, referenceSnapshot.Width - 1))
                                 : screenCx;
@@ -630,9 +841,9 @@ public sealed class ScreenCaptureEngine : IDisposable
                                 sw.ElapsedMilliseconds,
                                 screenCx, screenCy,
                                 imgCx, imgCy,
-                                diffBase.BoxW, diffBase.BoxH,
-                                diffBase.DiffRatio);
-                            var cloned = (Bitmap)probe.Clone();
+                                peakDiff.BoxW, peakDiff.BoxH,
+                                peakDiff.GlobalDiffRatio);
+                            var cloned = (Bitmap)useFrame.Clone();
                             keyFrames.Add((cloned, meta));
                             lastCaptured = cloned;
                             lastEventMs = sw.ElapsedMilliseconds;
@@ -642,12 +853,19 @@ public sealed class ScreenCaptureEngine : IDisposable
                     else
                     {
                         // Returned to baseline -> next flash on the SAME tile will be captured cleanly!
+                        if (inActiveFlash && lastReturnedToBaselineMs < 0)
+                            lastReturnedToBaselineMs = sw.ElapsedMilliseconds;
                         inActiveFlash = false;
                         lastCaptured = null;
+
+                        // Early-exit once >=1 flash finished and ROI stays completely quiet for 1150ms (saves 2-4s/level!)
+                        if (keyFrames.Count > 0 && lastReturnedToBaselineMs > 0 &&
+                            (sw.ElapsedMilliseconds - lastReturnedToBaselineMs) >= 1150)
+                            break;
                     }
                 }
 
-                await Task.Delay(45, ct).ConfigureAwait(false);
+                await Task.Delay(40, ct).ConfigureAwait(false);
             }
 
             sw.Stop();
@@ -674,10 +892,11 @@ public sealed class ScreenCaptureEngine : IDisposable
                     ActiveWindowTitle = referenceSnapshot.ActiveWindowTitle,
                     ActiveProcessName = referenceSnapshot.ActiveProcessName,
                     IsRegionalCrop = true,
+                    IsTemporalStoryboard = true,
                     CapturedAt = DateTimeOffset.UtcNow,
                     CaptureDurationMs = sw.ElapsedMilliseconds
                 };
-                return new TemporalStoryboardResult(emptySnap, new List<TemporalFrameEvent>(), sw.ElapsedMilliseconds, sampled);
+                return new TemporalStoryboardResult(emptySnap, new List<TemporalFrameEvent>(), sw.ElapsedMilliseconds, sampled, windowOrTabChanged, changedToTitle);
             }
 
             using var storyboardBmp = ComposeNumberedStoryboard(keyFrames);
@@ -696,6 +915,7 @@ public sealed class ScreenCaptureEngine : IDisposable
                 ActiveWindowTitle = referenceSnapshot.ActiveWindowTitle,
                 ActiveProcessName = referenceSnapshot.ActiveProcessName,
                 IsRegionalCrop = true,
+                IsTemporalStoryboard = true,
                 CapturedAt = DateTimeOffset.UtcNow,
                 CaptureDurationMs = sw.ElapsedMilliseconds
             };
@@ -703,7 +923,9 @@ public sealed class ScreenCaptureEngine : IDisposable
                 boardSnap,
                 keyFrames.Select(k => k.Meta).ToList(),
                 sw.ElapsedMilliseconds,
-                sampled);
+                sampled,
+                windowOrTabChanged,
+                changedToTitle);
         }
         finally
         {
