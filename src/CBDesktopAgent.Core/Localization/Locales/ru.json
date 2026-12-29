@@ -257,5 +257,9 @@
   "set_sec_diag": "Телеметрия и диагностика",
   "set_btn_refresh_diag": "Refresh Telemetry",
   "set_about_dev": "Разработчик: Cenk Barut",
-  "wiz_step_fmt": "Шаг {0} / {1} — {2}"
+  "wiz_step_fmt": "Шаг {0} / {1} — {2}",
+  "msg_response_filtered": "Ответ остановлен фильтром содержимого.",
+  "msg_response_token_limit": "Ответ достиг предельного объёма.",
+  "msg_response_interrupted": "Ответ прерван до завершения.",
+  "msg_confirm_launch": "Разрешить запуск этого приложения?"
 }

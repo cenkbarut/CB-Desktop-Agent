@@ -1,3 +1,4 @@
+using System.Threading.Channels;
 using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json.Nodes;
@@ -25,10 +26,12 @@ public sealed class RealtimeClient : IDisposable
     private ClientWebSocket? _ws;
     private CancellationTokenSource? _cts;
     private Task? _receiveLoop;
+    private Task? _microphoneLoop;
+    private Channel<byte[]>? _microphoneQueue;
+    private readonly SemaphoreSlim _connectionGate = new(1, 1);
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, ClientWebSocket> _toolSessions = new();
     private readonly SemaphoreSlim _sendLock = new(1, 1);
     private volatile bool _connected;
-    private string _lastInstructions = string.Empty;
     private DateTimeOffset _speechStoppedAt = DateTimeOffset.MinValue;
 
     public bool IsConnected => _connected && _ws?.State == WebSocketState.Open;
@@ -50,48 +53,72 @@ public sealed class RealtimeClient : IDisposable
         _budget = budget;
     }
 
-    public async Task ConnectAsync(string instructions, CancellationToken ct = default)
+    public async Task ConnectAsync(string instructions, CancellationToken ct = default, bool transcriptOnly = false)
     {
-        _lastInstructions = instructions;
-        if (IsConnected) return;
-
-        var apiKey = _secrets.LoadApiKey();
-        if (string.IsNullOrWhiteSpace(apiKey))
-        {
-            StatusChanged?.Invoke("API key missing");
-            return;
-        }
-
-        await DisconnectAsync().ConfigureAwait(false);
-        _cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-
-        var wsUrl = _settings.OpenAiBaseUrl
-            .Replace("https://", "wss://", StringComparison.OrdinalIgnoreCase)
-            .Replace("http://", "ws://", StringComparison.OrdinalIgnoreCase)
-            .TrimEnd('/') + $"/realtime?model={Uri.EscapeDataString(_settings.RealtimeModelId)}";
-
-        _ws = new ClientWebSocket();
-        _ws.Options.SetRequestHeader("Authorization", $"Bearer {apiKey}");
-
+        await _connectionGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            await _ws.ConnectAsync(new Uri(wsUrl), _cts.Token).ConfigureAwait(false);
-            _connected = true;
-            StatusChanged?.Invoke("Realtime connected");
+            if (IsConnected) return;
 
-            await SendSessionUpdateAsync(instructions, _cts.Token).ConfigureAwait(false);
-            _receiveLoop = Task.Run(() => ReceiveLoopAsync(_cts.Token));
+            var apiKey = _secrets.LoadApiKey();
+            if (string.IsNullOrWhiteSpace(apiKey))
+            {
+                StatusChanged?.Invoke("API key missing");
+                return;
+            }
+
+            await DisconnectCoreAsync().ConfigureAwait(false);
+            _cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+
+            var wsUrl = _settings.OpenAiBaseUrl
+                .Replace("https://", "wss://", StringComparison.OrdinalIgnoreCase)
+                .Replace("http://", "ws://", StringComparison.OrdinalIgnoreCase)
+                .TrimEnd('/') + $"/realtime?model={Uri.EscapeDataString(_settings.RealtimeModelId)}";
+
+            _ws = new ClientWebSocket();
+            _ws.Options.SetRequestHeader("Authorization", $"Bearer {apiKey}");
+
+            try
+            {
+                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+                deadline.CancelAfter(TimeSpan.FromSeconds(10));
+                await _ws.ConnectAsync(new Uri(wsUrl), deadline.Token).ConfigureAwait(false);
+                _connected = true;
+                StatusChanged?.Invoke("Realtime connected");
+
+                await SendSessionUpdateAsync(instructions, deadline.Token, transcriptOnly).ConfigureAwait(false);
+                var queue = Channel.CreateBounded<byte[]>(new BoundedChannelOptions(32)
+                {
+                    SingleReader = true,
+                    FullMode = BoundedChannelFullMode.DropOldest
+                });
+                var sessionToken = _cts.Token;
+                var socket = _ws;
+                Volatile.Write(ref _microphoneQueue, queue);
+                _microphoneLoop = SendMicrophoneFramesAsync(queue.Reader, socket, sessionToken);
+                _receiveLoop = Task.Run(() => ReceiveLoopAsync(sessionToken, transcriptOnly));
+            }
+            catch (Exception ex)
+            {
+                await DisconnectCoreAsync().ConfigureAwait(false);
+                StatusChanged?.Invoke("Realtime error");
+                ErrorOccurred?.Invoke($"Realtime connection failed: {DpapiSecretStore.RedactSecrets(ex.Message)}");
+            }
         }
-        catch (Exception ex)
+        finally
         {
-            _connected = false;
-            StatusChanged?.Invoke("Realtime error");
-            ErrorOccurred?.Invoke($"Realtime connection failed: {DpapiSecretStore.RedactSecrets(ex.Message)}");
+            _connectionGate.Release();
         }
     }
 
-    private async Task SendSessionUpdateAsync(string instructions, CancellationToken ct)
+    private async Task SendSessionUpdateAsync(string instructions, CancellationToken ct, bool transcriptOnly)
     {
+        if (transcriptOnly)
+        {
+            await SendJsonAsync(BuildTranscriptOnlySession(_settings), ct).ConfigureAwait(false);
+            return;
+        }
+
         var sessionUpdate = new JsonObject
         {
             ["type"] = "session.update",
@@ -229,17 +256,73 @@ public sealed class RealtimeClient : IDisposable
         await SendJsonAsync(sessionUpdate, ct).ConfigureAwait(false);
     }
 
-    public async Task AppendMicrophonePcm24kAsync(byte[] pcmBytes, CancellationToken ct = default)
+    internal static JsonObject BuildTranscriptOnlySession(AppSettings settings)
     {
-        if (!IsConnected || pcmBytes.Length == 0) return;
-        if (!_budget.CanSpend(0.001m, out _)) return;
+        var transcription = new JsonObject { ["model"] = "gpt-transcribe" };
+        var primary = settings.AiCommandLanguage.Split('-', '_')[0].ToLowerInvariant();
+        if (primary.Length == 2 && primary.All(char.IsAsciiLetter))
+            transcription["language"] = primary;
 
-        var msg = new JsonObject
+        return new JsonObject
         {
-            ["type"] = "input_audio_buffer.append",
-            ["audio"] = Convert.ToBase64String(pcmBytes)
+            ["type"] = "session.update",
+            ["session"] = new JsonObject
+            {
+                ["type"] = "realtime",
+                ["output_modalities"] = new JsonArray("text"),
+                ["tool_choice"] = "none",
+                ["tools"] = new JsonArray(),
+                ["audio"] = new JsonObject
+                {
+                    ["input"] = new JsonObject
+                    {
+                        ["format"] = new JsonObject { ["type"] = "audio/pcm", ["rate"] = 24000 },
+                        ["noise_reduction"] = new JsonObject { ["type"] = "near_field" },
+                        ["transcription"] = transcription,
+                        ["turn_detection"] = new JsonObject
+                        {
+                            ["type"] = "server_vad",
+                            ["prefix_padding_ms"] = settings.VadPreSpeechBufferMs,
+                            ["silence_duration_ms"] = Math.Clamp(settings.VadSilenceEndMs, 280, 500),
+                            ["create_response"] = false,
+                            ["interrupt_response"] = false
+                        }
+                    }
+                }
+            }
         };
-        await SendJsonAsync(msg, ct).ConfigureAwait(false);
+    }
+
+    public Task AppendMicrophonePcm24kAsync(byte[] pcmBytes, CancellationToken ct = default)
+    {
+        if (!ct.IsCancellationRequested && pcmBytes.Length > 0 && IsConnected)
+            Volatile.Read(ref _microphoneQueue)?.Writer.TryWrite(pcmBytes);
+        return Task.CompletedTask;
+    }
+
+    private async Task SendMicrophoneFramesAsync(ChannelReader<byte[]> queue, ClientWebSocket socket, CancellationToken ct)
+    {
+        try
+        {
+            await foreach (byte[] pcmBytes in queue.ReadAllAsync(ct).ConfigureAwait(false))
+            {
+                if (!_budget.CanSpend(0.001m, out _)) continue;
+                var msg = new JsonObject
+                {
+                    ["type"] = "input_audio_buffer.append",
+                    ["audio"] = Convert.ToBase64String(pcmBytes)
+                };
+                await SendJsonAsync(msg, ct, socket).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            _connected = false;
+            Volatile.Read(ref _microphoneQueue)?.Writer.TryComplete();
+            socket.Abort();
+            ErrorOccurred?.Invoke($"Realtime microphone send failed: {DpapiSecretStore.RedactSecrets(ex.Message)}");
+        }
     }
 
     public async Task SendFunctionCallOutputAsync(string callId, string outputSummary, bool requestFollowupText = false, CancellationToken ct = default)
@@ -278,8 +361,9 @@ public sealed class RealtimeClient : IDisposable
         }
     }
 
-    private async Task ReceiveLoopAsync(CancellationToken ct)
+    private async Task ReceiveLoopAsync(CancellationToken ct, bool transcriptOnly)
     {
+        var recentInputItemIds = new Queue<string>();
         var buffer = new byte[32768];
         var currentText = new StringBuilder();
 
@@ -329,6 +413,24 @@ public sealed class RealtimeClient : IDisposable
 
                     case "conversation.item.input_audio_transcription.completed":
                     {
+                        if (transcriptOnly)
+                        {
+                            string? itemId = evt["item_id"]?.GetValue<string>();
+                            if (string.IsNullOrWhiteSpace(itemId) || recentInputItemIds.Contains(itemId)) break;
+                            recentInputItemIds.Enqueue(itemId);
+                            if (recentInputItemIds.Count > 64) recentInputItemIds.Dequeue();
+                            if (evt["usage"]?["seconds"]?.GetValue<double>() is > 0 and var seconds)
+                            {
+                                _budget.RecordUsage(new UsageRecord
+                                {
+                                    ModelId = "gpt-transcribe",
+                                    Endpoint = "/v1/realtime/transcription",
+                                    TaskId = itemId,
+                                    EstimatedCostUsd = OpenAiPricingCatalog.EstimateTranscriptionCostUsd(seconds)
+                                });
+                            }
+                        }
+
                         var transcript = evt["transcript"]?.GetValue<string>()?.Trim();
                         if (!string.IsNullOrEmpty(transcript))
                             UserTranscriptCompleted?.Invoke(transcript);
@@ -362,7 +464,7 @@ public sealed class RealtimeClient : IDisposable
                         var callId = evt["call_id"]?.GetValue<string>() ?? "";
                         var name = evt["name"]?.GetValue<string>() ?? "";
                         var args = evt["arguments"]?.GetValue<string>() ?? "{}";
-                        if (!ct.IsCancellationRequested && _ws != null && callId.Length > 0 && _toolSessions.TryAdd(callId, _ws))
+                        if (!transcriptOnly && !ct.IsCancellationRequested && _ws != null && callId.Length > 0 && _toolSessions.TryAdd(callId, _ws))
                             ToolCallReceived?.Invoke(new RealtimeToolInvocation(callId, name, args));
                         break;
                     }
@@ -391,8 +493,11 @@ public sealed class RealtimeClient : IDisposable
                                 long textIn = inDet?["text_tokens"]?.GetValue<long>() ?? (usage["input_tokens"]?.GetValue<long>() ?? 0);
                                 long audioIn = inDet?["audio_tokens"]?.GetValue<long>() ?? 0;
                                 long imgIn = inDet?["image_tokens"]?.GetValue<long>() ?? 0;
-                                long cachedText = cachedDet?["text_tokens"]?.GetValue<long>() ?? (inDet?["cached_tokens"]?.GetValue<long>() ?? 0);
-                                long cachedAudio = cachedDet?["audio_tokens"]?.GetValue<long>() ?? 0;
+                                long cachedTotal = inDet?["cached_tokens"]?.GetValue<long>() ?? 0;
+                                long cachedAudio = Math.Clamp(cachedDet?["audio_tokens"]?.GetValue<long>() ??
+                                    Math.Max(0, cachedTotal - textIn - imgIn), 0, Math.Max(0, audioIn));
+                                long cachedText = Math.Clamp(cachedDet?["text_tokens"]?.GetValue<long>() ??
+                                    Math.Max(0, cachedTotal - cachedAudio), 0, Math.Max(0, textIn));
                                 long outTok = usage["output_tokens"]?.GetValue<long>() ?? 0;
                                 long reasTok = outDet?["reasoning_tokens"]?.GetValue<long>() ?? 0;
 
@@ -443,7 +548,15 @@ public sealed class RealtimeClient : IDisposable
 
     public async Task DisconnectAsync()
     {
+        await _connectionGate.WaitAsync().ConfigureAwait(false);
+        try { await DisconnectCoreAsync().ConfigureAwait(false); }
+        finally { _connectionGate.Release(); }
+    }
+
+    private async Task DisconnectCoreAsync()
+    {
         _connected = false;
+        Interlocked.Exchange(ref _microphoneQueue, null)?.Writer.TryComplete();
         _toolSessions.Clear();
         if (_cts != null)
         {
@@ -451,12 +564,20 @@ public sealed class RealtimeClient : IDisposable
             _cts.Dispose();
             _cts = null;
         }
+        if (_microphoneLoop != null)
+        {
+            try { await _microphoneLoop.ConfigureAwait(false); } catch { }
+            _microphoneLoop = null;
+        }
         if (_ws != null)
         {
             try
             {
                 if (_ws.State == WebSocketState.Open)
-                    await _ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "Closing", CancellationToken.None).ConfigureAwait(false);
+                {
+                    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                    await _ws.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "Closing", deadline.Token).ConfigureAwait(false);
+                }
             }
             catch { }
             _ws.Dispose();
@@ -473,5 +594,6 @@ public sealed class RealtimeClient : IDisposable
     {
         try { DisconnectAsync().GetAwaiter().GetResult(); } catch { }
         _sendLock.Dispose();
+        _connectionGate.Dispose();
     }
 }

@@ -311,6 +311,37 @@ public sealed class V201MultilingualAndResilienceTests : IDisposable
         Assert.False(expiredResult);
     }
 
+    [Theory]
+    [InlineData("kapat")]
+    [InlineData("kendini kapat")]
+    [InlineData("shut down")]
+    public async Task ClosingWordsDeclinePendingActionWithoutRunningItsBatch(string command)
+    {
+        string wouldWrite = Path.Combine(_dir.FullName, "non_approved.txt");
+        var shown = new TaskCompletionSource<ConfirmationRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _agent.ConfirmationRequested += req => shown.TrySetResult(req);
+        int turn = 0;
+        _replay.Reply = (_, _) => Task.FromResult(OkSse(Interlocked.Increment(ref turn) == 1
+            ? ToolReply("approval_start", "approval_call", "execute_desktop_actions", new
+            {
+                actions = new object[]
+                {
+                    new { type = "wait", wait_ms = 10, description = "Checkout payment confirmation" },
+                    new { type = "write_text_file", app_or_path = wouldWrite, text = "unapproved", mode = "create" }
+                }
+            })
+            : ToolReply("approval_end", "complete_call", "mark_task_complete", new { summary = "Action declined." })));
+
+        var background = _agent.SubmitCommandAsync("Ödeme makbuzunu dosyaya kaydet", InputOrigin.Text);
+        var request = await shown.Task.WaitAsync(TimeSpan.FromSeconds(6));
+        Assert.Equal("payment_purchase", request.ActionCategory);
+        var answer = await _agent.SubmitCommandAsync(command, InputOrigin.Voice);
+        Assert.Equal("action-confirm-declined", answer.ModelUsed);
+        Assert.False(await request.Decision.Task.WaitAsync(TimeSpan.FromSeconds(6)));
+        await background.WaitAsync(TimeSpan.FromSeconds(8));
+        Assert.False(File.Exists(wouldWrite));
+    }
+
     // ─── SCENARIO 3: 12-Language Instant Stop, Power, Takeover, Play & $0 LocalFastPath + Brave/Firefox ───
 
     [Fact]

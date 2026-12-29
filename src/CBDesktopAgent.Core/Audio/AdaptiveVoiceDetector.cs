@@ -12,35 +12,55 @@ namespace CBDesktopAgent.Core.Audio;
 public sealed class AdaptiveVoiceDetector
 {
     private double _ambientNoiseFloor = 0.0025;
+    private readonly object _systemLock = new();
     private double _sysEnvelope;
+    private long _lastSystemFrameTick;
     private double _acousticCouplingGain; // Starts at 0.0 (assumes zero bleed until physically measured on mic!)
 
     public double AmbientNoiseFloor => _ambientNoiseFloor;
-    public double SystemAudioEnvelope => _sysEnvelope;
+    public double SystemAudioEnvelope
+    {
+        get
+        {
+            lock (_systemLock)
+            {
+                double elapsed = Math.Max(0, Environment.TickCount64 - _lastSystemFrameTick - 180);
+                return _sysEnvelope * Math.Exp(-elapsed / 150d);
+            }
+        }
+    }
     public double AcousticCouplingGain => _acousticCouplingGain;
     public double LastTriggerThreshold { get; private set; } = 0.0072;
 
     public void Reset()
     {
         _ambientNoiseFloor = 0.0025;
-        _sysEnvelope = 0.0;
+        ClearSystemAudio();
         _acousticCouplingGain = 0.0;
         LastTriggerThreshold = 0.0072;
     }
 
     public void OnSystemAudioFrame(double sysRms)
     {
-        // Fast attack, ~150ms release envelope to cover Windows render-to-mic acoustic travel latency (~30-120ms)
-        if (sysRms > _sysEnvelope)
-            _sysEnvelope = _sysEnvelope * 0.35 + sysRms * 0.65;
-        else
-            _sysEnvelope = _sysEnvelope * 0.86 + sysRms * 0.14;
-
-        if (_sysEnvelope < 0.001)
-            _sysEnvelope = 0.0;
+        lock (_systemLock)
+        {
+            double prior = SystemAudioEnvelope;
+            _lastSystemFrameTick = Environment.TickCount64;
+            double weight = sysRms > prior ? 0.65 : 0.14;
+            _sysEnvelope = prior * (1 - weight) + sysRms * weight;
+            if (_sysEnvelope < 0.001)
+                _sysEnvelope = 0.0;
+        }
     }
 
-    public void ClearSystemAudio() => _sysEnvelope = 0.0;
+    public void ClearSystemAudio()
+    {
+        lock (_systemLock)
+        {
+            _sysEnvelope = 0;
+            _lastSystemFrameTick = 0;
+        }
+    }
 
     /// <summary>
     /// Evaluates a single ~20ms microphone frame and returns whether user speech is present.
@@ -55,7 +75,7 @@ public sealed class AdaptiveVoiceDetector
         bool fastLiveTaskMode = false)
     {
         double baseMin = Math.Clamp(configuredVadThreshold * 0.48, 0.005, 0.028);
-        double activeSysEnv = isSystemAudioRunning ? _sysEnvelope : 0.0;
+        double activeSysEnv = isSystemAudioRunning ? SystemAudioEnvelope : 0.0;
 
         // 1. Update room ambient floor only when system audio is quiet (so speaker bleed never pollutes room floor)
         if (activeSysEnv < 0.015)

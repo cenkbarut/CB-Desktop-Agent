@@ -34,6 +34,8 @@ public partial class OverlayWindow : Window
     private readonly Action _exitApp;
 
     private readonly DispatcherTimer _typewriterTimer;
+    private AgentVisualState _visualState;
+    private bool _orbAnimating;
     private readonly DispatcherTimer _idleShrinkTimer;
     private readonly Queue<char> _pendingChars = new();
     private readonly StringBuilder _displayedText = new();
@@ -90,7 +92,6 @@ public partial class OverlayWindow : Window
 
         _typewriterTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(16) };
         _typewriterTimer.Tick += OnTypewriterTick;
-        _typewriterTimer.Start();
 
         _idleShrinkTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
         _idleShrinkTimer.Tick += OnIdleShrinkTick;
@@ -100,10 +101,12 @@ public partial class OverlayWindow : Window
         Loaded += OnLoaded;
         LocationChanged += (_, _) => SyncOverlayBoundsForTakeover();
         SizeChanged += (_, _) => { ClampToCurrentWorkArea(); SyncOverlayBoundsForTakeover(); };
-        IsVisibleChanged += (_, _) => SyncOverlayBoundsForTakeover();
+        IsVisibleChanged += (_, _) => { SyncOverlayBoundsForTakeover(); UpdateOrbAnimation(); };
+        StateChanged += (_, _) => UpdateOrbAnimation();
 
         WireEvents();
         ApplyLocalization();
+        ApplyVisualState(AgentVisualState.Idle);
         ApplyAppearance();
     }
 
@@ -215,6 +218,7 @@ public partial class OverlayWindow : Window
             {
                 _isStreaming = true;
                 foreach (var ch in chunk) _pendingChars.Enqueue(ch);
+                _typewriterTimer.Start();
             }
         });
         _onParallelChat = (chunk, reset) => SafeUi(() =>
@@ -379,8 +383,24 @@ public partial class OverlayWindow : Window
     private void BtnToggleDetailedHud_Click(object sender, RoutedEventArgs e)
         => ToggleDetailedHudMode();
 
+    private void UpdateOrbAnimation()
+    {
+        bool animate = IsVisible && WindowState != WindowState.Minimized &&
+            _visualState is AgentVisualState.Thinking or AgentVisualState.Acting or AgentVisualState.WaitingUser;
+        if (animate == _orbAnimating) return;
+        _orbAnimating = animate;
+        OrbSpinAngle.BeginAnimation(RotateTransform.AngleProperty, animate
+            ? new System.Windows.Media.Animation.DoubleAnimation(0, 360, TimeSpan.FromSeconds(12))
+            {
+                RepeatBehavior = System.Windows.Media.Animation.RepeatBehavior.Forever
+            }
+            : null);
+    }
+
     private void ApplyVisualState(AgentVisualState state)
     {
+        _visualState = state;
+        UpdateOrbAnimation();
         (Color c, string key) = state switch
         {
             AgentVisualState.Listening => (Color.FromRgb(16, 232, 154), "state_listening"),     // Green
@@ -404,9 +424,11 @@ public partial class OverlayWindow : Window
             _lastInteraction = DateTimeOffset.UtcNow;
             ExpandFromShrink();
         }
-        if (state is AgentVisualState.Idle or AgentVisualState.ErrorOrStopped)
+        if (state is AgentVisualState.Idle or AgentVisualState.Listening or AgentVisualState.ErrorOrStopped)
         {
             _isStreaming = false;
+            if (_pendingChars.Count == 0)
+                TxtStreamResponse.Text = _displayedText.ToString();
         }
     }
 
@@ -498,6 +520,7 @@ public partial class OverlayWindow : Window
     {
         if (_pendingChars.Count == 0)
         {
+            _typewriterTimer.Stop();
             if (!_isStreaming && TxtStreamResponse.Text.EndsWith(" ▌"))
                 TxtStreamResponse.Text = _displayedText.ToString();
             return;
@@ -830,7 +853,8 @@ public partial class OverlayWindow : Window
     public void RestoreSavedPosition()
     {
         var wa = SystemParameters.WorkArea;
-        if (_settings.OverlayLeft >= SystemParameters.VirtualScreenLeft - 50 &&
+        if (!(_settings.OverlayLeft == -1 && _settings.OverlayTop == -1) &&
+            _settings.OverlayLeft >= SystemParameters.VirtualScreenLeft - 50 &&
             _settings.OverlayLeft <= SystemParameters.VirtualScreenLeft + SystemParameters.VirtualScreenWidth - 100 &&
             _settings.OverlayTop >= SystemParameters.VirtualScreenTop - 50 &&
             _settings.OverlayTop <= SystemParameters.VirtualScreenTop + SystemParameters.VirtualScreenHeight - 100)
@@ -866,11 +890,13 @@ public partial class OverlayWindow : Window
 
     protected override void OnClosing(System.ComponentModel.CancelEventArgs e)
     {
-        // Indestructible overlay: ignore accidental WM_CLOSE / Alt+F4 unless App.ShutdownCleanlyAsync explicitly sets AllowActualClose!
         if (!AllowActualClose)
         {
             e.Cancel = true;
-            EnsureVisibleAndTopmost();
+            if (_settings.MinimizeToTrayOnClose)
+                Hide();
+            else
+                EnsureVisibleAndTopmost();
             return;
         }
         base.OnClosing(e);

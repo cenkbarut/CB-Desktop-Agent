@@ -50,6 +50,19 @@ public partial class App : System.Windows.Application
 
     protected override async void OnStartup(StartupEventArgs e)
     {
+        try
+        {
+            await StartApplicationAsync(e);
+        }
+        catch (Exception ex)
+        {
+            LogCrashSafe(ex);
+            await ShutdownCleanlyAsync(exitCode: 1);
+        }
+    }
+
+    private async Task StartApplicationAsync(StartupEventArgs e)
+    {
         base.OnStartup(e);
 
         // Component error resilience across WPF, WinForms Tray, AppDomain & async Tasks (never show Microsoft .NET JIT crash dialog!)
@@ -160,13 +173,24 @@ public partial class App : System.Windows.Application
 
     private void OnAgentClickRipple(int x, int y, bool isRightClick)
     {
-        if (Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished) return;
-        Dispatcher.BeginInvoke(() => _clickRipple?.PulseAtPhysicalScreenPoint(x, y, isRightClick));
+        PostWhileRunning(() => _clickRipple?.PulseAtPhysicalScreenPoint(x, y, isRightClick));
+    }
+
+    private void PostWhileRunning(Action callback)
+    {
+        if (Volatile.Read(ref _isShuttingDown) != 0 || Dispatcher.HasShutdownStarted)
+            return;
+
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (Volatile.Read(ref _isShuttingDown) == 0)
+                callback();
+        });
     }
 
     private void ToggleOverlayVisibility()
     {
-        Dispatcher.Invoke(() =>
+        PostWhileRunning(() =>
         {
             try
             {
@@ -197,7 +221,7 @@ public partial class App : System.Windows.Application
 
     private void OpenSettings()
     {
-        Dispatcher.Invoke(() =>
+        PostWhileRunning(() =>
         {
             try
             {
@@ -245,7 +269,7 @@ public partial class App : System.Windows.Application
 
     private void OpenHistory()
     {
-        Dispatcher.Invoke(() =>
+        PostWhileRunning(() =>
         {
             try
             {
@@ -279,7 +303,7 @@ public partial class App : System.Windows.Application
         catch { }
     }
 
-    private async Task ShutdownCleanlyAsync()
+    private async Task ShutdownCleanlyAsync(int exitCode = 0)
     {
         if (Interlocked.Exchange(ref _isShuttingDown, 1) != 0)
             return;
@@ -293,26 +317,38 @@ public partial class App : System.Windows.Application
         }
         catch { }
 
-        ComputerUseEngine.ClickVisualFeedbackRequested -= OnAgentClickRipple;
-        try { _clickRipple?.Close(); } catch { }
-        _tray?.Dispose();
-        if (_overlay != null)
+        try
         {
-            _overlay.AllowActualClose = true;
-            try { if (!_overlay.IsClosed) _overlay.Close(); } catch { }
+            ComputerUseEngine.ClickVisualFeedbackRequested -= OnAgentClickRipple;
+            try { _clickRipple?.Close(); } catch { }
+            DisposeSafely(_tray);
+            if (_overlay != null)
+            {
+                _overlay.AllowActualClose = true;
+                try { if (!_overlay.IsClosed) _overlay.Close(); } catch { }
+            }
+            try { _settingsWindow?.Close(); } catch { }
+            try { _historyWindow?.Close(); } catch { }
+            DisposeSafely(_orchestrator);
+            DisposeSafely(_audio);
+            DisposeSafely(_screen);
+            DisposeSafely(_takeover);
+            DisposeSafely(_realtime);
+            DisposeSafely(_memory);
+            DisposeSafely(_budget);
+            DisposeSafely(_httpClient);
+            DisposeSafely(_singleInstanceMutex);
         }
-        try { _settingsWindow?.Close(); } catch { }
-        try { _historyWindow?.Close(); } catch { }
-        _orchestrator?.Dispose();
-        _audio?.Dispose();
-        _screen?.Dispose();
-        _takeover?.Dispose();
-        _realtime?.Dispose();
-        _memory?.Dispose();
-        _budget?.Dispose();
-        _httpClient?.Dispose();
-        _singleInstanceMutex?.Dispose();
-        Shutdown();
+        finally
+        {
+            Shutdown(exitCode);
+        }
+    }
+
+    private static void DisposeSafely(IDisposable? resource)
+    {
+        try { resource?.Dispose(); }
+        catch (Exception ex) { LogCrashSafe(ex); }
     }
 
     private static void LogCrashSafe(Exception ex)

@@ -257,5 +257,9 @@
   "set_sec_diag": "Diagnóstico",
   "set_btn_refresh_diag": "Refresh Telemetry",
   "set_about_dev": "Desenvolvedor: Cenk Barut",
-  "wiz_step_fmt": "Etapa {0} / {1} — {2}"
+  "wiz_step_fmt": "Etapa {0} / {1} — {2}",
+  "msg_response_filtered": "O filtro de conteúdo interrompeu a resposta.",
+  "msg_response_token_limit": "A resposta atingiu o limite de saída.",
+  "msg_response_interrupted": "A resposta foi interrompida antes de terminar.",
+  "msg_confirm_launch": "Permitir que este aplicativo seja iniciado?"
 }

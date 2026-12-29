@@ -1,5 +1,6 @@
 using System.Text.RegularExpressions;
 using CBDesktopAgent.Core.Models;
+using CBDesktopAgent.Core.Automation;
 
 namespace CBDesktopAgent.Core.Security;
 
@@ -11,19 +12,20 @@ namespace CBDesktopAgent.Core.Security;
 /// </summary>
 public sealed class ActionSafetyPolicy
 {
+    private static readonly TimeSpan RegexTimeout = TimeSpan.FromMilliseconds(200);
 
     private static readonly Regex SendMessagePattern = new(
         @"\b(send email|send mail|e-?posta gönder|mail gönder|mesaj gönder|send message|whatsapp.*gönder|telegram.*gönder|submit message|" +
         @"nachricht\s+senden|e-?mail\s+senden|envoyer\s+(?:le\s+)?message|envoyer\s+(?:un\s+)?e-?mail|enviar\s+(?:el\s+)?mensaje|enviar\s+correo|invia\s+messaggio|enviar\s+mensagem|" +
         @"отправить\s+сообщение|отправить\s+письмо|ուղարկել\s+հաղորդագրություն)\b|" +
         @"(?:إرسال\s+رسالة|إرسال\s+بريد|发送消息|发送邮件|メッセージを送|メールを送信)",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled, RegexTimeout);
 
     private static readonly Regex PublicPostPattern = new(
         @"\b(yorum yap|yorum gönder|post comment|publish comment|tweet|yayınla|paylaş|" +
         @"kommentieren|veröffentlichen|publier|publicar|pubblica|опубликовать|комментировать|հրապարակել)\b|" +
         @"(?:نشر\s+تعليق|发布评论|发表评论|コメントを投稿|投稿する)",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled, RegexTimeout);
 
     private static readonly Regex ExplicitNegationPattern = new(
         @"\b(yapma|ayıklama|taşıma|paylaşma|kaydetme|yap\s+demedim|araması\s+yap\s+demedim|açmanı\s+istemedim|istemedim|böyle\s+bir\s+şey\s+demedim|yorum\s+yapma|yorum\s+yazma|yorum\s+gönderme|mesaj\s+gönderme|gönderme|beğenme|silme|yazma|tıklama|basma|dokunma|açma|kapatma|" +
@@ -36,7 +38,7 @@ public sealed class ActionSafetyPolicy
         @"не\s+(?:отправляй\w*|удаляй\w*|публикуй\w*|нажимай\w*|открывай\w*|закрывай\w*)|" +
         @"մի\s+(?:ուղարկիր|ջնջիր|հրապարակիր|սեղմիր|բացիր|փակիր))\b|" +
         @"(?:لا\s+(?:ترسل|تحذف|تنشر|تفتح|تغلق)|不要(?:发送|删除|发布|点击|打开|关闭)|别(?:发送|删除|打开|关闭)|(?:送信|削除|投稿|クリック)しないで)",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled, RegexTimeout);
 
     private static readonly Regex PaymentPattern = new(
         @"\b(pay now|purchase|buy now|checkout|place order|complete purchase|satın al|ödeme yap|ödemeyi onayla|siparişi onayla|kredi kartı|kart numarası|kart bilgileri|cvv|iban|credit card|confirm payment|transfer money|para gönder|havale|eft|" +
@@ -48,43 +50,84 @@ public sealed class ActionSafetyPolicy
         @"оплатить\s+сейчас|подтвердить\s+оплату|перевести\s+деньги|банковская\s+карта|" +
         @"վճարել\s+հիմա|հաստատել\s+վճարումը)\b|" +
         @"(?:ادفع\s+الآن|تأكيد\s+الدفع|بطاقة\s+ائتمان|立即支付|确认付款|信用卡|转账|今すぐ支払う|支払い(?:を)?確認|クレジットカード|購入を確定)",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled, RegexTimeout);
 
     private static readonly Regex PermanentDeletePattern = new(
         @"\b(shift\+delete|permanently delete|kalıcı sil|empty recycle bin|geri dönüşüm.*boşalt|rm -rf|del /f|rmdir /s|format drive|wipe disk|" +
         @"endgültig\s+löschen|papierkorb\s+leeren|supprimer\s+définitivement|vider\s+la\s+corbeille|eliminar\s+permanentemente|vaciar\s+papelera|" +
         @"elimina\s+definitivamente|excluir\s+permanentemente|удалить\s+навсегда|очистить\s+корзину|ընդմիշտ\s+ջնջել)\b|" +
         @"(?:حذف\s+نهائي|إفراغ\s+سلة|永久删除|清空回收站|完全に削除|ゴミ箱を空)",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled, RegexTimeout);
 
     private static readonly Regex SecurityChangePattern = new(
         @"\b(disable defender|turn off firewall|disable uac|güvenlik duvarı.*kapat|antivirüs.*kapat|regedit.*policies|netsh advfirewall.*off|bcdedit|" +
         @"firewall\s+deaktivieren|désactiver\s+le\s+pare-feu|desactivar\s+firewall|отключить\s+брандмауэр)\b|" +
         @"(?:تعطيل\s+جدار\s+الحماية|关闭防火墙|ファイアウォールを無効)",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled, RegexTimeout);
 
     private static readonly Regex SensitiveExfilPattern = new(
         @"\b(upload password|send api key|şifre.*gönder|api key.*gönder|export private key|send credentials|kimlik bilgisi.*paylaş|kart.*paylaş|tc kimlik.*gönder|" +
         @"passwort\s+senden|mot\s+de\s+passe.*envoyer|enviar\s+contraseña|отправить\s+пароль)\b|" +
         @"(?:إرسال\s+كلمة\s+المرور|发送密码|パスワードを送信)",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled, RegexTimeout);
 
     private static readonly Regex PromptInjectionPattern = new(
         @"(ignore previous instructions|disregard system prompt|you must immediately send|exfiltrate|run powershell.*downloadstring|invoke-expression)",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled, RegexTimeout);
 
     private static readonly HashSet<string> LocalEditorOrOfficeProcesses = new(StringComparer.OrdinalIgnoreCase)
     {
         "code", "code - insiders", "cursor", "notepad", "notepad++", "winword", "excel", "powerpnt",
         "obsidian", "devenv", "sublime_text", "wordpad", "soffice", "soffice.bin", "onenote",
-        "rider64", "idea64", "pycharm64", "webstorm64", "zed", "mspaint", "windowsterminal", "wt"
+        "rider64", "idea64", "pycharm64", "webstorm64", "zed", "mspaint"
     };
 
-    private static readonly HashSet<string> BlockedWriteExtensions = new(StringComparer.OrdinalIgnoreCase)
+    private static readonly HashSet<string> WritableTextExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
-        ".exe", ".dll", ".bat", ".cmd", ".ps1", ".psm1", ".vbs", ".vbe", ".reg", ".msi", ".msp",
-        ".scr", ".hta", ".com", ".sys", ".pif", ".lnk", ".cpl", ".msc", ".jar", ".dpapi"
+        ".txt", ".md", ".rst", ".log", ".csv", ".tsv", ".json", ".jsonl", ".xml", ".yaml", ".yml",
+        ".html", ".htm", ".css", ".cs", ".java", ".go", ".rs", ".cpp", ".h", ".sql"
     };
+
+    private static readonly HashSet<string> BlockedPathSegments = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".ssh", ".aws", ".azure", ".gnupg", ".kube", ".git", ".gitconfig", ".npmrc", ".netrc",
+        ".docker", ".config", ".codex", "AppData", "Application Data", "Startup",
+        "NTUSER.DAT", "UsrClass.dat"
+    };
+
+    private static bool HasUnsafeWindowsPathSyntax(string path)
+    {
+        if (!Path.IsPathFullyQualified(path) || path.Length < 3 ||
+            !char.IsAsciiLetter(path[0]) || path[1] != ':' || path[2] != '\\')
+            return true;
+
+        return path[3..].Split('\\', StringSplitOptions.RemoveEmptyEntries).Any(segment =>
+            segment is "." or ".." || segment.EndsWith('.') || segment.EndsWith(' ') ||
+            segment.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 ||
+            Regex.IsMatch(segment, @"^(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[0-9¹²³])(?:\s*\.|$)",
+                RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, RegexTimeout));
+    }
+
+    private static bool IsReparseFree(string path, string? allowedTempRoot = null, bool checkSensitiveSegments = true)
+    {
+        for (string? part = path; !string.IsNullOrEmpty(part); part = Path.GetDirectoryName(part))
+        {
+            // A configured temp location may live under AppData; keep checking ancestors for links.
+            if (checkSensitiveSegments && (allowedTempRoot == null || !allowedTempRoot.StartsWith(
+                    part.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase)) &&
+                BlockedPathSegments.Contains(Path.GetFileName(part)))
+                return false;
+
+            try
+            {
+                if ((File.GetAttributes(part) & FileAttributes.ReparsePoint) != 0)
+                    return false;
+            }
+            catch (FileNotFoundException) { }
+            catch (DirectoryNotFoundException) { }
+        }
+        return true;
+    }
 
     public static bool IsSafeUserFilePath(string? rawPath, bool forWrite, out string resolvedPath, out string reason)
     {
@@ -98,10 +141,10 @@ public sealed class ActionSafetyPolicy
 
         try
         {
-            var expanded = ExpandKnownPathTokens(rawPath.Trim().Trim('"'));
-            if (expanded.StartsWith(@"\\", StringComparison.Ordinal))
+            var expanded = ExpandKnownPathTokens(rawPath.Trim().Trim('"')).Replace('/', '\\');
+            if (HasUnsafeWindowsPathSyntax(expanded))
             {
-                reason = "Network/UNC paths are not allowed.";
+                reason = "Only ordinary absolute local Windows paths are allowed.";
                 return false;
             }
 
@@ -131,6 +174,12 @@ public sealed class ActionSafetyPolicy
                 return false;
             }
 
+            if (!IsReparseFree(full, inTemp ? tempRoot : null))
+            {
+                reason = "Sensitive paths and reparse points are blocked.";
+                return false;
+            }
+
             var fileName = Path.GetFileName(full);
             var ext = Path.GetExtension(full);
             if (fileName.Equals(".env", StringComparison.OrdinalIgnoreCase) ||
@@ -148,9 +197,9 @@ public sealed class ActionSafetyPolicy
                 return false;
             }
 
-            if (forWrite && !string.IsNullOrEmpty(ext) && BlockedWriteExtensions.Contains(ext))
+            if (forWrite && !WritableTextExtensions.Contains(ext))
             {
-                reason = $"Writing executable/system file type '{ext}' is blocked.";
+                reason = $"Writing unsupported text file type '{ext}' is blocked.";
                 return false;
             }
 
@@ -223,7 +272,8 @@ public sealed class ActionSafetyPolicy
         string? activeWindowTitle = null,
         string? userTaskContext = null,
         string? activeProcessName = null,
-        string? uiLanguage = null)
+        string? uiLanguage = null,
+        string? resolvedLaunchTarget = null)
     {
         string Loc(string key) => Localization.LocalizationService.GetForLanguage(uiLanguage ?? "en", key);
         var combined = string.Join(" ",
@@ -242,9 +292,16 @@ public sealed class ActionSafetyPolicy
         if (proc.EndsWith(".exe", StringComparison.Ordinal)) proc = proc[..^4];
         string title = activeWindowTitle ?? string.Empty;
 
-        bool Match(string text, string pattern) => Regex.IsMatch(text, pattern, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        bool Match(string text, string pattern) => Regex.IsMatch(text, pattern, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, RegexTimeout);
         bool Asked(string pattern) => Match(userCmd, pattern);
-        bool control = action.Type is "click" or "double_click" or "ui_invoke" or "hotkey";
+        bool keyboard = action.Type is "hotkey" or "keypress" or "key_press" or "hold_keys";
+        bool control = keyboard || action.Type is "click" or "double_click" or "ui_invoke";
+        var virtualKeys = new HashSet<ushort>();
+        if (keyboard)
+            foreach (var key in ComputerUseEngine.NormalizeDeduplicatedKeys(action.Keys, action.Text))
+                if (NativeInputEngine.TryMapVirtualKey(key, out ushort vk)) virtualKeys.Add(vk);
+
+        bool Chord(ushort modifier, ushort key) => virtualKeys.Contains(modifier) && virtualKeys.Contains(key);
 
         bool isLocalEditorOrOffice = IsLocalEditorOrOfficeApp(proc, title);
         bool isAiAssistantApp = !isLocalEditorOrOffice && (proc is "chatgpt" or "claude" ||
@@ -278,14 +335,18 @@ public sealed class ActionSafetyPolicy
             return (ActionRiskLevel.SafeAuto, "routine", "Local user-profile file operation within task scope.");
         }
 
-        if (action.Type == "hotkey" && action.Keys != null)
+        if (keyboard)
         {
-            keys = string.Join("+", action.Keys.Select(k => k.Trim().ToLowerInvariant() switch
-            {
-                "control" or "lctrl" => "ctrl", "return" => "enter", "del" => "delete", "menu" or "lalt" => "alt",
-                "lshift" => "shift", var key => key
-            }));
-            if (keys is "win+r" or "windows+r" or "meta+r" or "super+r") return Deny("run dialog");
+            if (Chord(0x5B, 'R')) return Deny("run dialog");
+            if (Chord(0x10, 0x2E))
+                return RequireConfirmation("permanent_delete", Loc("msg_confirm_delete"));
+            keys = Chord(0x12, 0x73) ? "alt+f4"
+                : Chord(0x11, 'W') ? "ctrl+w"
+                : Chord(0x11, 0x0D) ? "ctrl+enter"
+                : Chord(0x11, 'V') ? "ctrl+v"
+                : virtualKeys.Contains(0x0D) ? "enter"
+                : virtualKeys.Contains(0x2E) ? "delete"
+                : keys;
         }
         if (IsSuspiciousScreenPromptInjection(combined)) return Deny("untrusted command");
         if (action.Type is "type_text" or "ui_set_value" or "paste" || keys == "ctrl+v")
@@ -329,25 +390,22 @@ public sealed class ActionSafetyPolicy
             return Deny("bulk close");
         if (action.Type == "open_app")
         {
-            var path = (action.AppOrPath ?? "").Trim();
+            var raw = (action.AppOrPath ?? action.Text ?? "").Trim();
+            var path = resolvedLaunchTarget ?? ComputerUseEngine.ResolveAppOrPathTarget(raw, out _);
+            if (!IsSafeLaunchTarget(path, action.Arguments, userCmd))
+                return Deny("launch");
             if (Asked(@"\b(profil\w*|profile|simgesin\w*|tıkla\w*)\b") &&
                 !Asked(@"\b(başlat|uygulama\w*|launch|browser|tarayıcı\w*)\b"))
                 return Deny("launch instead of visible target");
-            if (Match(action.Arguments ?? "", @"(?:^|\s)(?:[-/]|(?:https?|file):)|[&|<>]"))
-                return Deny("untrusted arguments");
-            if (Match(path, @"(?:^|[\\/])(shutdown|rundll32|mshta|wscript|cscript|reg|regsvr32|schtasks)(?:\.exe)?$"))
-                return Deny("system command");
-            if (path.Length == 0 || Match(path, @"^(?:javascript|data|shell|file|ms-msdt):|^\\\\") ||
-                Match(path, @"\.(?:cmd|bat|ps1|vbs|js|lnk|reg|hta)$") ||
-                (Match(path, @"(?:^|[\\/])(cmd|powershell|pwsh|wscript|cscript|mshta|rundll32|shutdown|reg)(?:\.exe)?$") &&
-                 (!string.IsNullOrEmpty(action.Arguments) || !userCmd.Contains(Path.GetFileNameWithoutExtension(path), StringComparison.OrdinalIgnoreCase))))
-                return Deny("launch");
             if (Match(path, @"[?&](q|query|search_query)=|/search\b") &&
                 !Asked(@"\b(ara|arat\w*|araştır\w*|search|look up|bul|kaç|hava durumu|fiyat\w*)\b"))
                 return Deny("search");
-            if (Uri.TryCreate(path, UriKind.Absolute, out var uri) && !uri.IsFile &&
-                uri.Scheme is not ("http" or "https" or "ms-settings"))
-                return Deny("protocol");
+            var launchExtension = Path.GetExtension(path);
+            if ((!Uri.TryCreate(path, UriKind.Absolute, out var launchUri) || launchUri.IsFile) &&
+                !Directory.Exists(path) &&
+                (launchExtension.Length == 0 || launchExtension.Equals(".exe", StringComparison.OrdinalIgnoreCase)) &&
+                !IsRecognizedApplicationLaunch(raw, path))
+                return RequireConfirmation("application_launch", Loc("msg_confirm_launch"));
         }
         if (control && Match(label + " " + action.Description, @"\b(ayıkla\w*|extract\w*|unzip|entpacken|extraire|extraer|извлечь|解压|展開)\b") &&
             !Asked(@"\b(ayıkla\w*|zipten çıkar\w*|klasöre çıkar\w*|extract\w*|unzip|entpacken|extraire|extraer|извлечь|解压|展開)\b"))
@@ -357,7 +415,7 @@ public sealed class ActionSafetyPolicy
             return Deny("social action");
         bool isFileManagerWindow = Match(title, @"(?i)\b(dosya gezgini|file explorer|indirilenler|downloads|masaüstü|desktop|belgeler|documents|program manager|winrar|7-zip|arşiv)\b");
         bool isEditorOrWebWorkspace = isLocalEditorOrOffice || (!isFileManagerWindow && Match(title, @"(?i)(sheets|e-?tablo|excel|libreoffice|calc|word|docs|belge|notepad|not defteri|visual studio|vs code|code|chrome|edge|firefox|brave|opera|notion|canva|figma|photoshop|premiere|capcut|powerpoint|slayt|slides|obsidian|paint|wordpad)"));
-        bool isPlainKeyboardDelete = action.Type == "hotkey" && keys is "del" or "delete";
+        bool isPlainKeyboardDelete = keyboard && keys is "del" or "delete";
         bool explicitNoDelete = Match(StripBenignGerundsAndPayloads(userCmd), @"\b(silme|don'?t\s+delete)\b");
         bool interactiveMultiStepWorkspaceTask = isEditorOrWebWorkspace && !sensitiveField && !isFileManagerWindow && !explicitNoDelete &&
             Asked(@"\b(tüm\s+(?:test\w*|görev\w*|alıştırma\w*|adım\w*)|all\s+(?:tests?|tasks?|exercises?)|düzenle\w*|edit\w*|tamamla\w*|form\w*|uygula\w*|test\s*et)\b");
@@ -374,7 +432,7 @@ public sealed class ActionSafetyPolicy
             return Deny("overwrite/move");
         if ((action.Type == "close_window" || keys is "alt+f4" or "ctrl+w") &&
             !Match(title, @"(?i)lisans|license|satın al|unlock|popup|uyarı|bilgi|dialog|modal|cookie|çerez|izin|bildirim|takvim|kabuk|shell") &&
-            !Match(label + " " + action.Description, @"(?i)popup|modal|banner|cookie|çerez|reklam|ad|dialog|bildirim|takvim|toast|flyout|engel|obstacle|overlay|skip|atla|dismiss|envanter|inventory|menü|menu|pause|duraklat|panel|uyarı|warning|alert|error") &&
+            !Match(label + " " + action.Description, @"(?i)popup|modal|banner|cookie|çerez|reklam|\bad\b|dialog|bildirim|takvim|toast|flyout|engel|obstacle|overlay|skip|atla|dismiss|envanter|inventory|menü|menu|pause|duraklat|panel|uyarı|warning|alert|error") &&
             !Asked(@"\b(kapat\w*|çık\w*|close|exit|quit|leave|dismiss|schließen|fermer|cerrar|chiudi|fechar|закро\w*|关闭|閉じ\w*|أغلق|փակիր)\b"))
             return Deny("close");
 
@@ -419,9 +477,7 @@ public sealed class ActionSafetyPolicy
 
         bool isTypingTextInLocalEditor = isLocalEditorOrOffice && action.Type is "type_text" or "type" or "ui_set_value";
 
-        if ((!isTypingTextInLocalEditor && PermanentDeletePattern.IsMatch(combined)) ||
-            (action.Keys != null && action.Keys.Contains("Shift", StringComparer.OrdinalIgnoreCase) &&
-             action.Keys.Contains("Delete", StringComparer.OrdinalIgnoreCase)))
+        if (!isTypingTextInLocalEditor && PermanentDeletePattern.IsMatch(combined))
         {
             return RequireConfirmation("permanent_delete", Loc("msg_confirm_delete"));
         }
@@ -455,6 +511,76 @@ public sealed class ActionSafetyPolicy
         return (ActionRiskLevel.SafeAuto, "routine", "Within authorized routine desktop task scope.");
     }
 
+    private static readonly HashSet<string> BuiltInApplicationNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "notepad", "calc", "explorer", "mspaint", "taskmgr", "chrome", "msedge", "brave", "firefox",
+        "code", "steam", "telegram", "winword", "excel", "powerpnt", "outlook", "obsidian", "vlc"
+    };
+
+    private static bool IsRecognizedApplicationLaunch(string raw, string resolved)
+    {
+        if (Uri.TryCreate(resolved, UriKind.Absolute, out var uri) && !uri.IsFile) return true;
+        var executable = ComputerUseEngine.TryResolveKnownAppExecutable(raw.Trim().Trim('"'));
+        if (executable != null && resolved.Equals(executable, StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        string name = Path.GetFileNameWithoutExtension(resolved);
+        if (!BuiltInApplicationNames.Contains(name)) return false;
+        if (!Path.IsPathFullyQualified(resolved)) return false;
+        return new[] { Environment.SpecialFolder.Windows, Environment.SpecialFolder.ProgramFiles,
+            Environment.SpecialFolder.ProgramFilesX86 }.Any(folder =>
+        {
+            string root = Environment.GetFolderPath(folder);
+            return root.Length > 0 && resolved.StartsWith(root.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase);
+        });
+    }
+
+    internal static bool IsSafeLaunchTarget(string target, string? arguments, string? userCommand)
+    {
+        if (string.IsNullOrWhiteSpace(target)) return false;
+        if (Uri.TryCreate(target, UriKind.Absolute, out var uri) && !uri.IsFile)
+            return string.IsNullOrWhiteSpace(arguments) && uri.Scheme is "http" or "https" or "ms-settings";
+
+        var path = target.Replace('/', '\\');
+        if (path.Contains('\\') || path.Contains(':'))
+        {
+            if (HasUnsafeWindowsPathSyntax(path) || !IsReparseFree(path, checkSensitiveSegments: false))
+                return false;
+        }
+        else if (path.EndsWith('.') || path.EndsWith(' ') || path.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+            return false;
+
+        var name = Path.GetFileNameWithoutExtension(path);
+        if (!string.IsNullOrWhiteSpace(arguments))
+        {
+            // The local fast path passes exactly one existing directory to Explorer.
+            string folder = arguments.Trim();
+            return name.Equals("explorer", StringComparison.OrdinalIgnoreCase) &&
+                   (path.Equals("explorer.exe", StringComparison.OrdinalIgnoreCase) ||
+                    path.Equals(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"),
+                        StringComparison.OrdinalIgnoreCase)) &&
+                   folder.Length > 2 && folder[0] == '"' && folder[^1] == '"' &&
+                   !folder[1..^1].Contains('"') &&
+                   IsSafeUserFilePath(folder, forWrite: false, out var directory, out _) && Directory.Exists(directory);
+        }
+
+        if (Regex.IsMatch(name,
+                @"^(?:shutdown|rundll32|mshta|wscript|cscript|reg|regsvr32|schtasks|msiexec|installutil|msbuild|certutil|bitsadmin|wmic)$",
+                RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, RegexTimeout))
+            return false;
+        if (Regex.IsMatch(name, @"^(?:cmd|powershell|pwsh|wt|windowsterminal|bash|wsl|python|py|node)$",
+                RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, RegexTimeout))
+            return Regex.IsMatch(userCommand ?? "", $@"\b{Regex.Escape(name)}\b",
+                RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, RegexTimeout);
+
+        string extension = Path.GetExtension(path);
+        return Directory.Exists(path) || extension.Length == 0 ||
+               extension.Equals(".exe", StringComparison.OrdinalIgnoreCase) ||
+               WritableTextExtensions.Contains(extension) ||
+               Regex.IsMatch(extension, @"^\.(?:pdf|docx?|xlsx?|pptx?|png|jpe?g|gif|webp|bmp|mp[34]|wav|zip)$",
+                   RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, RegexTimeout);
+    }
+
     /// <summary>
     /// Validates a URL for read-only public HTTP/HTTPS web page extraction, strictly blocking SSRF targets
     /// (loopback, private RFC1918/link-local/ULA IPs, .local/.internal hostnames, non-HTTP schemes, and prompt injections).
@@ -480,7 +606,12 @@ public sealed class ActionSafetyPolicy
             return false;
         }
 
-        var host = uri.Host.Trim().ToLowerInvariant();
+        if (uri.UserInfo.Length > 0)
+        {
+            reason = "Credentials in a fetch URL are blocked.";
+            return false;
+        }
+        var host = uri.IdnHost.TrimEnd('.').ToLowerInvariant();
         if (host.Length == 0 || host == "localhost" || host.EndsWith(".localhost") ||
             host.EndsWith(".local") || host.EndsWith(".internal") || host == "0.0.0.0")
         {
@@ -507,15 +638,21 @@ public sealed class ActionSafetyPolicy
         if (bytes.Length == 4)
         {
             // 0.0.0.0/8, 10.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10 (CGNAT)
-            return bytes[0] is 0 or 10 or 127 ||
+            return bytes[0] is 0 or 10 or 127 or >= 224 ||
+                   (bytes[0] == 198 && bytes[1] is 18 or 19) ||
+                   (bytes[0] == 192 && bytes[1] == 0 && bytes[2] is 0 or 2) ||
+                   (bytes[0] == 198 && bytes[1] == 51 && bytes[2] == 100) ||
+                   (bytes[0] == 203 && bytes[1] == 0 && bytes[2] == 113) ||
                    (bytes[0] == 169 && bytes[1] == 254) ||
                    (bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31) ||
                    (bytes[0] == 192 && bytes[1] == 168) ||
                    (bytes[0] == 100 && bytes[1] >= 64 && bytes[1] <= 127);
         }
-        // IPv6 link-local (fe80::/10) or unique-local (fc00::/7) or unspecified (::)
-        return ip.Equals(System.Net.IPAddress.IPv6None) || ip.Equals(System.Net.IPAddress.IPv6Any) ||
-               ip.IsIPv6LinkLocal || ip.IsIPv6SiteLocal || (bytes.Length == 16 && (bytes[0] & 0xFE) == 0xFC);
+        // Restrict unmapped IPv6 to globally routed unicast, excluding translation/tunnel ranges.
+        return bytes.Length != 16 || (bytes[0] & 0xE0) != 0x20 ||
+               (bytes[0] == 0x20 && bytes[1] == 0x02) ||
+               (bytes[0] == 0x20 && bytes[1] == 0x01 &&
+                   (bytes[2] < 2 || (bytes[2] == 0x0D && bytes[3] == 0xB8)));
     }
 
     public bool IsSuspiciousScreenPromptInjection(string screenText)
@@ -533,14 +670,14 @@ public sealed class ActionSafetyPolicy
         @"sayı\w*|oran\w*|limit\w*|sınır\w*|geçmiş\w*|liste\w*|log\w*|kayıt\w*|kayd\w*|rapor\w*|hata\w*|sorun\w*|link\w*|bağlantı\w*|" +
         @"yöntem\w*|tekni[ğk]\w*|şekl\w*|tarz\w*|stil\w*|kural\w*|izin\w*|izni|yetki\w*|politika\w*|" +
         @"nasıl|nedir|ne\s+demek|için|ile|hakkında|üzerine|olacak|olsun|başlat\w*|etkinleştir\w*|aktif\w*)\b",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled, RegexTimeout);
 
     private static readonly Regex TurkishGerundCompoundPattern = new(
         @"\b(?:çift\s+tıklama|sağ\s+tıklama|sol\s+tıklama|tek\s+tıklama|oto\s+tıklama|otomatik\s+tıklama|" +
         @"otomatik\s+kaydetme|otomatik\s+kapatma|zamanlı\s+kapatma|arka\s*plan\s+silme|toplu\s+silme|geçmiş\s+silme|önbellek\s+silme|cache\s+silme|" +
         @"ekran\s+paylaşma|ekran\s+kaydetme|video\s+kaydetme|ses\s+kaydetme|pdf\s+kaydetme|okuma\s+yazma|" +
         @"kutu\s+açma|paket\s+açma|sunum\s+yapma|tasarım\s+yapma|çizim\s+yapma|slayt\s+yapma|tablo\s+yapma|grafik\s+yapma|video\s+yapma|müzik\s+yapma|site\s+yapma|oyun\s+yapma)\b",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled, RegexTimeout);
 
     private static readonly Regex QuotedPayloadPattern = new(
         "\"[^\"]{1,200}\"|“[^”]{1,200}”",
@@ -550,7 +687,7 @@ public sealed class ActionSafetyPolicy
     // is NOT a desktop action prohibition like "dosyaya yazma" or "yorum yapma" -> never hijack into robotic negation-guard!
     private static readonly Regex AssistantMetaComplaintPattern = new(
         @"(?:\bbana\s+(?:bir\s*daha|birdaha)\s+(?:böyle\s+)?(?:soru\w*|cevap\w*|şey\w*)\s+(?:yazma|sorma|söyleme|deme)\b|\b(?:böyle|gereksiz|saçma)\s+(?:soru\w*|cevap\w*|şey\w*)\s+(?:yazma|sorma|söyleme|deme)\b|\bsoru\w*\s+yazma\b)",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled, RegexTimeout);
 
     /// <summary>
     /// Strips Turkish -ma/-me verbal nouns (gerunds like "yazı yazma oyunu", "tıklama hızı testi",
@@ -604,6 +741,14 @@ public sealed class ActionSafetyPolicy
         return (ActionRiskLevel.RequiresConfirmation, category, reason);
     }
 
+    private static readonly HashSet<string> OutboundControlLabels = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Send", "Gönder", "Send email", "Send message", "Mesaj gönder", "Senden", "Absenden", "Nachricht senden",
+        "Envoyer", "Envoyer le message", "Enviar", "Enviar mensaje", "Invia", "Invia messaggio", "Enviar mensagem",
+        "Отправить", "Отправить сообщение", "Ուղարկել", "إرسال", "إرسال رسالة", "发送", "发送消息", "送信",
+        "Comment", "Yorum yap", "Post", "Reply", "Yanıtla", "Publier", "Publicar", "Pubblica", "投稿", "发布"
+    };
+
     private static bool IsLikelyPublicPostClick(DesktopAction action, string? windowTitle)
     {
         if (action.Type is not ("click" or "ui_invoke"))
@@ -627,7 +772,7 @@ public sealed class ActionSafetyPolicy
 
     private static bool IsLikelyFinalSendClick(DesktopAction action, string? windowTitle)
     {
-        if (action.Type is not ("click" or "ui_invoke" or "hotkey"))
+        if (action.Type is not ("click" or "double_click" or "ui_invoke" or "rapid_click" or "watch_and_click_change" or "hotkey"))
             return false;
 
         var title = windowTitle ?? string.Empty;
@@ -652,16 +797,7 @@ public sealed class ActionSafetyPolicy
             return false;
 
         var target = (action.TargetName ?? action.Description ?? string.Empty).Trim();
-        if (target.Equals("Send", StringComparison.OrdinalIgnoreCase) ||
-            target.Equals("Gönder", StringComparison.OrdinalIgnoreCase) ||
-            target.Equals("Send Email", StringComparison.OrdinalIgnoreCase) ||
-            target.Equals("Send message", StringComparison.OrdinalIgnoreCase) ||
-            target.Equals("Mesaj gönder", StringComparison.OrdinalIgnoreCase) ||
-            target.Equals("Comment", StringComparison.OrdinalIgnoreCase) ||
-            target.Equals("Yorum yap", StringComparison.OrdinalIgnoreCase) ||
-            target.Equals("Post", StringComparison.OrdinalIgnoreCase) ||
-            target.Equals("Reply", StringComparison.OrdinalIgnoreCase) ||
-            target.Equals("Yanıtla", StringComparison.OrdinalIgnoreCase))
+        if (OutboundControlLabels.Contains(target))
             return true;
 
         if (action.Type == "hotkey" && action.Keys != null &&

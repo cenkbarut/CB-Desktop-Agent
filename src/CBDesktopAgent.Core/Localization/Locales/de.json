@@ -257,5 +257,9 @@
   "set_sec_diag": "Live-Telemetrie & Diagnose",
   "set_btn_refresh_diag": "Telemetrie aktualisieren",
   "set_about_dev": "Entwickler: Cenk Barut",
-  "wiz_step_fmt": "Schritt {0} / {1} — {2}"
+  "wiz_step_fmt": "Schritt {0} / {1} — {2}",
+  "msg_response_filtered": "Die Antwort wurde vom Inhaltsfilter gestoppt.",
+  "msg_response_token_limit": "Die Antwort hat ihr Ausgabelimit erreicht.",
+  "msg_response_interrupted": "Die Antwort wurde vorzeitig unterbrochen.",
+  "msg_confirm_launch": "Diese Anwendung starten?"
 }

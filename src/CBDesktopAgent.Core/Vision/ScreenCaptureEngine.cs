@@ -1215,7 +1215,7 @@ public sealed class ScreenCaptureEngine : IDisposable
         return false;
     }
 
-    internal static bool HasChanged(ScreenSnapshot before, ScreenSnapshot after, IReadOnlyList<DesktopAction> actions)
+    internal static unsafe bool HasChanged(ScreenSnapshot before, ScreenSnapshot after, IReadOnlyList<DesktopAction> actions)
     {
         if (before.Width != after.Width || before.Height != after.Height) return true;
         if (before.JpegBytes.AsSpan().SequenceEqual(after.JpegBytes)) return false;
@@ -1237,53 +1237,71 @@ public sealed class ScreenCaptureEngine : IDisposable
         using var a = new Bitmap(left);
         using var b = new Bitmap(right);
 
-        int maxW = Math.Min(a.Width, b.Width);
-        int maxH = Math.Min(a.Height, b.Height);
-        var points = actions.Where(act => act.X.HasValue && act.Y.HasValue &&
-            (act.Type.Contains("click", StringComparison.OrdinalIgnoreCase) || act.Type.Equals("ui_invoke", StringComparison.OrdinalIgnoreCase))).ToArray();
-        foreach (var p in points)
+        if (a.Width != b.Width || a.Height != b.Height) return true;
+        int maxW = a.Width;
+        int maxH = a.Height;
+        var rect = new Rectangle(0, 0, maxW, maxH);
+        BitmapData? aData = null;
+        BitmapData? bData = null;
+        try
         {
-            int cx = p.X!.Value;
-            int cy = p.Y!.Value;
-            if (p.SourceImageWidth is > 0 && p.SourceImageHeight is > 0 &&
-                (p.SourceImageWidth.Value != a.Width || p.SourceImageHeight.Value != a.Height))
+            aData = a.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+            bData = b.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+
+            int Difference(int x, int y)
             {
-                cx = (int)Math.Round(cx * ((double)a.Width / p.SourceImageWidth.Value));
-                cy = (int)Math.Round(cy * ((double)a.Height / p.SourceImageHeight.Value));
+                byte* l = (byte*)aData.Scan0 + y * aData.Stride + x * 3;
+                byte* r = (byte*)bData.Scan0 + y * bData.Stride + x * 3;
+                return Math.Abs(l[0] - r[0]) + Math.Abs(l[1] - r[1]) + Math.Abs(l[2] - r[2]);
             }
-            int x0 = Math.Max(0, cx - 24);
-            int x1 = Math.Min(maxW, cx + 25);
-            int y0 = Math.Max(0, cy - 24);
-            int y1 = Math.Min(maxH, cy + 25);
-            int changed = 0;
-            for (int y = y0; y < y1; y++)
+
+            var points = actions.Where(act => act.X.HasValue && act.Y.HasValue &&
+                (act.Type.Contains("click", StringComparison.OrdinalIgnoreCase) || act.Type.Equals("ui_invoke", StringComparison.OrdinalIgnoreCase))).ToArray();
+            foreach (var p in points)
             {
-                for (int x = x0; x < x1; x++)
+                int cx = p.X!.Value;
+                int cy = p.Y!.Value;
+                if (p.SourceImageWidth is > 0 && p.SourceImageHeight is > 0 &&
+                    (p.SourceImageWidth.Value != a.Width || p.SourceImageHeight.Value != a.Height))
                 {
-                    var c = a.GetPixel(x, y);
-                    var d = b.GetPixel(x, y);
-                    if (Math.Abs(c.R - d.R) + Math.Abs(c.G - d.G) + Math.Abs(c.B - d.B) > 42 && ++changed >= 4)
+                    cx = (int)Math.Round(cx * ((double)a.Width / p.SourceImageWidth.Value));
+                    cy = (int)Math.Round(cy * ((double)a.Height / p.SourceImageHeight.Value));
+                }
+                int x0 = Math.Max(0, cx - 24);
+                int x1 = Math.Min(maxW, cx + 25);
+                int y0 = Math.Max(0, cy - 24);
+                int y1 = Math.Min(maxH, cy + 25);
+                int changed = 0;
+                for (int y = y0; y < y1; y++)
+                {
+                    for (int x = x0; x < x1; x++)
+                    {
+                        if (Difference(x, y) > 42 && ++changed >= 4)
+                            return true;
+                    }
+                }
+            }
+
+            // 3. Fast whole-screen sparse grid probe (32x18 = 576 points, <2ms) so subtle text edits or side-panel updates are NEVER missed!
+            int stepX = Math.Max(1, a.Width / 32);
+            int stepY = Math.Max(1, a.Height / 18);
+            int gridChanged = 0;
+            for (int y = stepY / 2; y < a.Height; y += stepY)
+            {
+                for (int x = stepX / 2; x < a.Width; x += stepX)
+                {
+                    if (Difference(x, y) > 55 && ++gridChanged >= 3)
                         return true;
                 }
             }
-        }
 
-        // 3. Fast whole-screen sparse grid probe (32x18 = 576 points, <2ms) so subtle text edits or side-panel updates are NEVER missed!
-        int stepX = Math.Max(1, a.Width / 32);
-        int stepY = Math.Max(1, a.Height / 18);
-        int gridChanged = 0;
-        for (int y = stepY / 2; y < a.Height; y += stepY)
+            return false;
+        }
+        finally
         {
-            for (int x = stepX / 2; x < a.Width; x += stepX)
-            {
-                var c = a.GetPixel(x, y);
-                var d = b.GetPixel(x, y);
-                if (Math.Abs(c.R - d.R) + Math.Abs(c.G - d.G) + Math.Abs(c.B - d.B) > 55 && ++gridChanged >= 3)
-                    return true;
-            }
+            if (bData != null) b.UnlockBits(bData);
+            if (aData != null) a.UnlockBits(aData);
         }
-
-        return false;
     }
 
     internal static (ulong Hash, double DiffRatio, byte[] Thumb) ComputeHashAndDiffFromBitmap(Bitmap bmp, byte[]? previousThumb)
@@ -1384,9 +1402,12 @@ public sealed class ScreenCaptureEngine : IDisposable
         }
     }
 
+    private static readonly Lazy<ImageCodecInfo> JpegEncoder = new(() =>
+        ImageCodecInfo.GetImageEncoders().First(c => c.FormatID == ImageFormat.Jpeg.Guid));
+
     private static byte[] EncodeJpeg(Bitmap bmp, int quality)
     {
-        var encoder = ImageCodecInfo.GetImageEncoders().First(c => c.FormatID == ImageFormat.Jpeg.Guid);
+        var encoder = JpegEncoder.Value;
         using var ep = new EncoderParameters(1);
         ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, Math.Clamp(quality, 40, 95));
         using var ms = new MemoryStream();

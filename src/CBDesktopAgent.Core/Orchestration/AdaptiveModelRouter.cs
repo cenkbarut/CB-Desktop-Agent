@@ -252,7 +252,7 @@ public sealed class AdaptiveModelRouter
 
     // Instant <1ms / $0 live coaching & tactical steering bypass (never waits 250-750ms on Decisions API!)
     private static readonly Regex InstantMidTaskSteerRegex = new(
-        @"\b(daha\s+hızlı|hızlan\w*|yavaşla\w*|sağa|sola|yukarı|aşağı|çapraz|saldır\w*|savun\w*|defans\w*|kaç\w*|uzaklaş\w*|yaklaş\w*|perk\w*|silah\w*|yükselt\w*|geliştir\w*|yayıl\w*|ordu\w*|asker\w*|botlar\w*|stratejik|agresif|sakin\s+oyna|movement|hareket\w*|sen\s+siyahsın|sen\s+beyazsın|siyah\s+sensin|beyaz\s+sensin|sağdaki|soldaki|üstteki|alttaki|ortadaki|faster|slower|go\s+left|go\s+right|attack|defend|dodge|upgrade|expand)\b",
+        @"\b(daha\s+hızlı|hızlan\w*|yavaşla\w*|sağa|sola|yukarı|aşağı|çapraz|saldır\w*|savun\w*|defans\w*|kaç(?!\s*(?:[?!.]*$|oldu\b))|kaçın\b|uzaklaş\w*|yaklaş\w*|perk\w*|silah\w*|yükselt\w*|geliştir\w*|yayıl\w*|ordu\w*|asker\w*|botlar\w*|stratejik|agresif|sakin\s+oyna|movement|hareket\w*|sen\s+siyahsın|sen\s+beyazsın|siyah\s+sensin|beyaz\s+sensin|sağdaki|soldaki|üstteki|alttaki|ortadaki|faster|slower|go\s+left|go\s+right|attack|defend|dodge|upgrade|expand)\b",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex MidTaskAppOrTaskSwitchGuardRegex = new(
@@ -306,11 +306,13 @@ public sealed class AdaptiveModelRouter
 
         // 2. Instant <1ms fast-check for unmistakable parallel chat / live status questions (never swallowed into SteerActiveTask!)
         if (MidTaskStatusQuestionRegex.IsMatch(lower) ||
+            Regex.IsMatch(lower, @"^(?:saat\s+kaç|(?:dolar|euro|sterlin|altın)\s+kaç(?:\s+oldu)?)[?!.\s]*$") ||
             (ChatOnlyIndicators.IsMatch(lower) && !RoutineDesktopIndicators.IsMatch(lower) && !LiveWebLookupIndicators.IsMatch(lower)))
             return (MidTaskSpeechAction.ParallelChat, "Unmistakable parallel chat/status question while task runs.");
 
         // 2b. Instant <1ms / $0 fast-check for unmistakable in-task coaching / tactical refinement (skips Decisions API completely!)
-        if (InstantMidTaskSteerRegex.IsMatch(lower) && !MidTaskAppOrTaskSwitchGuardRegex.IsMatch(lower))
+        if ((lower.TrimEnd('.', '!').Trim() == "kaç" || InstantMidTaskSteerRegex.IsMatch(lower)) &&
+            !MidTaskAppOrTaskSwitchGuardRegex.IsMatch(lower))
             return (MidTaskSpeechAction.SteerActiveTask, "Direct live coaching/steering directive (0ms Decisions bypass).");
 
         // 3. Use Decisions API (~200ms, $0.00003) with full recent conversation + dedicated noise predicate!
@@ -410,11 +412,15 @@ public sealed class AdaptiveModelRouter
         }
 
         bool isText = origin == InputOrigin.Text;
-        bool isReadOnlyQuestion = IsReadOnlyScreenQuestion(userCommand) || IsConversationalCommentary(userCommand);
+        bool asksToInspectTarget = Regex.IsMatch(userCommand,
+            @"\b(?:indirilenler\w*|dosya\w*|klasör\w*|e-?posta\w*|emails?|downloads?|files?)\b.*\b(?:oku|kontrol\s+et|incele|bak)\b|\b(?:check|read|inspect|look\s+at)\b.*\b(?:e-?mails?|downloads?|files?)\b",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        bool isReadOnlyQuestion = !asksToInspectTarget &&
+            (IsReadOnlyScreenQuestion(userCommand) || IsConversationalCommentary(userCommand));
         string commandForPositiveSignals = StripNegatedTurkishReportVerbs(userCommand);
         bool hasComplexSignal = !isReadOnlyQuestion && ComplexIndicators.Matches(commandForPositiveSignals).Select(m => m.Value).Distinct().Count() >= 2;
         bool hasLiveLookupSignal = LiveWebLookupIndicators.IsMatch(userCommand);
-        bool hasRoutineSignal = !isReadOnlyQuestion && (RoutineDesktopIndicators.IsMatch(commandForPositiveSignals) || hasLiveLookupSignal);
+        bool hasRoutineSignal = !isReadOnlyQuestion && (asksToInspectTarget || RoutineDesktopIndicators.IsMatch(commandForPositiveSignals) || hasLiveLookupSignal);
         bool hasChatSignal = isReadOnlyQuestion || (ChatOnlyIndicators.IsMatch(userCommand) && !hasRoutineSignal);
         if (Regex.IsMatch(userCommand, @"(?i)\b(şimdi buraya ne yazmak istersin|ne düşünüyorsun|ne görüyorsun|what do you see|ne yazmamı önerirsin)\b") &&
             !Regex.IsMatch(userCommand, @"(?i)\b(sonra|ardından|then|ve|and)\b"))

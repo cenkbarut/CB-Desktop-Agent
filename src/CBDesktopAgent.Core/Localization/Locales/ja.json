@@ -257,5 +257,9 @@
   "set_sec_diag": "リアルタイム診断",
   "set_btn_refresh_diag": "Refresh Telemetry",
   "set_about_dev": "開発者: Cenk Barut",
-  "wiz_step_fmt": "ステップ {0} / {1} — {2}"
+  "wiz_step_fmt": "ステップ {0} / {1} — {2}",
+  "msg_response_filtered": "コンテンツフィルターにより応答が停止しました。",
+  "msg_response_token_limit": "応答が出力上限に達しました。",
+  "msg_response_interrupted": "応答が完了前に中断されました。",
+  "msg_confirm_launch": "このアプリケーションの起動を許可しますか？"
 }

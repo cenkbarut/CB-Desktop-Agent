@@ -257,5 +257,9 @@
   "set_sec_diag": "Canlı Telemetri & Tanılama",
   "set_btn_refresh_diag": "Telemetriyi Yenile",
   "set_about_dev": "Geliştirici: Cenk Barut",
-  "wiz_step_fmt": "Adım {0} / {1} — {2}"
+  "wiz_step_fmt": "Adım {0} / {1} — {2}",
+  "msg_response_filtered": "Yanıt içerik filtresi tarafından durduruldu.",
+  "msg_response_token_limit": "Yanıt çıktı sınırına ulaştı.",
+  "msg_response_interrupted": "Yanıt tamamlanmadan kesildi.",
+  "msg_confirm_launch": "Bu uygulamanın başlatılmasına izin verilsin mi?"
 }

@@ -74,7 +74,7 @@ public sealed class LocalizationService
         {
             "ve", "bir", "bu", "şu", "için", "ile", "ama", "fakat", "değil", "mı", "mi", "mu", "mü",
             "mısın", "misin", "musun", "müsün", "aç", "açar", "kapat", "kapatır", "dur", "durdur", "iptal",
-            "evet", "hayır", "tamam", "lütfen", "bak", "bakayım", "bakalım", "aşağı", "yukarı", "kaydır", "in", "iner",
+            "evet", "hayır", "tamam", "lütfen", "bak", "bakayım", "bakalım", "aşağı", "yukarı", "kaydır", "iner",
             "çık", "çıkar", "ses", "sesi", "sesini", "kıs", "kısar", "yükselt", "sessiz", "ekran", "ekranda", "ne",
             "nasıl", "niye", "neden", "nerede", "hangi", "tıkla", "yaz", "yazar", "ara", "araştır", "bul", "sekme",
             "sekmeyi", "pencere", "geri", "ileri", "yenile", "hızlı", "daha", "biraz", "oyna", "testi",
@@ -105,7 +105,7 @@ public sealed class LocalizationService
         {
             "le", "la", "les", "et", "pour", "avec", "pas", "bonjour", "merci", "ouvre", "ouvrir", "ferme", "fermer",
             "arrête", "arrêtez", "annuler", "oui", "non", "retour", "avancer", "actualiser", "descendre", "monter",
-            "son", "baisse", "baisser", "monte", "monter", "muet", "cliquer", "chercher", "écran", "fenêtre",
+            "baisse", "baisser", "monte", "monter", "muet", "cliquer", "chercher", "écran", "fenêtre",
             "onglet", "plus", "vite", "joue", "jouer", "confirmer", "quoi", "comment", "pourquoi"
         },
         ["es"] = new(StringComparer.OrdinalIgnoreCase)
@@ -123,7 +123,7 @@ public sealed class LocalizationService
         },
         ["pt"] = new(StringComparer.OrdinalIgnoreCase)
         {
-            "os", "as", "com", "olá", "obrigado", "abra", "feche", "fechar", "pare", "parar",
+            "os", "olá", "obrigado", "abra", "feche", "fechar", "pare", "parar",
             "sim", "não", "rolar", "role", "baixo", "cima", "aumentar", "diminuir", "voltar",
             "avançar", "atualizar", "tela", "janela", "aba", "pesquisar", "jogue", "você", "pouco", "agora", "tudo", "fazer", "está"
         }
@@ -138,6 +138,9 @@ public sealed class LocalizationService
         var fallback = NormalizeLanguageCode(fallbackLang);
         if (string.IsNullOrWhiteSpace(text)) return fallback;
 
+        text = System.Text.RegularExpressions.Regex.Replace(text.Normalize().Replace('’', '\''),
+            @"(?:https?://|www\.)[^\s]+|\b(?:[\p{L}\d-]+\.)+(?:com|org|net|io|edu|gov|dev|co)(?=\b|/)(?:/[^\s]*)?",
+            " ", System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
         int kana = 0, han = 0, arabic = 0, armenian = 0, cyrillic = 0;
         int trUnique = 0, deUnique = 0, esUnique = 0, ptUnique = 0, frUnique = 0;
 
@@ -152,7 +155,7 @@ public sealed class LocalizationService
             else if (ch == 'ß') deUnique++;
             else if (ch is 'ñ' or 'Ñ' or '¿' or '¡') esUnique++;
             else if (ch is 'ã' or 'Ã' or 'õ' or 'Õ') ptUnique++;
-            else if (ch is 'œ' or 'Œ' or 'ê' or 'è' or 'à' or 'ù') frUnique++;
+            else if (ch is 'œ' or 'Œ' or 'ê') frUnique++;
         }
 
         if (kana > 0) return "ja";
@@ -182,7 +185,7 @@ public sealed class LocalizationService
             if (apo > 1)
             {
                 var suffix = tok[(apo + 1)..];
-                if (suffix is "ı" or "i" or "u" or "ü" or "yı" or "yi" or "yu" or "yü" or "da" or "de" or "ta" or "te" or "dan" or "den" or "tan" or "ten" or "ın" or "in" or "un" or "ün" or "nın" or "nin" or "nun" or "nün")
+                if (suffix is "ı" or "i" or "u" or "ü" or "yı" or "yi" or "yu" or "yü" or "da" or "de" or "ta" or "te" or "dan" or "den" or "tan" or "ten" or "a" or "e" or "ya" or "ye" or "ın" or "in" or "un" or "ün" or "nın" or "nin" or "nun" or "nün")
                     scores["tr"] += 3;
                 tok = tok[..apo];
             }
@@ -212,7 +215,7 @@ public sealed class LocalizationService
 
         // If tied, prefer fallback if it's one of the tied leaders
         if (bestScore == 0) return fallback;
-        if (bestScore == secondScore && scores.TryGetValue(fallback, out var fbScore) && fbScore == bestScore)
+        if (bestScore <= secondScore)
             return fallback;
         return bestLang;
     }

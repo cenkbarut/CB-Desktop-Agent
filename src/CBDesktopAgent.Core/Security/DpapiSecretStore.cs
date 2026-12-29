@@ -89,6 +89,8 @@ public sealed class DpapiSecretStore
         return System.Text.RegularExpressions.Regex.Replace(
             input,
             @"sk-[A-Za-z0-9_\-]{12,}",
-            "sk-[REDACTED]");
+            "sk-[REDACTED]",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant,
+            TimeSpan.FromMilliseconds(200));
     }
 }

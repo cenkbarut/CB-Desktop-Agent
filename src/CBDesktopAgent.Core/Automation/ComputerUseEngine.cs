@@ -62,7 +62,6 @@ public sealed class ComputerUseEngine
         CancellationToken ct,
         string? userTaskContext = null,
         bool turboMode = false,
-        ISet<string>? approvedCategoriesForTask = null,
         string? responseLanguage = null)
     {
         string effectiveLang = string.IsNullOrWhiteSpace(responseLanguage) ? _settings.UiLanguage : responseLanguage;
@@ -221,7 +220,11 @@ public sealed class ComputerUseEngine
                     }
                 }
                 var actionSnap = referenceSnapshot;
-                var (risk, category, reason) = _safety.EvaluateAction(action, fgTitle, userTaskContext, fgProc, effectiveLang);
+                var launchTarget = action.Type == "open_app"
+                    ? ResolveAppOrPathTarget(action.AppOrPath ?? action.Text ?? "", out _)
+                    : null;
+                var (risk, category, reason) = _safety.EvaluateAction(
+                    action, fgTitle, userTaskContext, fgProc, effectiveLang, launchTarget);
                 if (action.Type is "click" or "double_click" or "right_click" or "middle_click" or "rapid_click" or "drag" or "ui_invoke" &&
                     action.X is int x && action.Y is int y)
                 {
@@ -352,43 +355,34 @@ public sealed class ComputerUseEngine
                 }
                 if (risk == ActionRiskLevel.RequiresConfirmation)
                 {
-                    bool alreadyApprovedInTask = approvedCategoriesForTask != null &&
-                                                 !string.IsNullOrWhiteSpace(category) &&
-                                                 approvedCategoriesForTask.Contains(category);
-                    if (!alreadyApprovedInTask)
+                    _takeover.SetAgentExecuting(false);
+                    var req = new ConfirmationRequest
                     {
-                        _takeover.SetAgentExecuting(false);
-                        var req = new ConfirmationRequest
+                        Title = $"{fgTitle} — {action.TargetName ?? action.Type}",
+                        Description = launchTarget == null ? $"{reason} {action.Description}" : $"{reason}\n{launchTarget}",
+                        ActionCategory = category
+                    };
+                    using var cancel = inputStop.Token.Register(() => req.Decision.TrySetResult(false));
+                    bool approved = await confirmationCallback(req).WaitAsync(inputStop.Token).ConfigureAwait(false);
+                    if (!approved)
+                    {
+                        results.Add(new ActionExecutionResult
                         {
-                            Title = $"{fgTitle} — {action.TargetName ?? action.Type}",
-                            Description = $"{reason} {action.Description}",
-                            ActionCategory = category
-                        };
-                        using var cancel = inputStop.Token.Register(() => req.Decision.TrySetResult(false));
-                        bool approved = await confirmationCallback(req).WaitAsync(inputStop.Token).ConfigureAwait(false);
-                        if (!approved)
-                        {
-                            results.Add(new ActionExecutionResult
-                            {
-                                Success = false,
-                                RequiresConfirmation = true,
-                                ConfirmationReason = reason,
-                                Message = "Action declined by user."
-                            });
-                            break;
-                        }
-                        if (approvedCategoriesForTask != null && !string.IsNullOrWhiteSpace(category))
-                            approvedCategoriesForTask.Add(category);
-
-                        // Let OverlayWindow finish collapsing its confirmation card before restoring foreground focus reliably!
-                        await Task.Delay(40, inputStop.Token).ConfigureAwait(false);
-                        if (requiresFocus && !UiAutomationEngine.TryFocus(fgHwnd))
-                        {
-                            results.Add(new() { Blocked = true, Message = "Approval target lost." });
-                            break;
-                        }
-                        _takeover.SetAgentExecuting(true, _settings.PauseOnUserInput);
+                            Success = false,
+                            RequiresConfirmation = true,
+                            ConfirmationReason = reason,
+                            Message = "Action declined by user."
+                        });
+                        break;
                     }
+                    // Let OverlayWindow finish collapsing its confirmation card before restoring foreground focus reliably!
+                    await Task.Delay(40, inputStop.Token).ConfigureAwait(false);
+                    if (requiresFocus && !UiAutomationEngine.TryFocus(fgHwnd))
+                    {
+                        results.Add(new() { Blocked = true, Message = "Approval target lost." });
+                        break;
+                    }
+                    _takeover.SetAgentExecuting(true, _settings.PauseOnUserInput);
                 }
 
                 if (userTookOver)
@@ -410,7 +404,7 @@ public sealed class ComputerUseEngine
                     results.Add(new() { AbortedByUserTakeover = userTookOver, Message = "Input target no longer valid." });
                     break;
                 }
-                var singleResult = await ExecuteSingleActionAsync(action, actionSnap, inputStop.Token, turboMode, userTaskContext, priorInputActionInBatch, effectiveLang).ConfigureAwait(false);
+                var singleResult = await ExecuteSingleActionAsync(action, actionSnap, inputStop.Token, turboMode, userTaskContext, priorInputActionInBatch, effectiveLang, launchTarget).ConfigureAwait(false);
                 if (singleResult.Success)
                 {
                     if (action.Type is "click" or "double_click" or "right_click" or "drag" or "hotkey" or "keypress" or "key_press" or "type_text" or "type" or "ui_invoke" or "ui_set_value" or "paste" or "hold_keys" or "mouse_hold")
@@ -891,7 +885,7 @@ public sealed class ComputerUseEngine
         return (double)changed / at.Length;
     }
 
-    private async Task<ActionExecutionResult> ExecuteSingleActionAsync(DesktopAction action, ScreenSnapshot? snapshot, CancellationToken ct, bool turboMode = false, string? userTaskContext = null, bool priorInputActionInBatch = false, string? responseLanguage = null)
+    private async Task<ActionExecutionResult> ExecuteSingleActionAsync(DesktopAction action, ScreenSnapshot? snapshot, CancellationToken ct, bool turboMode = false, string? userTaskContext = null, bool priorInputActionInBatch = false, string? responseLanguage = null, string? launchTarget = null)
     {
         var type = (action.Type ?? string.Empty).Trim().ToLowerInvariant();
         var speed = turboMode ? MouseSpeedMode.Instant : _settings.MouseSpeed;
@@ -1063,7 +1057,7 @@ public sealed class ComputerUseEngine
                     // For bounded timed bursts (e.g. Click Speed test), capture a wider context ROI around the click area
                     // so we stop cleanly if a full Results screen replaces the click pad (requiring 2 consecutive hits so
                     // bouncing game sprites/particles never cause false stops!). Disabled when continuous=true.
-                    var padRect = new System.Drawing.Rectangle(Math.Max(0, sx - 210), Math.Max(0, sy - 110), 420, 220);
+                    var padRect = new System.Drawing.Rectangle(sx - 210, sy - 110, 420, 220);
                     using var basePad = (!isContinuous && _settings.ScreenTrackingEnabled) ? _screen.CaptureRoiBitmap(padRect) : null;
 
                     int clicksDone = 0;
@@ -1412,6 +1406,10 @@ public sealed class ComputerUseEngine
                         return new ActionExecutionResult { Success = false, Message = "No app or path specified." };
 
                     var target = ResolveAppOrPathTarget(rawTarget, out var expectedProcessTokens);
+                    if (launchTarget != null && !string.Equals(target, launchTarget, StringComparison.OrdinalIgnoreCase))
+                        return new ActionExecutionResult { Blocked = true, Message = "Application target changed after inspection." };
+                    if (!ActionSafetyPolicy.IsSafeLaunchTarget(target, action.Arguments, userTaskContext))
+                        return new ActionExecutionResult { Blocked = true, Message = "Unsafe application launch target." };
                     bool isWeb = target.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
                                  target.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
 
@@ -1488,18 +1486,16 @@ public sealed class ComputerUseEngine
                     {
                         try
                         {
-                            var vsCodeExe = TryResolveKnownAppExecutable("code");
-                            if (!string.IsNullOrWhiteSpace(vsCodeExe) &&
-                                (userTaskContext?.Contains("code", StringComparison.OrdinalIgnoreCase) == true ||
-                                 userTaskContext?.Contains("vscode", StringComparison.OrdinalIgnoreCase) == true ||
-                                 userTaskContext?.Contains("visual studio", StringComparison.OrdinalIgnoreCase) == true))
+                            var editor = Path.Combine(Environment.SystemDirectory, "notepad.exe");
+                            if (userTaskContext?.Contains("code", StringComparison.OrdinalIgnoreCase) == true ||
+                                userTaskContext?.Contains("visual studio", StringComparison.OrdinalIgnoreCase) == true)
+                                editor = TryResolveKnownAppExecutable("code") ?? editor;
+                            using var editorProcess = Process.Start(new ProcessStartInfo
                             {
-                                Process.Start(new ProcessStartInfo { FileName = vsCodeExe, Arguments = $"\"{writtenPath}\"", UseShellExecute = true });
-                            }
-                            else
-                            {
-                                Process.Start(new ProcessStartInfo { FileName = writtenPath, UseShellExecute = true });
-                            }
+                                FileName = editor,
+                                ArgumentList = { writtenPath },
+                                UseShellExecute = false
+                            });
                             msg += " Opened in editor.";
                         }
                         catch { }
@@ -1564,10 +1560,7 @@ public sealed class ComputerUseEngine
                         await Task.Delay(25, ct).ConfigureAwait(false);
                     }
 
-                    var (navHwnd, _, _) = ScreenCaptureEngine.GetActiveWindowInfo();
-                    bool pasted = await _input.PasteTextAtomicallyAsync(finalUrl, navHwnd, ct).ConfigureAwait(false);
-                    if (!pasted)
-                        await _input.TypeUnicodeTextAsync(finalUrl, ct, forceKeystrokes: true).ConfigureAwait(false);
+                    await _input.TypeUnicodeTextAsync(finalUrl, ct, forceKeystrokes: true).ConfigureAwait(false);
                     await Task.Delay(35, ct).ConfigureAwait(false);
                     await _input.PressHotkeyAsync(new[] { "Enter" }, ct).ConfigureAwait(false);
 
@@ -1659,71 +1652,67 @@ public sealed class ComputerUseEngine
                         return new ActionExecutionResult { Success = true, LayerUsed = ActionExecutionLayer.UiAutomation, Message = $"Clicked browser tab '{hit.Title}'." };
                     }
 
-                    if (tabMode == "keep_only")
+                    if (tabMode is "keep_only" or "close_matching")
                     {
-                        var keepQueries = action.KeepTabs ?? (string.IsNullOrWhiteSpace(action.TargetName) ? new List<string>() : new List<string> { action.TargetName });
-                        var plan = UiAutomationEngine.PlanKeepOnlyTabs(openTabs, keepQueries);
-                        if (!plan.SafeToExecute)
-                            return new ActionExecutionResult { Success = false, LayerUsed = ActionExecutionLayer.UiAutomation, Message = plan.Reason };
+                        bool keepOnly = tabMode == "keep_only";
+                        var queries = (keepOnly ? action.KeepTabs : action.TargetTabs) ??
+                            (string.IsNullOrWhiteSpace(action.TargetName) ? [] : [action.TargetName]);
 
+                        (bool Safe, List<BrowserTabInfo> Closing, string Reason) Plan(IReadOnlyList<BrowserTabInfo> tabs)
+                        {
+                            if (keepOnly)
+                            {
+                                var keepPlan = UiAutomationEngine.PlanKeepOnlyTabs(tabs, queries);
+                                return (keepPlan.SafeToExecute, keepPlan.TabsToCloseRightToLeft, keepPlan.Reason);
+                            }
+
+                            var closePlan = UiAutomationEngine.PlanCloseMatchingTabs(tabs, queries);
+                            return (closePlan.SafeToExecute, closePlan.TabsToCloseRightToLeft, closePlan.Reason);
+                        }
+
+                        var currentPlan = Plan(openTabs);
+                        if (!currentPlan.Safe)
+                            return new ActionExecutionResult { Success = false, LayerUsed = ActionExecutionLayer.UiAutomation, Message = currentPlan.Reason };
+
+                        int expectedClosures = currentPlan.Closing.Count;
+                        var remaining = openTabs;
                         int closedCount = 0;
-                        foreach (var tab in plan.TabsToCloseRightToLeft)
+                        while (closedCount < expectedClosures && currentPlan.Safe && currentPlan.Closing.Count > 0)
                         {
                             ct.ThrowIfCancellationRequested();
                             if (ScreenCaptureEngine.GetActiveWindowInfo().Hwnd != curHwnd)
                                 break;
+
+                            var tab = currentPlan.Closing[0];
                             using (EnterOverlayClickThrough())
                             {
-                                if (tab.CloseButtonX.HasValue && tab.CloseButtonY.HasValue)
-                                    await _input.ClickAsync(tab.CloseButtonX.Value, tab.CloseButtonY.Value, MouseSpeedMode.Instant, ct: ct, expectedWindow: curHwnd, turbo: true).ConfigureAwait(false);
-                                else
-                                    await _input.ClickAsync(tab.CenterX, tab.CenterY, MouseSpeedMode.Instant, ct: ct, expectedWindow: curHwnd, turbo: true, middleClick: true).ConfigureAwait(false);
+                                // Middle click targets the tab body regardless of whether Chromium renders a Close child.
+                                await _input.ClickAsync(tab.CenterX, tab.CenterY, MouseSpeedMode.Instant,
+                                    ct: ct, expectedWindow: curHwnd, turbo: true, middleClick: true).ConfigureAwait(false);
                             }
-                            closedCount++;
-                            await Task.Delay(55, ct).ConfigureAwait(false);
-                        }
 
-                        var remaining = _uia.EnumerateBrowserTabs(curHwnd);
-                        var remList = string.Join(", ", remaining.Select(t => $"\"{t.Title}\""));
-                        return new ActionExecutionResult
-                        {
-                            Success = true,
-                            LayerUsed = ActionExecutionLayer.UiAutomation,
-                            Message = $"Closed {closedCount} unwanted tab(s); remaining verified tabs ({remaining.Count}): {remList}."
-                        };
-                    }
-
-                    if (tabMode == "close_matching")
-                    {
-                        var targetQueries = action.TargetTabs ?? (string.IsNullOrWhiteSpace(action.TargetName) ? new List<string>() : new List<string> { action.TargetName });
-                        var plan = UiAutomationEngine.PlanCloseMatchingTabs(openTabs, targetQueries);
-                        if (!plan.SafeToExecute)
-                            return new ActionExecutionResult { Success = false, LayerUsed = ActionExecutionLayer.UiAutomation, Message = plan.Reason };
-
-                        int closedCount = 0;
-                        foreach (var tab in plan.TabsToCloseRightToLeft)
-                        {
-                            ct.ThrowIfCancellationRequested();
-                            if (ScreenCaptureEngine.GetActiveWindowInfo().Hwnd != curHwnd)
+                            await Task.Delay(70, ct).ConfigureAwait(false);
+                            var observed = _uia.EnumerateBrowserTabs(curHwnd);
+                            var expectedTitles = remaining.Where(t => t.Index != tab.Index).Select(t => t.Title);
+                            if (!expectedTitles.SequenceEqual(observed.Select(t => t.Title), StringComparer.OrdinalIgnoreCase))
+                            {
+                                remaining = observed;
                                 break;
-                            using (EnterOverlayClickThrough())
-                            {
-                                if (tab.CloseButtonX.HasValue && tab.CloseButtonY.HasValue)
-                                    await _input.ClickAsync(tab.CloseButtonX.Value, tab.CloseButtonY.Value, MouseSpeedMode.Instant, ct: ct, expectedWindow: curHwnd, turbo: true).ConfigureAwait(false);
-                                else
-                                    await _input.ClickAsync(tab.CenterX, tab.CenterY, MouseSpeedMode.Instant, ct: ct, expectedWindow: curHwnd, turbo: true, middleClick: true).ConfigureAwait(false);
                             }
+
                             closedCount++;
-                            await Task.Delay(55, ct).ConfigureAwait(false);
+                            remaining = observed;
+                            currentPlan = Plan(remaining);
                         }
 
-                        var remaining = _uia.EnumerateBrowserTabs(curHwnd);
+                        bool allVerified = closedCount == expectedClosures &&
+                            (keepOnly ? currentPlan.Safe && currentPlan.Closing.Count == 0 : currentPlan.Closing.Count == 0);
                         var remList = string.Join(", ", remaining.Select(t => $"\"{t.Title}\""));
                         return new ActionExecutionResult
                         {
-                            Success = true,
+                            Success = allVerified,
                             LayerUsed = ActionExecutionLayer.UiAutomation,
-                            Message = $"Closed {closedCount} matching tab(s); remaining tabs ({remaining.Count}): {remList}."
+                            Message = $"Verified {closedCount}/{expectedClosures} tab closure(s); remaining observed tabs ({remaining.Count}): {remList}."
                         };
                     }
 
@@ -1926,13 +1915,8 @@ public sealed class ComputerUseEngine
                     int roiH = Math.Clamp(sBottom - sTop, 24, snapshot.VirtualHeight);
                     var roiRect = new System.Drawing.Rectangle(sLeft, sTop, roiW, roiH);
 
-                    int requestedMaxClicks = Math.Clamp(action.RepeatCount ?? 1, 1, 45);
+                    int maxClicks = Math.Clamp(action.RepeatCount ?? 1, 1, 45);
                     bool fixedCenterMode = string.Equals(action.Mode, "fixed", StringComparison.OrdinalIgnoreCase);
-                    // Multi-target completion buffer (D2): on Aim Trainer (repeat_count=30), add +8 buffer clicks so 1-2 missed/fading frames
-                    // NEVER strand the user on "Remaining 2"! Loop still stops instantaneously on results transition (>=30% diff) or 1.5s quiet!
-                    int maxClicks = (!fixedCenterMode && requestedMaxClicks >= 10)
-                        ? Math.Min(45, requestedMaxClicks + 8)
-                        : requestedMaxClicks;
                     int timeoutMs = Math.Clamp(action.TimeoutMs ?? action.WaitMs ?? (maxClicks > 1 ? 15000 : 10000), 400, 30000);
                     int waitTransitions = Math.Clamp(action.WaitTransitions ?? 1, 1, 3);
                     var expectedHwnd = snapshot.ActiveWindowHandle;
@@ -2103,7 +2087,7 @@ public sealed class ComputerUseEngine
                     long avgMs = Math.Max(1, sumClickMs / clicksDone);
                     string suffix = stoppedOnPageTransition
                         ? " (stopped cleanly on results/page transition)."
-                        : (!fixedCenterMode && requestedMaxClicks >= 10 && clicksDone >= maxClicks
+                        : (!fixedCenterMode && maxClicks >= 10 && clicksDone >= maxClicks
                             ? " (reached click cap without results transition — verify whether any targets remain before calling mark_task_complete)."
                             : ".");
                     return new ActionExecutionResult
@@ -2188,8 +2172,27 @@ public sealed class ComputerUseEngine
 
     internal static string ResolveAppOrPathTarget(string rawTarget, out string[] expectedTokens)
     {
-        var expanded = ActionSafetyPolicy.ExpandKnownPathTokens(rawTarget.Trim().Trim('"'));
+        var clean = rawTarget.Trim().Trim('"').Trim();
+        var expanded = Uri.TryCreate(clean, UriKind.Absolute, out var targetUri) && !targetUri.IsFile
+            ? clean
+            : ActionSafetyPolicy.ExpandKnownPathTokens(clean);
         expectedTokens = new[] { Path.GetFileNameWithoutExtension(expanded) };
+
+        if (!expanded.Contains('\\') && !expanded.Contains('/') && !expanded.Contains(':'))
+        {
+            string? known = TryResolveKnownAppExecutable(expanded);
+            string name = Path.GetFileNameWithoutExtension(expanded).ToLowerInvariant();
+            if (known == null && name is "notepad" or "calc" or "explorer" or "mspaint" or "taskmgr")
+            {
+                string systemDir = name == "explorer"
+                    ? Environment.GetFolderPath(Environment.SpecialFolder.Windows)
+                    : Environment.SystemDirectory;
+                string builtIn = Path.Combine(systemDir, name + ".exe");
+                if (File.Exists(builtIn)) known = builtIn;
+            }
+
+            if (known != null) return known;
+        }
 
         // Fix common model username typo (e.g. C:\Users\cenk\Downloads\foo.html -> C:\Users\cenkb\Downloads\foo.html if actual exists!)
         if (!File.Exists(expanded) && !Directory.Exists(expanded))
@@ -2393,15 +2396,79 @@ public sealed class ComputerUseEngine
 
     private static readonly System.Net.Http.HttpClient WebFetchHttpClient = new(new System.Net.Http.SocketsHttpHandler
     {
-        AllowAutoRedirect = true,
-        MaxAutomaticRedirections = 5,
+        AllowAutoRedirect = false,
+        UseProxy = false,
+        ConnectCallback = ConnectToPublicAddressAsync,
         AutomaticDecompression = System.Net.DecompressionMethods.All,
         UseCookies = false,
         PooledConnectionLifetime = TimeSpan.FromMinutes(3)
     })
     {
-        Timeout = TimeSpan.FromSeconds(7)
+        Timeout = System.Threading.Timeout.InfiniteTimeSpan
     };
+
+    private static async ValueTask<Stream> ConnectToPublicAddressAsync(
+        System.Net.Http.SocketsHttpConnectionContext context, CancellationToken ct)
+    {
+        var endpoint = context.DnsEndPoint;
+        var addresses = await System.Net.Dns.GetHostAddressesAsync(endpoint.Host, ct).ConfigureAwait(false);
+        if (addresses.Length == 0 || addresses.Any(ActionSafetyPolicy.IsPrivateOrLocalIp))
+            throw new System.Net.Http.HttpRequestException("The host resolved to a non-public address.");
+
+        System.Net.Sockets.SocketException? lastFailure = null;
+        foreach (var address in addresses)
+        {
+            var socket = new System.Net.Sockets.Socket(address.AddressFamily,
+                System.Net.Sockets.SocketType.Stream, System.Net.Sockets.ProtocolType.Tcp);
+            try
+            {
+                await socket.ConnectAsync(new System.Net.IPEndPoint(address, endpoint.Port), ct).ConfigureAwait(false);
+                return new System.Net.Sockets.NetworkStream(socket, ownsSocket: true);
+            }
+            catch (System.Net.Sockets.SocketException ex)
+            {
+                socket.Dispose();
+                lastFailure = ex;
+            }
+            catch
+            {
+                socket.Dispose();
+                throw;
+            }
+        }
+        throw new System.Net.Http.HttpRequestException("Could not connect to the public host.", lastFailure);
+    }
+
+    internal static bool TryGetPublicRedirect(Uri source, Uri? location, out Uri? target)
+    {
+        target = null;
+        return location != null && Uri.TryCreate(source, location, out target) &&
+               ActionSafetyPolicy.IsSafePublicHttpUrl(target.AbsoluteUri, out _) &&
+               (source.Scheme != Uri.UriSchemeHttps || target.Scheme == Uri.UriSchemeHttps);
+    }
+
+    internal static async Task<(System.Net.Http.HttpResponseMessage Response, Uri FinalUri)> SendPublicWebRequestAsync(
+        System.Net.Http.HttpClient http, Uri uri, CancellationToken ct)
+    {
+        for (int redirects = 0; ; redirects++)
+        {
+            using var req = new System.Net.Http.HttpRequestMessage(System.Net.Http.HttpMethod.Get, uri);
+            req.Headers.UserAgent.ParseAdd("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36");
+            req.Headers.Accept.ParseAdd("text/html,application/xhtml+xml,text/plain;q=0.9");
+            req.Headers.AcceptLanguage.ParseAdd("tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7");
+            var response = await http.SendAsync(req,
+                System.Net.Http.HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+            if ((int)response.StatusCode is not (301 or 302 or 303 or 307 or 308))
+                return (response, uri);
+
+            using (response)
+            {
+                if (redirects >= 5 || !TryGetPublicRedirect(uri, response.Headers.Location, out var target))
+                    throw new System.Net.Http.HttpRequestException("Redirect blocked by the public web fetch policy.");
+                uri = target!;
+            }
+        }
+    }
 
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (int StatusCode, DateTimeOffset UntilUtc)> FetchBlockedHosts =
         new(StringComparer.OrdinalIgnoreCase);
@@ -2427,49 +2494,34 @@ public sealed class ComputerUseEngine
         var uri = new Uri(rawUrl.Trim());
         if (FetchBlockedHosts.TryGetValue(uri.Host, out var blocked) && blocked.UntilUtc > DateTimeOffset.UtcNow)
             return (false, $"Host '{uri.Host}' already returned HTTP {blocked.StatusCode} in this session — do NOT retry fetch_web_page here; open it in the browser with navigate_url and read via Ctrl+A, Ctrl+C, read_clipboard or scrolling.");
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(TimeSpan.FromSeconds(7));
         try
         {
-            // DNS-level SSRF defense: verify resolved IP addresses are strictly public before connecting!
-            var ips = await System.Net.Dns.GetHostAddressesAsync(uri.Host, ct).ConfigureAwait(false);
-            if (ips.Length == 0 || ips.Any(ActionSafetyPolicy.IsPrivateOrLocalIp))
-                return (false, $"Blocked non-public resolved address for host '{uri.Host}'.");
-        }
-        catch (Exception ex)
-        {
-            return (false, $"DNS lookup failed for '{uri.Host}': {ex.Message}");
-        }
-
-        try
-        {
-            using var req = new System.Net.Http.HttpRequestMessage(System.Net.Http.HttpMethod.Get, uri);
-            req.Headers.UserAgent.ParseAdd("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36");
-            req.Headers.Accept.ParseAdd("text/html,application/xhtml+xml,text/plain;q=0.9");
-            req.Headers.AcceptLanguage.ParseAdd("tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7");
-
-            using var resp = await WebFetchHttpClient.SendAsync(req, System.Net.Http.HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+            var (response, finalUri) = await SendPublicWebRequestAsync(WebFetchHttpClient, uri, deadline.Token).ConfigureAwait(false);
+            using var resp = response;
             if (!resp.IsSuccessStatusCode)
             {
                 int code = (int)resp.StatusCode;
                 if (code is 401 or 403 or 429)
-                    FetchBlockedHosts[uri.Host] = (code, DateTimeOffset.UtcNow.AddMinutes(15));
+                    FetchBlockedHosts[finalUri.Host] = (code, DateTimeOffset.UtcNow.AddMinutes(15));
                 return (false, $"HTTP {code} from '{uri.Host}' — open this site in the browser with navigate_url and read via Ctrl+A, Ctrl+C, read_clipboard or visually instead (do NOT retry fetch_web_page on '{uri.Host}').");
             }
 
-            // Check final redirect destination is also public
-            var finalUri = resp.RequestMessage?.RequestUri ?? uri;
-            if (!ActionSafetyPolicy.IsSafePublicHttpUrl(finalUri.ToString(), out var redirErr))
-                return (false, $"Redirect blocked: {redirErr}");
+            var contentType = resp.Content.Headers.ContentType;
+            if (contentType?.MediaType?.ToLowerInvariant() is not ("text/html" or "application/xhtml+xml" or "text/plain"))
+                return (false, "Unsupported content type for static web text extraction.");
 
-            using var stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+            using var stream = await resp.Content.ReadAsStreamAsync(deadline.Token).ConfigureAwait(false);
             var buffer = new byte[768 * 1024];
             int totalRead = 0;
             while (totalRead < buffer.Length)
             {
-                int n = await stream.ReadAsync(buffer.AsMemory(totalRead, buffer.Length - totalRead), ct).ConfigureAwait(false);
+                int n = await stream.ReadAsync(buffer.AsMemory(totalRead, buffer.Length - totalRead), deadline.Token).ConfigureAwait(false);
                 if (n <= 0) break;
                 totalRead += n;
             }
-            var html = System.Text.Encoding.UTF8.GetString(buffer, 0, totalRead);
+            var html = DecodeWebText(buffer.AsSpan(0, totalRead), contentType.CharSet);
             var (title, bodyText) = ExtractReadableTextFromHtml(html);
             if (bodyText.Length < 80)
                 return (false, $"Page '{finalUri.Host}' returned minimal static text (likely JS-rendered) — open it in the browser with navigate_url and read visually.");
@@ -2489,10 +2541,26 @@ public sealed class ComputerUseEngine
         {
             return (false, $"Timed out fetching '{uri.Host}' — open in browser with navigate_url instead.");
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             return (false, $"fetch_web_page error ({uri.Host}): {DpapiSecretStore.RedactSecrets(ex.Message)}");
         }
+    }
+
+    internal static string DecodeWebText(ReadOnlySpan<byte> bytes, string? charset)
+    {
+        var encoding = System.Text.Encoding.UTF8;
+        if (!string.IsNullOrWhiteSpace(charset))
+        {
+            string name = charset.Trim().Trim('"');
+            try
+            {
+                encoding = System.Text.CodePagesEncodingProvider.Instance.GetEncoding(name)
+                    ?? System.Text.Encoding.GetEncoding(name);
+            }
+            catch (ArgumentException) { }
+        }
+        return encoding.GetString(bytes);
     }
 
     internal static string FormatWebPageChunk(string sourceUrl, string title, string safeBody, int charOffset = 0, int chunkLimit = 12000)
@@ -2513,12 +2581,12 @@ public sealed class ComputerUseEngine
         if (string.IsNullOrWhiteSpace(html) || baseUri == null) return results;
 
         string stripped = System.Text.RegularExpressions.Regex.Replace(html, @"<(script|style|nav|footer|aside|header)\b[^>]*>.*?</\1>", " ",
-            System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Singleline);
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Singleline | System.Text.RegularExpressions.RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(250));
         var seenUrls = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         foreach (System.Text.RegularExpressions.Match m in System.Text.RegularExpressions.Regex.Matches(
             stripped, @"<a\b[^>]*\bhref\s*=\s*[""']([^""'#]+)[""'][^>]*>(.*?)</a>",
-            System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Singleline))
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Singleline | System.Text.RegularExpressions.RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(250)))
         {
             var rawHref = System.Net.WebUtility.HtmlDecode(m.Groups[1].Value).Trim();
             if (rawHref.Length < 4 || rawHref.StartsWith("javascript:", StringComparison.OrdinalIgnoreCase) ||
@@ -2548,15 +2616,15 @@ public sealed class ComputerUseEngine
         if (string.IsNullOrWhiteSpace(html)) return (string.Empty, string.Empty);
 
         var titleMatch = System.Text.RegularExpressions.Regex.Match(html, @"<title[^>]*>(.*?)</title>",
-            System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Singleline);
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Singleline | System.Text.RegularExpressions.RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(250));
         string title = titleMatch.Success
             ? System.Text.RegularExpressions.Regex.Replace(System.Net.WebUtility.HtmlDecode(titleMatch.Groups[1].Value), @"\s+", " ").Trim()
             : string.Empty;
 
         // Strip scripts, styles, SVGs, noscript, comments, navs, footers, asides, and dropdown <select>/<option> city lists!
-        string cleaned = System.Text.RegularExpressions.Regex.Replace(html, @"<!--.*?-->", " ", System.Text.RegularExpressions.RegexOptions.Singleline);
+        string cleaned = System.Text.RegularExpressions.Regex.Replace(html, @"<!--.*?-->", " ", System.Text.RegularExpressions.RegexOptions.Singleline | System.Text.RegularExpressions.RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(250));
         cleaned = System.Text.RegularExpressions.Regex.Replace(cleaned, @"<(script|style|noscript|svg|iframe|nav|footer|aside|select|option)\b[^>]*>.*?</\1>", " ",
-            System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Singleline);
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Singleline | System.Text.RegularExpressions.RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(250));
         // Preserve readable paragraph / heading / list line breaks
         cleaned = System.Text.RegularExpressions.Regex.Replace(cleaned, @"</?(?:p|div|br|li|h[1-6]|tr|article|section|blockquote)\b[^>]*>", "\n",
             System.Text.RegularExpressions.RegexOptions.IgnoreCase);
@@ -2699,20 +2767,27 @@ public sealed class ComputerUseEngine
                     return (false, $"find_text not found in '{Path.GetFileName(fullPath)}'. Call read_text_file first to verify exact text.", string.Empty);
                 finalContent = existing[..idx] + content + existing[(idx + findText.Length)..];
             }
-            else if (normMode == "create" && File.Exists(fullPath))
+            else if (normMode is "create" or "overwrite")
             {
-                // Avoid accidental clobber only if caller specifically requested 'create' mode; write cleanly with atomic replace in 'overwrite'
                 finalContent = content;
             }
             else
             {
-                finalContent = content;
+                return (false, "Unsupported write mode.", string.Empty);
             }
 
-            // Atomic write via temp file in same directory so file is never half-written or corrupted
-            string tmp = fullPath + ".cbagent.tmp";
-            File.WriteAllText(tmp, finalContent, new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
-            File.Move(tmp, fullPath, overwrite: true);
+            string tmp = Path.Combine(dir!, $".cbagent-{Guid.NewGuid():N}.tmp");
+            try
+            {
+                using (var stream = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                using (var writer = new StreamWriter(stream, new System.Text.UTF8Encoding(false)))
+                    writer.Write(finalContent);
+                File.Move(tmp, fullPath, overwrite: normMode != "create");
+            }
+            finally
+            {
+                File.Delete(tmp);
+            }
 
             return (true, $"Wrote '{fullPath}' (mode={normMode}, {finalContent.Length} chars).", fullPath);
         }
@@ -2848,41 +2923,56 @@ public sealed class ComputerUseEngine
     /// so clicks, drags, and scrolls at coordinates behind the floating overlay pass 100% straight through
     /// to Chrome/VS Code/Explorer underneath—with zero flicker and zero accidental clicks on Mic/Control/Stop!
     /// </summary>
-    private readonly struct OverlayClickThroughScope : IDisposable
+    private sealed class OverlayClickThroughScope : IDisposable
     {
+        private static readonly object ScopeLock = new();
+        private static readonly Dictionary<IntPtr, (int Count, bool WasTransparent)> ActiveWindows = new();
+        private static int _activeScopes;
         private readonly IntPtr _hwnd;
-        private readonly int _originalExStyle;
-        private readonly bool _modified;
+        private bool _disposed;
 
         public OverlayClickThroughScope(IntPtr overlayHwnd)
         {
-            IsAgentSynthesizingMouseInput = true;
             _hwnd = overlayHwnd;
-            _originalExStyle = 0;
-            _modified = false;
-
-            if (_hwnd != IntPtr.Zero)
+            lock (ScopeLock)
             {
-                try
+                IsAgentSynthesizingMouseInput = ++_activeScopes > 0;
+                if (_hwnd == IntPtr.Zero) return;
+                if (ActiveWindows.TryGetValue(_hwnd, out var state))
                 {
-                    _originalExStyle = GetWindowLong(_hwnd, GWL_EXSTYLE);
-                    if ((_originalExStyle & WS_EX_TRANSPARENT) == 0)
-                    {
-                        SetWindowLong(_hwnd, GWL_EXSTYLE, _originalExStyle | WS_EX_TRANSPARENT);
-                        _modified = true;
-                    }
+                    ActiveWindows[_hwnd] = (state.Count + 1, state.WasTransparent);
+                    return;
                 }
-                catch { }
+
+                int style = GetWindowLong(_hwnd, GWL_EXSTYLE);
+                bool wasTransparent = (style & WS_EX_TRANSPARENT) != 0;
+                ActiveWindows.Add(_hwnd, (1, wasTransparent));
+                if (!wasTransparent)
+                    SetWindowLong(_hwnd, GWL_EXSTYLE, style | WS_EX_TRANSPARENT);
             }
         }
 
         public void Dispose()
         {
-            if (_modified && _hwnd != IntPtr.Zero)
+            lock (ScopeLock)
             {
-                try { SetWindowLong(_hwnd, GWL_EXSTYLE, _originalExStyle); } catch { }
+                if (_disposed) return;
+                _disposed = true;
+                IsAgentSynthesizingMouseInput = --_activeScopes > 0;
+                if (!ActiveWindows.TryGetValue(_hwnd, out var state)) return;
+                if (state.Count > 1)
+                {
+                    ActiveWindows[_hwnd] = (state.Count - 1, state.WasTransparent);
+                    return;
+                }
+
+                ActiveWindows.Remove(_hwnd);
+                if (!state.WasTransparent)
+                {
+                    int style = GetWindowLong(_hwnd, GWL_EXSTYLE);
+                    SetWindowLong(_hwnd, GWL_EXSTYLE, style & ~WS_EX_TRANSPARENT);
+                }
             }
-            IsAgentSynthesizingMouseInput = false;
         }
     }
 

@@ -272,32 +272,23 @@ public sealed class AgentOrchestrator : IDisposable
             if (!_isDesktopTaskActive) SetState(AgentVisualState.Thinking);
         };
 
-        _realtime.ResponseStarted += () =>
-        {
-            if (!_isDesktopTaskActive)
-                AssistantStreamUpdated?.Invoke(string.Empty, true);
-        };
-
-        _realtime.AssistantTextDelta += delta =>
-        {
-            // Never pile Realtime chatter on top of an active Luna/Terra desktop task!
-            if (!_isDesktopTaskActive)
-                AssistantStreamUpdated?.Invoke(delta, false);
-        };
-        _realtime.AssistantTextCompleted += full =>
-        {
-            _memory.AddSessionTurn("assistant", full);
-            if (!_isDesktopTaskActive)
-                SetState(_settings.MicrophoneEnabled ? AgentVisualState.Listening : AgentVisualState.Idle);
-        };
-
         _realtime.UserTranscriptCompleted += transcript =>
         {
-            _memory.AddSessionTurn("user", transcript);
-            LogDiag($"[Voice Transcript] {transcript}");
-        };
+            long epoch = Interlocked.Read(ref _epoch);
+            _ = Task.Run(async () =>
+            {
+                if (_lifetime.IsCancellationRequested || !_settings.MicrophoneEnabled ||
+                    _settings.VoiceEngine == VoiceEngineMode.TranscribeStt || epoch != Interlocked.Read(ref _epoch))
+                    return;
 
-        _realtime.ToolCallReceived += inv => _ = HandleRealtimeToolCallAsync(inv);
+                try
+                {
+                    await SubmitCommandAsync(transcript, InputOrigin.Voice).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) { }
+                catch (Exception ex) { LogDiag($"[Realtime Transcript] {ex.Message}"); }
+            });
+        };
         _realtime.ErrorOccurred += err =>
         {
             LogDiag($"[Realtime Error] {err}");
@@ -380,7 +371,7 @@ public sealed class AgentOrchestrator : IDisposable
 
         if (!_settings.MicrophoneEnabled || !_secrets.HasApiKey()) return;
         if (_realtime.IsConnected) return;
-        await _realtime.ConnectAsync(BuildRealtimeInstructions()).ConfigureAwait(false);
+        await _realtime.ConnectAsync(string.Empty, _lifetime.Token, transcriptOnly: true).ConfigureAwait(false);
     }
 
     internal static List<string> ExtractSttHintsFromUiaTree(string? uiaTree, int maxItems = 6)
@@ -454,8 +445,8 @@ public sealed class AgentOrchestrator : IDisposable
     {
         if (string.IsNullOrWhiteSpace(text)) return false;
         var clean = text.Trim().TrimEnd('.', ',');
-        if (clean.EndsWith("doğru", StringComparison.OrdinalIgnoreCase) &&
-            Regex.IsMatch(clean, @"(?i)\b(bak\w*|kaydır\w*|in\w*|çık\w*|git\w*|çek\w*|götür\w*|tıkla\w*)\b"))
+        if (Regex.IsMatch(clean,
+            @"(?i)\b(?:bak|kaydır|in|çık|git|çek|götür|tıkla|yapıştır|kapat|bas|seç|click|paste|close)\b.*\b(?:doğru|şuraya|buraya|oraya|şimdi|here|there|now)$"))
             return false;
         return Regex.IsMatch(clean,
             @"(?i)(?:\b(?:ve|sonra|fakat|şimdi|şuraya|oraya|buraya|doğru|için|adı|ismi|adını|şu olsun bak|and|then|but|named|called)|^tam ekrandan|^önceki videoyu|^yorumları|yorumları be)$");
@@ -818,6 +809,24 @@ public sealed class AgentOrchestrator : IDisposable
         }
     }
 
+    internal static bool IsExplicitConfirmationAffirmation(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return false;
+        string answer = Regex.Replace(text.Trim().Replace('’', '\'').Replace('İ', 'i')
+            .ToLowerInvariant().TrimEnd('.', '!', '。', '！').Trim(), @"\s+", " ");
+        return answer is "evet, onayla" or "evet onayla" or "yes, confirm" or "yes confirm" or "evet" or "onayla" or "onay" or "onaylıyorum" or "tamam" or "yes" or "confirm"
+            or "approve" or "ok" or "okay" or "ja" or "bestätigen" or "oui" or "confirmer"
+            or "sí" or "confirmar" or "sì" or "conferma" or "sim" or "да" or "подтверждаю"
+            or "այո" or "հաստատել" or "نعم" or "تأكيد" or "是" or "是的" or "确认" or "はい" or "承認";
+    }
+
+    private static bool RejectNonSelfConfirmation(string text)
+    {
+        string answer = text.Trim().TrimEnd('.', '!', '。', '！').ToLowerInvariant();
+        return answer is "kapat" or "shut down" or "close" ||
+               IsSelfShutdownRequest(text) || IsSelfShutdownRejection(text) || ParseStopOrCompoundCommand(text).IsStop;
+    }
+
     internal static bool IsSelfShutdownAffirmation(string text)
     {
         if (string.IsNullOrWhiteSpace(text)) return false;
@@ -870,7 +879,7 @@ public sealed class AgentOrchestrator : IDisposable
     public static (bool IsStop, string? FollowupCommand) ParseStopOrCompoundCommand(string cmd)
     {
         var raw = (cmd ?? string.Empty).Trim();
-        var lower = raw.ToLowerInvariant().TrimEnd('.', '!', '?', '。', '！', '？');
+        var lower = raw.Replace('İ', 'i').ToLowerInvariant().TrimEnd('.', '!', '?', '。', '！', '？');
 
         // Pure stop phrases across all 12 languages (instant <1ms $0 stop!)
         var normStop = System.Text.RegularExpressions.Regex.Replace(lower, @"[.,;!?。！？،]+", " ");
@@ -906,17 +915,29 @@ public sealed class AgentOrchestrator : IDisposable
 
         // Compound stop + follow-up (e.g. "satranç görevini bırak ve kapat", "bunu iptal et sonra youtube aç", "dur dur, yukarı in", "stopp, öffne chrome")
         var match = System.Text.RegularExpressions.Regex.Match(
-            raw,
-            @"^(?:(?:bunu|şunu|bu işi|.*?görevini|görevi|işlemi|this task)\s+)?(?:dur(?:\s+dur)+|bırak|durdur|iptal\s*et|vazgeç(?:tim)?|kes|stop|stopp|arrête|para|ferma|pare|стоп|cancel)(?:\s*,\s*|\s+(?:(?:ve|sonra|ardından|and|then|und|et|y|и)\s+)?)(.+)$",
-            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            raw.Replace('İ', 'i'),
+            @"^(?:(?:bunu|şunu|bu işi|.*?görevini|görevi|işlemi|this task)\s+)?(?:dur(?:\s+dur)+|bırak|durdur|iptal\s*et|vazgeç(?:tim)?|(?:kes|para|pare)(?=\s*,)|stop|stopp|arrête|ferma|стоп|cancel)(?:\s*,\s*|\s+(?:(?:ve|sonra|ardından|and|then|und|et|y|и)\s+)?)(.+)$",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
         if (match.Success)
         {
-            var followup = match.Groups[1].Value.Trim();
+            var followup = raw[match.Groups[1].Index..].Trim();
             if (!string.IsNullOrWhiteSpace(followup))
                 return (true, followup);
         }
 
         return (false, null);
+    }
+
+    internal static string? ExtractExplicitMemoryContent(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text) || text.TrimEnd().EndsWith('?') || text.TrimEnd().EndsWith('？'))
+            return null;
+        var match = Regex.Match(text.Trim(), @"^(?<lead>şunu\s+hatırla|bunu\s+hatırla|hafızana\s+kaydet|remember(?:\s+that)?|merke\s+dir|souviens-toi|rappelle-toi|recuerda|ricorda|lembre-se|запомни|հիշիր|تذكر|请记住|记住|覚えて)(?:[\s:：、,]+|(?<=记住))(?<content>.+)$",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(200));
+        if (match.Success) return match.Groups["content"].Value.Trim();
+        match = Regex.Match(text.Trim(), @"^(?<content>.+?)[\s、,]*(?:と覚えて(?:ください)?|を覚えて(?:ください)?)[。！？.!]?$",
+            RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(200));
+        return match.Success ? match.Groups["content"].Value.Trim() : null;
     }
 
     public async Task<TaskHistoryEntry> SubmitCommandAsync(string userCommand, InputOrigin origin = InputOrigin.Text, string? complexityHintOverride = null)
@@ -955,7 +976,7 @@ public sealed class AgentOrchestrator : IDisposable
         }
         if (activeActionReq != null)
         {
-            if (IsSelfShutdownAffirmation(userCommand))
+            if (IsExplicitConfirmationAffirmation(userCommand))
             {
                 lock (_diagLock)
                 {
@@ -968,7 +989,7 @@ public sealed class AgentOrchestrator : IDisposable
                 LogDiag($"[ActionConfirm] Approved via {origin} ('{userCommand}') for '{activeActionReq.ActionCategory}'.");
                 return Finish("action-confirm-approved", TL("msg_action_approved"), true);
             }
-            if (IsSelfShutdownRejection(userCommand))
+            if (RejectNonSelfConfirmation(userCommand))
             {
                 lock (_diagLock)
                 {
@@ -1140,21 +1161,22 @@ public sealed class AgentOrchestrator : IDisposable
         }
         if (activePowerReq != null)
         {
-            if (IsSelfShutdownAffirmation(userCommand))
+            if (IsExplicitConfirmationAffirmation(userCommand))
             {
                 lock (_diagLock)
                 {
                     if (_pendingPcPower == activePowerReq) _pendingPcPower = null;
                 }
                 Interlocked.Exchange(ref _pcPowerPromptHandled, 1);
-                activePowerReq.Decision.TrySetResult(true);
+                if (!activePowerReq.Decision.TrySetResult(true))
+                    return Finish("pc-power-resolved", TL("msg_pc_power_cancel"), false);
                 _memory.AddSessionTurn("user", userCommand);
                 bool ok = ExecuteConfirmedPcPower(activePowerKind);
                 string doneMsg = activePowerKind == "restart" ? TL("msg_pc_power_done_restart") : TL("msg_pc_power_done_shutdown");
                 LogDiag($"[PcPower] Confirmed ({activePowerKind}) -> ok={ok}.");
                 return Finish("pc-power-confirmed", ok ? doneMsg : TL("msg_net_generic"), ok);
             }
-            if (IsSelfShutdownRejection(userCommand))
+            if (RejectNonSelfConfirmation(userCommand))
             {
                 lock (_diagLock)
                 {
@@ -1316,6 +1338,24 @@ public sealed class AgentOrchestrator : IDisposable
                 _memory.AddSessionTurn("user", userCommand);
                 return Finish("negation-guard", TL("msg_negation_stopped"), true);
             }
+        }
+
+        var memoryContent = ExtractExplicitMemoryContent(userCommand);
+        if (!string.IsNullOrWhiteSpace(memoryContent))
+        {
+            memoryContent = DpapiSecretStore.RedactSecrets(memoryContent);
+            string topic = memoryContent.Length > 64 ? memoryContent[..64] : memoryContent;
+            _memory.UpsertMemory(new MemoryEntry
+            {
+                Category = "preference",
+                Topic = topic,
+                Keywords = topic,
+                Content = memoryContent,
+                Source = "explicit_user_request",
+                Importance = 5
+            });
+            _memory.AddSessionTurn("user", userCommand);
+            return Finish("local-memory-save", TL("msg_memory_saved"), true);
         }
 
         long epoch = Interlocked.Read(ref _epoch);
@@ -1716,7 +1756,7 @@ public sealed class AgentOrchestrator : IDisposable
                 }
                 Emit(delta, false);
             },
-            _lifetime.Token).ConfigureAwait(false);
+            _lifetime.Token, responseLanguage: turnLang).ConfigureAwait(false);
 
         history.ModelCallCount = 1;
         history.EstimatedCostUsd = res.Usage?.EstimatedCostUsd ?? 0m;
@@ -1774,7 +1814,6 @@ public sealed class AgentOrchestrator : IDisposable
         var recentCoreSignatures = new Queue<string>();
         var recentPointClicks = new List<(int X, int Y, int Step)>();
         var tried = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var approvedCategoriesForTask = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         IntPtr lockedTaskHwnd = initialSnap?.ActiveWindowHandle ?? IntPtr.Zero;
         bool verificationPending = false;
         int successfulStepsInTask = 0;
@@ -1817,14 +1856,28 @@ public sealed class AgentOrchestrator : IDisposable
         CancellationTokenSource? preThinkCts = null;
         string? preThinkModel = null;
 
+        static void ReleasePreThink(CancellationTokenSource? source, Task? work)
+        {
+            if (source == null) return;
+            source.Cancel();
+            if (work == null)
+            {
+                source.Dispose();
+                return;
+            }
+
+            // The async worker still owns the token until it actually exits.
+            _ = work.ContinueWith(completed =>
+            {
+                _ = completed.Exception;
+                source.Dispose();
+            }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        }
+
         void CancelAndClearPreThink()
         {
-            if (preThinkCts != null)
-            {
-                try { preThinkCts.Cancel(); } catch { }
-                try { preThinkCts.Dispose(); } catch { }
-                preThinkCts = null;
-            }
+            ReleasePreThink(preThinkCts, preThinkTask);
+            preThinkCts = null;
             preThinkTask = null;
             preThinkModel = null;
         }
@@ -2006,51 +2059,52 @@ public sealed class AgentOrchestrator : IDisposable
 
             // Drain ONLY newly arrived unconsumed mid-loop steering instructions (never infinitely replay old consumed rants!)
             string? liveSteering = null;
+            List<string>? freshSteering = null;
             lock (_diagLock)
             {
                 if (_midLoopSteeringQueue.Count > 0)
                 {
-                    var freshSteering = new List<string>();
+                    freshSteering = [];
                     while (_midLoopSteeringQueue.Count > 0)
                     {
                         var item = _midLoopSteeringQueue.Dequeue();
                         if (!string.IsNullOrWhiteSpace(item))
                             freshSteering.Add(item.Trim());
                     }
-                    if (freshSteering.Count > 0)
-                    {
-                        liveSteering = string.Join(" | ", freshSteering);
-                        foreach (var dirItem in freshSteering)
-                            MergeActiveDirective(activeDirectives, dirItem);
-                        AppendTaskNote($"User coaching @{step}: {liveSteering}");
-                        if (continuousLoop)
-                            SaveGamePlaybookInsightAsync(currentSnap.ActiveWindowTitle, currentSnap.ActiveProcessName, "KULLANICI", liveSteering);
-                        if (IsTurboSpeedRequested(liveSteering) && !turboMode)
-                        {
-                            turboMode = true;
-                            LogDiag($"[Turbo Mode] Activated via live steering at step {step}: fast pacing + local reflex priority!");
-                            AssistantStreamUpdated?.Invoke(TL("msg_turbo_boosted"), true);
-                        }
-                        if (IsContinuousLoopRequested(liveSteering) && !continuousLoop)
-                        {
-                            continuousLoop = true;
-                            _isContinuousLoopActive = true;
-                        }
-                        userCommand = originalGoal + "\nActive user coaching directives (MUST follow on every turn): " + string.Join(" | ", activeDirectives);
-                        _activeTaskGoal = userCommand;
-                        tried.Clear();
-                        recentCoreSignatures.Clear();
-                        consecutiveFailures = consecutiveNoEffect = repeatedSignatureCount = pingPongWarnings = sameCoreSigStreak = stepsWithoutRealProgress = 0;
-                        lastActionSignature = lastCoreSignature = null;
-                        lastCoreActions = null;
-                        verificationPending = false;
-                        if (obstacleNote == null || !obstacleNote.StartsWith("USER_HANDED_BACK_CONTROL:", StringComparison.Ordinal))
-                            obstacleNote = null;
-                        string shortSteer = liveSteering.Length > 52 ? liveSteering[..52] + "…" : liveSteering;
-                        StepProgressUpdated?.Invoke($"↳ {shortSteer}", false, false);
-                        LogDiag($"[Steering] Applied to turn {step} (pinned directives={activeDirectives.Count}): {liveSteering}");
-                    }
                 }
+            }
+            if (freshSteering is { Count: > 0 })
+            {
+                liveSteering = string.Join(" | ", freshSteering);
+                foreach (var dirItem in freshSteering)
+                    MergeActiveDirective(activeDirectives, dirItem);
+                AppendTaskNote($"User coaching @{step}: {liveSteering}");
+                if (continuousLoop)
+                    SaveGamePlaybookInsightAsync(currentSnap.ActiveWindowTitle, currentSnap.ActiveProcessName, "KULLANICI", liveSteering);
+                if (IsTurboSpeedRequested(liveSteering) && !turboMode)
+                {
+                    turboMode = true;
+                    LogDiag($"[Turbo Mode] Activated via live steering at step {step}: fast pacing + local reflex priority!");
+                    AssistantStreamUpdated?.Invoke(TL("msg_turbo_boosted"), true);
+                }
+                if (IsContinuousLoopRequested(liveSteering) && !continuousLoop)
+                {
+                    continuousLoop = true;
+                    _isContinuousLoopActive = true;
+                }
+                userCommand = originalGoal + "\nActive user coaching directives (MUST follow on every turn): " + string.Join(" | ", activeDirectives);
+                _activeTaskGoal = userCommand;
+                tried.Clear();
+                recentCoreSignatures.Clear();
+                consecutiveFailures = consecutiveNoEffect = repeatedSignatureCount = pingPongWarnings = sameCoreSigStreak = stepsWithoutRealProgress = 0;
+                lastActionSignature = lastCoreSignature = null;
+                lastCoreActions = null;
+                verificationPending = false;
+                if (obstacleNote == null || !obstacleNote.StartsWith("USER_HANDED_BACK_CONTROL:", StringComparison.Ordinal))
+                    obstacleNote = null;
+                string shortSteer = liveSteering.Length > 52 ? liveSteering[..52] + "…" : liveSteering;
+                StepProgressUpdated?.Invoke($"↳ {shortSteer}", false, false);
+                LogDiag($"[Steering] Applied to turn {step} (pinned directives={activeDirectives.Count}): {liveSteering}");
             }
 
             // Auto-load persisted game_playbook ($0 local SQLite lookup) whenever entering a known game window!
@@ -2120,7 +2174,7 @@ public sealed class AgentOrchestrator : IDisposable
             skipRedundantImageNextTurn = false;
 
             ResponsesTurnResult? turn = null;
-            if (preThinkTask != null && string.Equals(preThinkModel, activeModel, StringComparison.OrdinalIgnoreCase) &&
+            if (preThinkTask != null && preThinkCts != null && string.Equals(preThinkModel, activeModel, StringComparison.OrdinalIgnoreCase) &&
                 string.IsNullOrWhiteSpace(liveSteering) && storyboardOverrideForTurn == null)
             {
                 // Consume our pipelined in-flight real-time game analysis (shaves ~700-1000ms freeze gap at $0 extra API calls!)
@@ -2131,7 +2185,17 @@ public sealed class AgentOrchestrator : IDisposable
                 preThinkCts = null;
                 try
                 {
-                    var (pipeTurn, pipeSnap) = await readyTask.ConfigureAwait(false);
+                    lock (_diagLock)
+                    {
+                        if (_midLoopSteeringQueue.Count > 0)
+                        {
+                            ResetChainForFreshContext();
+                            continue;
+                        }
+                        _turnCts = readyCts;
+                    }
+                    var (pipeTurn, pipeSnap) = await readyTask.WaitAsync(readyCts.Token).ConfigureAwait(false);
+                    readyCts.Token.ThrowIfCancellationRequested();
                     turn = pipeTurn;
                     currentSnap = pipeSnap;
                 }
@@ -2142,7 +2206,12 @@ public sealed class AgentOrchestrator : IDisposable
                 }
                 finally
                 {
-                    try { readyCts?.Dispose(); } catch { }
+                    lock (_diagLock)
+                    {
+                        if (ReferenceEquals(_turnCts, readyCts))
+                            _turnCts = null;
+                    }
+                    ReleasePreThink(readyCts, readyTask);
                 }
             }
             else
@@ -2194,7 +2263,7 @@ public sealed class AgentOrchestrator : IDisposable
                         turnCts.Token,
                         reasoningEffortOverride: effortOverride,
                         maxActionsPerTurn: maxTurnActions,
-                        imageDetailOverride: useHighDetail ? "high" : "auto").ConfigureAwait(false);
+                        imageDetailOverride: useHighDetail ? "high" : "auto", responseLanguage: turnLang).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (!ct.IsCancellationRequested)
                 {
@@ -2245,7 +2314,7 @@ public sealed class AgentOrchestrator : IDisposable
                 }
 
                 // Self-healing recovery on dropped SSE stream / stale previous_response_id / transient 5xx mid-task (preserves goal + TASK_SCRATCHPAD!)
-                if (IsRecoverableMidTaskStreamOrChainError(turn.ErrorMessage) &&
+                if ((turn.TransportInterrupted || IsRecoverableMidTaskStreamOrChainError(turn.ErrorMessage)) &&
                     consecutiveTransientStreamErrors < 2 && !ct.IsCancellationRequested)
                 {
                     consecutiveTransientStreamErrors++;
@@ -2303,7 +2372,7 @@ public sealed class AgentOrchestrator : IDisposable
             {
                 if ((uint)crop.X >= currentSnap.Width || (uint)crop.Y >= currentSnap.Height)
                 {
-                    pendingToolOutputs = turn.ToolCallIds.Select(id => new ToolCallOutputItem(id, "Invalid image point.")).ToList();
+                    pendingToolOutputs = turn.ToolCallIds.Select(id => new ToolCallOutputItem(id, "Invalid image point.", turn.NativeIds.Contains(id))).ToList();
                     continue;
                 }
                 var center = _input.MapImageToScreen(crop.X, crop.Y, currentSnap);
@@ -2394,7 +2463,7 @@ public sealed class AgentOrchestrator : IDisposable
                         hasFreshSnapFromVerify = false;
                         storyboardOverrideForTurn = null;
                         string abortMsg = $"TEMPORAL_ABORTED: Active window/tab unexpectedly changed to '{temporal.ChangedToTitle}' during capture. Inspect the fresh screen and switch back to the target tab via browser_tabs(mode='switch') if needed — NEVER click blindly!";
-                        pendingToolOutputs = turn.ToolCallIds.Select(id => new ToolCallOutputItem(id, abortMsg)).ToList();
+                        pendingToolOutputs = turn.ToolCallIds.Select(id => new ToolCallOutputItem(id, abortMsg, turn.NativeIds.Contains(id))).ToList();
                         obstacleNote = abortMsg;
                         LogDiag($"[Vision] Temporal capture aborted on window/tab shift -> '{temporal.ChangedToTitle}'.");
                     }
@@ -2409,22 +2478,21 @@ public sealed class AgentOrchestrator : IDisposable
                                   e.AllImageTargets is { Count: >= 2 }
                                       ? $"#{e.Index} @{e.ElapsedMs}ms multi_targets=[{string.Join(", ", e.AllImageTargets.Select(pt => $"({pt.ImageX},{pt.ImageY})"))}] diff={e.DiffRatio:P1}"
                                       : $"#{e.Index} @{e.ElapsedMs}ms click=({e.ImageCenterX},{e.ImageCenterY}) box={e.BoxWidth}x{e.BoxHeight} diff={e.DiffRatio:P1}"));
-                        pendingToolOutputs = turn.ToolCallIds.Select(id => new ToolCallOutputItem(id, ledger)).ToList();
+                        pendingToolOutputs = turn.ToolCallIds.Select(id => new ToolCallOutputItem(id, ledger, turn.NativeIds.Contains(id))).ToList();
                         obstacleNote = ledger;
                         LogDiag($"[Vision] Temporal storyboard captured {temporal.Events.Count} event(s) in {temporal.DurationMs}ms ({temporal.SampledFrames} frames).");
                     }
                 }
                 else
                 {
-                    pendingToolOutputs = turn.ToolCallIds.Select(id => new ToolCallOutputItem(id, "Temporal capture unavailable.")).ToList();
+                    pendingToolOutputs = turn.ToolCallIds.Select(id => new ToolCallOutputItem(id, "Temporal capture unavailable.", turn.NativeIds.Contains(id))).ToList();
                 }
                 continue;
             }
 
             if (turn.RequestEscalationToTerra && (tried.Count < 2 || activeModel == _settings.AdvancedComputerUseModelId))
             {
-                pendingToolOutputs = turn.ToolCallIds.Select(id => new ToolCallOutputItem(id,
-                    "Escalation unavailable. Use a different in-scope method or report the specific blocker.")).ToList();
+                pendingToolOutputs = turn.ToolCallIds.Select(id => new ToolCallOutputItem(id, "Escalation unavailable. Use a different in-scope method or report the specific blocker.", turn.NativeIds.Contains(id))).ToList();
                 if (++narrationNudgeCount > 1)
                 {
                     history.StatusSummary = taskNotes.Count > 0
@@ -2472,7 +2540,7 @@ public sealed class AgentOrchestrator : IDisposable
                     if (turn.ToolCallIds.Count > 0)
                     {
                         pendingToolOutputs = turn.ToolCallIds
-                            .Select(id => new ToolCallOutputItem(id, "Continuing task: execute an alternative desktop action now."))
+                            .Select(id => new ToolCallOutputItem(id, "Continuing task: execute an alternative desktop action now.", turn.NativeIds.Contains(id)))
                             .ToList();
                     }
                     obstacleNote = "No action was executed. Use a different in-scope tool or explain the blocker.";
@@ -2488,7 +2556,7 @@ public sealed class AgentOrchestrator : IDisposable
                     LogDiag($"[Verification Guard] Step {step}: blocked mark_task_complete right after hard action error (nudge #{narrationNudgeCount}).");
                     if (turn.ToolCallIds.Count > 0)
                         pendingToolOutputs = turn.ToolCallIds
-                            .Select(id => new ToolCallOutputItem(id, "Completion rejected: your previous action failed. Inspect the screen, recover via an alternative method, or report the honest blocker."))
+                            .Select(id => new ToolCallOutputItem(id, "Completion rejected: your previous action failed. Inspect the screen, recover via an alternative method, or report the honest blocker.", turn.NativeIds.Contains(id)))
                             .ToList();
                     obstacleNote = "VERIFICATION_GUARD: Your last action FAILED with an error and no successful recovery step ran after it. NEVER claim completion on a failed step — inspect the fresh screen, fix the issue via a different method, or report the exact blocker honestly.";
                     currentSnap = await _screen.CaptureNowAsync(includeOcr: false, ct: ct).ConfigureAwait(false) ?? currentSnap;
@@ -2505,7 +2573,7 @@ public sealed class AgentOrchestrator : IDisposable
                     LogDiag($"[Summary Guard] Step {step}: rejected meta-only research summary -> requesting complete bulleted report.");
                     if (turn.ToolCallIds.Count > 0)
                         pendingToolOutputs = turn.ToolCallIds
-                            .Select(id => new ToolCallOutputItem(id, "Summary rejected: you only said it was scanned/collected without presenting the actual facts! Call mark_task_complete again with the COMPLETE, well-structured, bullet-pointed findings, numbers, headlines, and source names for the user."))
+                            .Select(id => new ToolCallOutputItem(id, "Summary rejected: you only said it was scanned/collected without presenting the actual facts! Call mark_task_complete again with the COMPLETE, well-structured, bullet-pointed findings, numbers, headlines, and source names for the user.", turn.NativeIds.Contains(id)))
                             .ToList();
                     obstacleNote = "EMPTY_SUMMARY_GUARD: Your mark_task_complete summary was just a vague 1-line status ('tarandı/toplandı/kontrol edildi') with NO actual content! Deliver the FULL, structured, bullet-pointed findings (concrete headlines, verified prices/numbers, dates, and source names you read) directly inside mark_task_complete(summary=...) right now!";
                     hasFreshSnapFromVerify = true;
@@ -2521,7 +2589,8 @@ public sealed class AgentOrchestrator : IDisposable
                 bool verifiedStepsDirectReply = !turn.TaskCompleted && !unverifiedZeroProgress && !verificationPending &&
                     successfulStepsInTask > 0 && !lastBatchHadHardError && !string.IsNullOrWhiteSpace(turn.AssistantText) &&
                     !shouldAutoContinue && !IsFailureOrBlockerSummaryText(turn.AssistantText);
-                history.Succeeded = (turn.TaskCompleted || answeredPureQuestion || cleanDirectChatReply || verifiedStepsDirectReply) && !unverifiedZeroProgress;
+                history.Succeeded = (turn.TaskCompleted || answeredPureQuestion || cleanDirectChatReply || verifiedStepsDirectReply) &&
+                    !unverifiedZeroProgress && (turn.TaskCompleted || !IsFailureOrBlockerSummaryText(turn.AssistantText));
                 history.StatusSummary = history.Succeeded
                     ? (turn.CompletionSummary ?? (turn.AssistantText.Length > 0 ? turn.AssistantText : TL("msg_task_done")))
                     : (turn.TaskCompleted && !string.IsNullOrWhiteSpace(turn.CompletionSummary)
@@ -2581,7 +2650,7 @@ public sealed class AgentOrchestrator : IDisposable
                 }
                 string triedHint = tried.Count > 0 ? $" Already failed: [{string.Join(", ", tried.TakeLast(4))}]." : "";
                 obstacleNote = $"REPEAT_BLOCKED:{triedHint} Your exact previous action failed/had no effect. Pivot IMMEDIATELY to a different in-scope method (browser_tabs, ui_invoke, focus_window, keyboard shortcut, dismiss blocking popup with ESC, or request_regional_zoom).";
-                pendingToolOutputs = turn.ToolCallIds.Select(id => new ToolCallOutputItem(id, $"Repeat blocked.{triedHint} Switch to a different method now.")).ToList();
+                pendingToolOutputs = turn.ToolCallIds.Select(id => new ToolCallOutputItem(id, $"Repeat blocked.{triedHint} Switch to a different method now.", turn.NativeIds.Contains(id))).ToList();
                 continue;
             }
             // Anti-Double-Toggle Guard (M2): on non-continuous tasks, NEVER blindly re-click the exact same (x,y +-18px)
@@ -2598,7 +2667,7 @@ public sealed class AgentOrchestrator : IDisposable
                     return;
                 }
                 obstacleNote = "DOUBLE_TOGGLE_BLOCKED: You ALREADY clicked that exact button coordinate within the last 3 steps! NEVER re-click an audio/read-aloud/copy/play/mute toggle blindly (it toggles the state BACK!). Inspect the screen or wait briefly, verify whether your earlier click already succeeded, or use a DIFFERENT verified control — NEVER click browser Extensions/Settings toolbar!";
-                pendingToolOutputs = turn.ToolCallIds.Select(id => new ToolCallOutputItem(id, "Double-toggle click blocked. Inspect state or use a different in-scope control.")).ToList();
+                pendingToolOutputs = turn.ToolCallIds.Select(id => new ToolCallOutputItem(id, "Double-toggle click blocked. Inspect state or use a different in-scope control.", turn.NativeIds.Contains(id))).ToList();
                 continue;
             }
             // Detect 2-step A->B->A->B ping-pong cycles (e.g., Alt+Tab <-> same click) in non-continuous tasks!
@@ -2614,7 +2683,7 @@ public sealed class AgentOrchestrator : IDisposable
                 }
                 recentCoreSignatures.Clear();
                 obstacleNote = "LOOP_BREAKER: You are oscillating in an A->B->A->B ping-pong cycle! STOP repeating these GUI switches immediately. Switch to a direct deterministic method (focus_window from OPEN WINDOWS, read_text_file, write_text_file, read_clipboard, or mark_task_complete if done) or ask the user 1 concise question if blocked.";
-                pendingToolOutputs = turn.ToolCallIds.Select(id => new ToolCallOutputItem(id, "Ping-pong cycle blocked. Pivot to a direct method immediately.")).ToList();
+                pendingToolOutputs = turn.ToolCallIds.Select(id => new ToolCallOutputItem(id, "Ping-pong cycle blocked. Pivot to a direct method immediately.", turn.NativeIds.Contains(id))).ToList();
                 continue;
             }
             // In continuous/game loops (2048, Snake, scrolling, bulk tasks), repeating the same winning key combo while the screen
@@ -2669,19 +2738,20 @@ public sealed class AgentOrchestrator : IDisposable
             // is actively moving the character in a non-browser PC game, capture a fresh frame ~650ms before completion
             // and start planning the NEXT continuous move in parallel — cutting inter-turn freeze from ~3.2s to ~0.5-0.8s at $0 extra calls!
             int pipelineDelayMs = ComputeGamePreThinkLeadDelayMs(continuousLoop, isRealtimeGameTurn, isTerraActive, turn.PlannedActions);
-            CancellationTokenSource? localPreThinkCts = null;
-            Task<(ResponsesTurnResult Turn, ScreenSnapshot Snap)>? localPreThinkTask = null;
             if (pipelineDelayMs > 0)
             {
-                localPreThinkCts = CancellationTokenSource.CreateLinkedTokenSource(batch.Token);
-                var capturedCts = localPreThinkCts;
+                var capturedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                preThinkCts = capturedCts;
+                preThinkModel = activeModel;
+                var capturedDirectives = activeDirectives.ToArray();
+                var capturedPlaybook = activeGamePlaybook;
                 var plannedSummary = string.Join(", ", turn.PlannedActions.Take(4).Select(a => $"{a.Type}({string.Join("+", a.Keys ?? [])})"));
                 var capturedModel = activeModel;
                 var capturedNotes = taskNotes.ToList();
                 var capturedGoal = userCommand;
                 var capturedStep = step + 1;
                 var capturedMaxActions = maxTurnActions;
-                localPreThinkTask = Task.Run(async () =>
+                preThinkTask = Task.Run(async () =>
                 {
                     await Task.Delay(pipelineDelayMs, capturedCts.Token).ConfigureAwait(false);
                     capturedCts.Token.ThrowIfCancellationRequested();
@@ -2694,10 +2764,11 @@ public sealed class AgentOrchestrator : IDisposable
                         priorSteps: null, continuousLoopMode: true,
                         obstacleNote: $"REALTIME_GAME_PIPELINE: Currently finishing [{plannedSummary}]. Plan the NEXT smooth continuous hold_keys / mouse_delta / mouse_hold maneuver immediately from this live frame!",
                         liveSteering: null, isChainedTurn: false, taskNotes: capturedNotes,
-                        lastSentUiaTree: ref dUia, lastSentOpenWindows: ref dWin);
+                        lastSentUiaTree: ref dUia, lastSentOpenWindows: ref dWin,
+                        activeDirectives: capturedDirectives, gamePlaybook: capturedPlaybook, responseLanguage: turnLang);
                     var pipeResult = await _responses.RunTurnAsync(
                         capturedModel,
-                        BuildStaticSystemInstructions(isComputerUse: true),
+                        BuildStaticSystemInstructions(isComputerUse: true, responseLanguage: turnLang),
                         prePrompt,
                         liveSnap,
                         includeComputerTools: true,
@@ -2708,33 +2779,27 @@ public sealed class AgentOrchestrator : IDisposable
                         ct: capturedCts.Token,
                         reasoningEffortOverride: isReadingOrStroopTask ? null : "low",
                         maxActionsPerTurn: capturedMaxActions,
-                        imageDetailOverride: "auto").ConfigureAwait(false);
+                        imageDetailOverride: "auto", responseLanguage: turnLang).ConfigureAwait(false);
                     return (pipeResult, liveSnap);
                 }, capturedCts.Token);
             }
+            using var cancelSpeculationOnBatchAbort = preThinkCts == null
+                ? default : batch.Token.Register(preThinkCts.Cancel);
             try
             {
                 batchResults = await _computerUse.ExecuteBatchAsync(turn.PlannedActions, currentSnap,
                     RequestUserConfirmationAsync, msg => { AssistantStreamUpdated?.Invoke(msg, true); return Task.CompletedTask; },
                     batch.Token, userTaskContext: userCommand, turboMode: turboMode || continuousLoop,
-                    approvedCategoriesForTask: approvedCategoriesForTask, responseLanguage: turnLang).ConfigureAwait(false);
+                    responseLanguage: turnLang).ConfigureAwait(false);
             }
             finally { lock (_diagLock) _batchCts = null; }
             ct.ThrowIfCancellationRequested();
 
-            bool canKeepPreThink = localPreThinkTask != null && localPreThinkCts != null &&
-                                   !batch.IsCancellationRequested &&
-                                   batchResults.Count > 0 && batchResults.All(r => r.Success && !r.AbortedByUserTakeover && !r.AbortedByScreenChange);
-            if (canKeepPreThink)
+            if (preThinkTask != null && (batch.IsCancellationRequested || batchResults.Count == 0 ||
+                batchResults.Any(r => !r.Success || r.AbortedByUserTakeover || r.AbortedByScreenChange)))
             {
-                preThinkTask = localPreThinkTask;
-                preThinkCts = localPreThinkCts;
-                preThinkModel = activeModel;
-            }
-            else if (localPreThinkCts != null)
-            {
-                try { localPreThinkCts.Cancel(); } catch { }
-                try { localPreThinkCts.Dispose(); } catch { }
+                cancelSpeculationOnBatchAbort.Dispose();
+                CancelAndClearPreThink();
             }
 
             var stepResultLines = batchResults.Select(r => $"[S{step}/{r.LayerUsed}] {(r.Success ? "OK" : "ERR")}: {r.Message}").ToList();
@@ -2749,6 +2814,14 @@ public sealed class AgentOrchestrator : IDisposable
                     AppendTaskNote($"S{step}: {batchResults[rIdx].Message}");
                 else if (actType == "read_text_file")
                     AppendTaskNote($"S{step}: Read '{turn.PlannedActions[rIdx].AppOrPath}' (lines {turn.PlannedActions[rIdx].StartLine ?? 1}+).");
+                else if (actType == "fetch_web_page")
+                {
+                    var message = batchResults[rIdx].Message;
+                    int markerEnd = message.IndexOf('\n');
+                    AppendTaskNote($"S{step}: Read web source {message[..(markerEnd >= 0 ? markerEnd : Math.Min(350, message.Length))]}");
+                }
+                else if (actType == "read_clipboard")
+                    AppendTaskNote($"S{step}: Read task clipboard text. Re-read only if required for verification.");
                 else if (actType == "browser_tabs" || actType == "navigate_url")
                     AppendTaskNote($"S{step}: {batchResults[rIdx].Message}");
                 else if (actType is "focus_window" or "open_app" or "close_window")
@@ -3067,106 +3140,29 @@ public sealed class AgentOrchestrator : IDisposable
         }
     }
 
-    private async Task HandleRealtimeToolCallAsync(RealtimeToolInvocation inv)
-    {
-        try
-        {
-            LogDiag($"[Realtime Tool] {inv.FunctionName}");
-            var args = JsonNode.Parse(inv.ArgumentsJson);
-            if (inv.FunctionName == "stop_current_task")
-            {
-                var followup = args?["followup_command"]?.GetValue<string>()?.Trim();
-                if (!string.IsNullOrWhiteSpace(followup))
-                {
-                    StopCurrentTaskGracefully($"Mevcut görev durduruldu; şimdi yapılıyor: {followup}", quiet: true);
-                    var res = await SubmitCommandAsync(followup, InputOrigin.Voice).ConfigureAwait(false);
-                    await _realtime.SendFunctionCallOutputAsync(inv.CallId, $"Stopped prior task and executed follow-up: {res.StatusSummary}", requestFollowupText: false).ConfigureAwait(false);
-                }
-                else
-                {
-                    StopCurrentTaskGracefully("Tamam, görevi durdurdum.");
-                    await _realtime.SendFunctionCallOutputAsync(inv.CallId, "Stopped immediately.", requestFollowupText: false).ConfigureAwait(false);
-                }
-            }
-            else if (inv.FunctionName == "recall_memory")
-            {
-                var query = args?["query"]?.GetValue<string>() ?? "all";
-                string summary = string.Equals(query, "all", StringComparison.OrdinalIgnoreCase) || string.IsNullOrWhiteSpace(query)
-                    ? _memory.FormatAllMemoriesSummary(12, ActiveLanguageFallback)
-                    : _memory.BuildCompactContextSnippet(query, 1000);
-                AssistantStreamUpdated?.Invoke(summary, true);
-                await _realtime.SendFunctionCallOutputAsync(inv.CallId, summary, requestFollowupText: true).ConfigureAwait(false);
-            }
-            else if (inv.FunctionName == "save_memory")
-            {
-                var topic = args?["topic"]?.GetValue<string>() ?? "Note";
-                var content = args?["content"]?.GetValue<string>() ?? "";
-                var kw = args?["keywords"]?.GetValue<string>() ?? topic;
-                if (!string.IsNullOrWhiteSpace(content))
-                {
-                    _memory.UpsertMemory(new MemoryEntry
-                    {
-                        Category = "preference",
-                        Topic = topic,
-                        Keywords = kw,
-                        Content = content,
-                        Source = "voice_user",
-                        Importance = 5
-                    });
-                    LogDiag($"[Memory Saved] {topic}: {content}");
-                    AssistantStreamUpdated?.Invoke(LF("msg_memory_saved_detail", ActiveLanguageFallback, topic, content), true);
-                }
-                await _realtime.SendFunctionCallOutputAsync(inv.CallId, $"Saved to persistent memory: {topic}", requestFollowupText: false).ConfigureAwait(false);
-            }
-            else if (inv.FunctionName == "run_local_command")
-            {
-                var cmd = args?["command"]?.GetValue<string>() ?? "";
-                var res = await SubmitCommandAsync(cmd, InputOrigin.Voice).ConfigureAwait(false);
-                await _realtime.SendFunctionCallOutputAsync(inv.CallId, res.StatusSummary, requestFollowupText: false).ConfigureAwait(false);
-            }
-            else if (inv.FunctionName == "inspect_screen")
-            {
-                // Run screen Q&A directly on Luna Medium (skips Decisions API & router -> faster & never misrouted!)
-                var q = args?["question"]?.GetValue<string>() ?? "Ekranda ne var?";
-                var sw = Stopwatch.StartNew();
-                var snap = _settings.ScreenTrackingEnabled ? await _screen.CaptureNowAsync(includeOcr: _settings.EnableLocalOcr).ConfigureAwait(false) : null;
-                var hist = new TaskHistoryEntry
-                {
-                    UserCommand = q,
-                    Origin = InputOrigin.Voice,
-                    RoutingPath = RoutingPath.PathB_ChatOrScreenQa,
-                    RoutingRationale = "Direct Realtime inspect_screen -> Luna Medium (no Decisions overhead)."
-                };
-                var res = await ExecuteChatOrScreenQaAsync(q, snap, hist, sw).ConfigureAwait(false);
-                await _realtime.SendFunctionCallOutputAsync(inv.CallId, res.StatusSummary, requestFollowupText: false).ConfigureAwait(false);
-            }
-            else if (inv.FunctionName == "delegate_desktop_task")
-            {
-                var intent = args?["user_intent"]?.GetValue<string>() ?? "";
-                var hint = args?["complexity_hint"]?.GetValue<string>() ?? "routine";
-                var res = await SubmitCommandAsync(intent, InputOrigin.Voice, complexityHintOverride: hint).ConfigureAwait(false);
-                await _realtime.SendFunctionCallOutputAsync(inv.CallId, res.StatusSummary, requestFollowupText: false).ConfigureAwait(false);
-            }
-        }
-        catch (Exception ex)
-        {
-            LogDiag($"[RealtimeToolError] {ex.Message}");
-        }
-    }
-
     private async Task<bool> RequestUserConfirmationAsync(ConfirmationRequest req)
     {
-        SetState(AgentVisualState.WaitingUser);
-        if (ConfirmationRequested == null)
+        var showConfirmation = ConfirmationRequested;
+        if (showConfirmation == null)
             return false;
+        SetState(AgentVisualState.WaitingUser);
         lock (_diagLock)
         {
             _pendingActionConfirmation = req;
         }
         try
         {
-            ConfirmationRequested.Invoke(req);
-            return await req.Decision.Task.ConfigureAwait(false);
+            showConfirmation.Invoke(req);
+            try
+            {
+                return await req.Decision.Task.WaitAsync(TimeSpan.FromMilliseconds(Math.Max(50, ConfirmationAutoExpireMs)))
+                    .ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                req.Decision.TrySetResult(false);
+                return false;
+            }
         }
         finally
         {
@@ -3175,6 +3171,8 @@ public sealed class AgentOrchestrator : IDisposable
                 if (_pendingActionConfirmation == req)
                     _pendingActionConfirmation = null;
             }
+            if (_isDesktopTaskActive && _activeTaskCts?.IsCancellationRequested == false)
+                SetState(AgentVisualState.Acting);
         }
     }
 
@@ -3231,34 +3229,6 @@ public sealed class AgentOrchestrator : IDisposable
         _audio.FastLiveTaskMode = state is AgentVisualState.Thinking or AgentVisualState.Acting;
         _screen.SetActivityMode(state);
         VisualStateChanged?.Invoke(state);
-    }
-
-    private string BuildRealtimeInstructions()
-    {
-        string langRule = _settings.AiCommandLanguage == "auto"
-            ? "Respond in the same language the user speaks (Turkish if they speak Turkish)."
-            : $"Respond in language code '{_settings.AiCommandLanguage}'.";
-
-        string memDigest = _memory.BuildCompactContextSnippet("profile", 500);
-
-        return $"""
-            You are CB Desktop Agent, a fast, intelligent, obedient Windows desktop AI assistant developed by Cenk Barut.
-            Output TEXT ONLY (never audio). {langRule}
-            PERSISTENT LOCAL MEMORY SNAPSHOT:
-            {memDigest}
-
-            CRITICAL RULES (OBEY STRICTLY):
-            1. STOP + FOLLOW-UP AUTHORITY:
-               - If user says ONLY "dur"/"durdur"/"bırak"/"vazgeç": call stop_current_task(reason).
-               - If user says a COMPOUND stop+action like "satranç görevini bırak ve kapat" or "bunu iptal et YouTube aç": ALWAYS call stop_current_task(reason, followup_command="<the exact next action, e.g. satranç sekmesini kapat>") so the next action executes immediately!
-            2. PERSISTENT MEMORY:
-               - If user asks about memory ("hafızan var mı", "hafızanda neler var", "beni hatırlıyor musun"): ALWAYS call recall_memory(query="all") immediately.
-               - If user asks you to remember a preference, name, or fact: ALWAYS call save_memory(topic, content, keywords).
-            3. DIRECT LOCAL COMMANDS: Volume, opening apps/websites, closing tab/window ("sekmeyi kapat"), single scrolls, or continuous scrolling ("dur diyene kadar aşağı kaydır") -> call run_local_command with a SHORT exact phrase (<= 10 words).
-            4. SCREEN QUESTIONS: "ekranda ne var" or visual questions -> call inspect_screen with a SHORT question (<= 12 words).
-            5. DESKTOP TASKS: Clicking, typing, playing games, navigating apps, or multi-step workflows -> call delegate_desktop_task preserving target, qualifiers and all prohibitions and complexity_hint="routine" or "complex".
-            6. BREVITY: Never speak filler like "Tabii hemen yapıyorum" before calling a tool—just call the tool! Keep direct chat answers crisp (1-3 sentences).
-            """;
     }
 
     private string BuildStaticSystemInstructions(bool isComputerUse, string? responseLanguage = null)
@@ -3983,7 +3953,7 @@ public sealed class AgentOrchestrator : IDisposable
     internal static bool IsFailureOrBlockerSummaryText(string? text)
     {
         if (string.IsNullOrWhiteSpace(text)) return true;
-        return Regex.IsMatch(text, @"(?i)\b(tamamlanamadı|başarısız|yapamadım|doğrulanamadı|sonuç\s+oluşmadı|engeli\s+aşamad|hata\s+oluştu|failed|unable\s+to|could\s+not\s+complete|blocked)\b");
+        return Regex.IsMatch(text, @"(?i)\b(tamamlanamadı|başarısız|yapamadım|bulamadım|could\s+not\s+find|doğrulanamadı|sonuç\s+oluşmadı|engeli\s+aşamad|hata\s+oluştu|failed|unable\s+to|could\s+not\s+complete|blocked)\b");
     }
 
     internal static bool IsWebSearchOrFindGoal(string? goal)

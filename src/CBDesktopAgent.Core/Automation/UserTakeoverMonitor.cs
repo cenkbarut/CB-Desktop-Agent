@@ -1,15 +1,18 @@
-using System.Diagnostics;
 using System.Runtime.InteropServices;
 
 namespace CBDesktopAgent.Core.Automation;
 
 /// <summary>
-/// Distinguishes physical user mouse/keyboard input from synthetic agent input (via AGENT_INPUT_MAGIC and LL*_INJECTED flags)
+/// Distinguishes physical user mouse/keyboard input from synthetic agent input (via the agent input marker)
 /// and provides an instant global Emergency Stop hotkey (Ctrl+Alt+Shift+Escape or Pause/Break when acting).
 /// </summary>
 public sealed class UserTakeoverMonitor : IDisposable
 {
+    private readonly object _hookLock = new();
+    private readonly ManualResetEventSlim _queueReady = new();
     private Thread? _hookThread;
+    private bool _disposed;
+    private volatile bool _hooksInstalled;
     private uint _hookThreadId;
     private IntPtr _mouseHook = IntPtr.Zero;
     private IntPtr _keyboardHook = IntPtr.Zero;
@@ -62,33 +65,53 @@ public sealed class UserTakeoverMonitor : IDisposable
 
     public void Start()
     {
-        if (IsRunning) return;
-        _hookThread = new Thread(HookMessageLoop)
+        lock (_hookLock)
         {
-            IsBackground = true,
-            Name = "CBDesktopAgent-InputHook"
-        };
-        _hookThread.Start();
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (IsRunning && _hooksInstalled) return;
+            if (IsRunning) throw new InvalidOperationException("The input monitor is still starting or stopping.");
+            _queueReady.Reset();
+            _hookThread = new Thread(HookMessageLoop)
+            {
+                IsBackground = true,
+                Name = "CBDesktopAgent-InputHook"
+            };
+            _hookThread.Start();
+            if (!_queueReady.Wait(1000) || !_hooksInstalled)
+                throw new InvalidOperationException("Windows input monitoring could not be installed.");
+        }
     }
 
     private void HookMessageLoop()
     {
+        PeekMessage(out _, IntPtr.Zero, 0, 0, 0);
         _hookThreadId = GetCurrentThreadId();
-        _mouseProc = MouseHookCallback;
-        _keyboardProc = KeyboardHookCallback;
-
-        IntPtr hMod = GetModuleHandle(Process.GetCurrentProcess().MainModule?.ModuleName);
-        _mouseHook = SetWindowsHookEx(WH_MOUSE_LL, _mouseProc, hMod, 0);
-        _keyboardHook = SetWindowsHookEx(WH_KEYBOARD_LL, _keyboardProc, hMod, 0);
-
-        while (GetMessage(out MSG msg, IntPtr.Zero, 0, 0) > 0)
+        try
         {
-            TranslateMessage(ref msg);
-            DispatchMessage(ref msg);
-        }
+            _mouseProc = MouseHookCallback;
+            _keyboardProc = KeyboardHookCallback;
+            IntPtr module = GetModuleHandle(null);
+            _mouseHook = SetWindowsHookEx(WH_MOUSE_LL, _mouseProc, module, 0);
+            _keyboardHook = SetWindowsHookEx(WH_KEYBOARD_LL, _keyboardProc, module, 0);
+            _hooksInstalled = _mouseHook != IntPtr.Zero && _keyboardHook != IntPtr.Zero;
+            _queueReady.Set();
+            if (!_hooksInstalled) return;
 
-        if (_mouseHook != IntPtr.Zero) { UnhookWindowsHookEx(_mouseHook); _mouseHook = IntPtr.Zero; }
-        if (_keyboardHook != IntPtr.Zero) { UnhookWindowsHookEx(_keyboardHook); _keyboardHook = IntPtr.Zero; }
+            while (GetMessage(out MSG msg, IntPtr.Zero, 0, 0) > 0)
+            {
+                TranslateMessage(ref msg);
+                DispatchMessage(ref msg);
+            }
+        }
+        finally
+        {
+            if (_mouseHook != IntPtr.Zero) UnhookWindowsHookEx(_mouseHook);
+            if (_keyboardHook != IntPtr.Zero) UnhookWindowsHookEx(_keyboardHook);
+            _hooksInstalled = false;
+            _mouseHook = IntPtr.Zero;
+            _keyboardHook = IntPtr.Zero;
+            _hookThreadId = 0;
+        }
     }
 
     internal const double MouseMoveTakeoverThresholdPx = 36.0;
@@ -122,86 +145,92 @@ public sealed class UserTakeoverMonitor : IDisposable
 
     private IntPtr MouseHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
     {
-        if (nCode >= 0 && _isAgentExecuting && _pauseOnUserInput)
+        try
         {
-            var info = Marshal.PtrToStructure<MSLLHOOKSTRUCT>(lParam);
-            bool isAgentSynthetic = info.dwExtraInfo == NativeInputEngine.AgentInputMagic ||
-                                    (info.flags & LLMHF_INJECTED) != 0;
-
-            if (!isAgentSynthetic)
+            if (nCode >= 0 && _isAgentExecuting && _pauseOnUserInput)
             {
-                // Zero-latency lock-free check: NEVER call WindowFromPoint() inside WH_MOUSE_LL (causes Windows-wide cursor freeze!).
-                // Ignore mouse moves/clicks strictly inside CB Desktop Agent's own overlay bounds.
-                if (IsPointInsideOverlayBounds(info.pt.X, info.pt.Y))
-                {
-                    _lastPhysicalX = info.pt.X;
-                    _lastPhysicalY = info.pt.Y;
-                    return CallNextHookEx(_mouseHook, nCode, wParam, lParam);
-                }
+                var info = Marshal.PtrToStructure<MSLLHOOKSTRUCT>(lParam);
+                bool isAgentSynthetic = info.dwExtraInfo == NativeInputEngine.AgentInputMagic;
 
-                int msg = wParam.ToInt32();
-                bool isClick = msg is WM_LBUTTONDOWN or WM_RBUTTONDOWN or WM_MBUTTONDOWN;
-                bool isSignificantMove = false;
-
-                if (msg == WM_MOUSEMOVE)
+                if (!isAgentSynthetic)
                 {
-                    if (Environment.TickCount64 < Volatile.Read(ref _suppressMoveUntilTick))
+                    // Zero-latency lock-free check: NEVER call WindowFromPoint() inside WH_MOUSE_LL (causes Windows-wide cursor freeze!).
+                    // Ignore mouse moves/clicks strictly inside CB Desktop Agent's own overlay bounds.
+                    if (IsPointInsideOverlayBounds(info.pt.X, info.pt.Y))
                     {
                         _lastPhysicalX = info.pt.X;
                         _lastPhysicalY = info.pt.Y;
+                        return CallNextHookEx(_mouseHook, nCode, wParam, lParam);
                     }
-                    else if (_lastPhysicalX == int.MinValue)
-                    {
-                        _lastPhysicalX = info.pt.X;
-                        _lastPhysicalY = info.pt.Y;
-                    }
-                    else if (double.Hypot(info.pt.X - _lastPhysicalX, info.pt.Y - _lastPhysicalY) >= MouseMoveTakeoverThresholdPx)
-                    {
-                        isSignificantMove = true;
-                        _lastPhysicalX = info.pt.X;
-                        _lastPhysicalY = info.pt.Y;
-                    }
-                }
 
-                if (isClick || isSignificantMove)
-                {
-                    RaiseTakeoverThrottled(isClick ? "mouse_click" : "mouse_move");
+                    int msg = wParam.ToInt32();
+                    bool isClick = msg is WM_LBUTTONDOWN or WM_RBUTTONDOWN or WM_MBUTTONDOWN;
+                    bool isSignificantMove = false;
+
+                    if (msg == WM_MOUSEMOVE)
+                    {
+                        if (Environment.TickCount64 < Volatile.Read(ref _suppressMoveUntilTick))
+                        {
+                            _lastPhysicalX = info.pt.X;
+                            _lastPhysicalY = info.pt.Y;
+                        }
+                        else if (_lastPhysicalX == int.MinValue)
+                        {
+                            _lastPhysicalX = info.pt.X;
+                            _lastPhysicalY = info.pt.Y;
+                        }
+                        else if (double.Hypot(info.pt.X - _lastPhysicalX, info.pt.Y - _lastPhysicalY) >= MouseMoveTakeoverThresholdPx)
+                        {
+                            isSignificantMove = true;
+                            _lastPhysicalX = info.pt.X;
+                            _lastPhysicalY = info.pt.Y;
+                        }
+                    }
+
+                    if (isClick || isSignificantMove)
+                    {
+                        RaiseTakeoverThrottled(isClick ? "mouse_click" : "mouse_move");
+                    }
                 }
             }
         }
+        catch { }
         return CallNextHookEx(_mouseHook, nCode, wParam, lParam);
     }
 
     private IntPtr KeyboardHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
     {
-        if (nCode >= 0 && (wParam.ToInt32() == WM_KEYDOWN || wParam.ToInt32() == WM_SYSKEYDOWN))
+        try
         {
-            var info = Marshal.PtrToStructure<KBDLLHOOKSTRUCT>(lParam);
-            bool isAgentSynthetic = info.dwExtraInfo == NativeInputEngine.AgentInputMagic ||
-                                    (info.flags & LLKHF_INJECTED) != 0;
-
-            if (!isAgentSynthetic)
+            if (nCode >= 0 && (wParam.ToInt32() == WM_KEYDOWN || wParam.ToInt32() == WM_SYSKEYDOWN))
             {
-                // Global Emergency Stop: Ctrl + Alt + Shift + Escape (ALWAYS active even inside our own overlay!)
-                if (info.vkCode == 0x1B && IsPressed(0x11) && IsPressed(0x12) && IsPressed(0x10))
+                var info = Marshal.PtrToStructure<KBDLLHOOKSTRUCT>(lParam);
+                bool isAgentSynthetic = info.dwExtraInfo == NativeInputEngine.AgentInputMagic;
+
+                if (!isAgentSynthetic)
                 {
-                    Task.Run(() => EmergencyStopTriggered?.Invoke());
-                }
-                // Global Silent Written Command Shortcut: Ctrl + Alt + Space -> opens/focuses overlay command box WITHOUT triggering Takeover!
-                else if (info.vkCode == 0x20 && IsPressed(0x11) && IsPressed(0x12) && !IsPressed(0x10))
-                {
-                    Task.Run(() => SilentCommandInputRequested?.Invoke());
-                }
-                else if (_isAgentExecuting && _pauseOnUserInput && !IsOwnProcessWindowHandle(GetForegroundWindow()))
-                {
-                    // Ignore lone modifier presses unless user actually types into an EXTERNAL app
-                    if (info.vkCode is not (0x10 or 0x11 or 0x12 or 0xA0 or 0xA1 or 0xA2 or 0xA3 or 0xA4 or 0xA5))
+                    // Global Emergency Stop: Ctrl + Alt + Shift + Escape (ALWAYS active even inside our own overlay!)
+                    if (info.vkCode == 0x1B && IsPressed(0x11) && IsPressed(0x12) && IsPressed(0x10))
                     {
-                        RaiseTakeoverThrottled($"keyboard_vk_{info.vkCode}");
+                        Task.Run(() => EmergencyStopTriggered?.Invoke());
+                    }
+                    // Global Silent Written Command Shortcut: Ctrl + Alt + Space -> opens/focuses overlay command box WITHOUT triggering Takeover!
+                    else if (info.vkCode == 0x20 && IsPressed(0x11) && IsPressed(0x12) && !IsPressed(0x10))
+                    {
+                        Task.Run(() => SilentCommandInputRequested?.Invoke());
+                    }
+                    else if (_isAgentExecuting && _pauseOnUserInput && !IsOwnProcessWindowHandle(GetForegroundWindow()))
+                    {
+                        // Ignore lone modifier presses unless user actually types into an EXTERNAL app
+                        if (info.vkCode is not (0x10 or 0x11 or 0x12 or 0xA0 or 0xA1 or 0xA2 or 0xA3 or 0xA4 or 0xA5))
+                        {
+                            RaiseTakeoverThrottled($"keyboard_vk_{info.vkCode}");
+                        }
                     }
                 }
             }
         }
+        catch { }
         return CallNextHookEx(_keyboardHook, nCode, wParam, lParam);
     }
 
@@ -219,16 +248,27 @@ public sealed class UserTakeoverMonitor : IDisposable
 
     public void Stop()
     {
-        if (_hookThreadId != 0)
+        lock (_hookLock)
         {
-            PostThreadMessage(_hookThreadId, WM_QUIT, IntPtr.Zero, IntPtr.Zero);
-            _hookThread?.Join(1000);
-            _hookThreadId = 0;
-            _hookThread = null;
+            var thread = _hookThread;
+            if (thread == null) return;
+            if (_queueReady.Wait(1000) && _hookThreadId != 0)
+                PostThreadMessage(_hookThreadId, WM_QUIT, IntPtr.Zero, IntPtr.Zero);
+            if (thread != Thread.CurrentThread && thread.Join(1000))
+                _hookThread = null;
         }
     }
 
-    public void Dispose() => Stop();
+    public void Dispose()
+    {
+        lock (_hookLock)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            Stop();
+            if (!IsRunning) _queueReady.Dispose();
+        }
+    }
 
     private delegate IntPtr LowLevelProc(int nCode, IntPtr wParam, IntPtr lParam);
     private const int WH_KEYBOARD_LL = 13;
@@ -240,8 +280,6 @@ public sealed class UserTakeoverMonitor : IDisposable
     private const int WM_KEYDOWN = 0x0100;
     private const int WM_SYSKEYDOWN = 0x0104;
     private const uint WM_QUIT = 0x0012;
-    private const uint LLMHF_INJECTED = 0x00000001;
-    private const uint LLKHF_INJECTED = 0x00000010;
 
     [StructLayout(LayoutKind.Sequential)] private struct POINT { public int X, Y; }
     [StructLayout(LayoutKind.Sequential)] private struct MSG { public IntPtr hwnd; public uint message; public IntPtr wParam; public IntPtr lParam; public uint time; public POINT pt; }
@@ -260,4 +298,8 @@ public sealed class UserTakeoverMonitor : IDisposable
     [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int vKey);
     [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+    [DllImport("user32.dll")]
+    private static extern bool PeekMessage(out MSG msg, IntPtr hwnd, uint filterMin, uint filterMax, uint remove);
+
 }

@@ -5,6 +5,10 @@ namespace CBDesktopAgent.Core.Models;
 
 public sealed class AppSettings
 {
+    private static readonly object SettingsFileLock = new();
+    private static readonly JsonSerializerOptions SettingsJsonOptions = new() { WriteIndented = true };
+    private string _openAiBaseUrl = "https://api.openai.com/v1";
+
     public bool FirstRunCompleted { get; set; }
     public string UiLanguage { get; set; } = DetectDefaultLanguage();
     public string AiCommandLanguage { get; set; } = "auto";
@@ -26,7 +30,15 @@ public sealed class AppSettings
     public string AdvancedComputerUseModelId { get; set; } = "gpt-6.1-terra";
     public string ReasoningEffort { get; set; } = "medium"; // Luna & Terra stay at medium
     public bool PreferNativeComputerTool { get; set; } = true;
-    public string OpenAiBaseUrl { get; set; } = "https://api.openai.com/v1";
+    public string OpenAiBaseUrl
+    {
+        get => _openAiBaseUrl;
+        set => _openAiBaseUrl = Uri.TryCreate(value, UriKind.Absolute, out var uri) &&
+            uri.Scheme == Uri.UriSchemeHttps && uri.Host.Length > 0 && uri.UserInfo.Length == 0 &&
+            uri.Query.Length == 0 && uri.Fragment.Length == 0
+            ? uri.AbsoluteUri.TrimEnd('/')
+            : "https://api.openai.com/v1";
+    }
 
     // Strictly enforced: NO TTS / NO AI audio output
     public bool AllowAudioOutput => false;
@@ -98,28 +110,51 @@ public sealed class AppSettings
 
     public static AppSettings Load(string? rootDir = null)
     {
-        try
+        lock (SettingsFileLock)
         {
             var path = GetSettingsPath(rootDir);
-            if (!File.Exists(path))
-                return new AppSettings();
-            var json = File.ReadAllText(path);
-            return JsonSerializer.Deserialize<AppSettings>(json) ?? new AppSettings();
+            return TryRead(path) ?? TryRead(path + ".bak") ?? new AppSettings();
         }
-        catch
+    }
+
+    private static AppSettings? TryRead(string path)
+    {
+        try
         {
-            return new AppSettings();
+            using var input = File.OpenRead(path);
+            return JsonSerializer.Deserialize<AppSettings>(input);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+            return null;
         }
     }
 
     public void Save(string? rootDir = null)
     {
-        var dir = rootDir ?? GetAppDataRoot();
-        Directory.CreateDirectory(dir);
-        var path = GetSettingsPath(dir);
-        var json = JsonSerializer.Serialize(this, new JsonSerializerOptions { WriteIndented = true });
-        var tmp = path + ".tmp";
-        File.WriteAllText(tmp, json);
-        File.Move(tmp, path, overwrite: true);
+        lock (SettingsFileLock)
+        {
+            var dir = rootDir ?? GetAppDataRoot();
+            Directory.CreateDirectory(dir);
+            var path = GetSettingsPath(dir);
+            var tmp = Path.Combine(dir, $"settings-{Guid.NewGuid():N}.tmp");
+            try
+            {
+                using (var output = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    JsonSerializer.Serialize(output, this, SettingsJsonOptions);
+                    output.Flush(flushToDisk: true);
+                }
+
+                if (File.Exists(path))
+                    File.Replace(tmp, path, TryRead(path) != null ? path + ".bak" : null);
+                else
+                    File.Move(tmp, path);
+            }
+            finally
+            {
+                File.Delete(tmp);
+            }
+        }
     }
 }

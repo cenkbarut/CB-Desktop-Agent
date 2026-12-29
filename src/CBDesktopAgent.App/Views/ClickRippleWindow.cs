@@ -64,21 +64,17 @@ public sealed class ClickRippleWindow : Window
     {
         try
         {
-            var source = PresentationSource.FromVisual(this);
-            double dpiX = source?.CompositionTarget?.TransformToDevice.M11 ?? 1.0;
-            double dpiY = source?.CompositionTarget?.TransformToDevice.M22 ?? 1.0;
-
-            Left = (physicalX / dpiX) - (Width / 2.0);
-            Top = (physicalY / dpiY) - (Height / 2.0);
+            var hwnd = new WindowInteropHelper(this).EnsureHandle();
+            SetWindowPos(hwnd, HWND_TOPMOST, physicalX, physicalY, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
 
             var color = isRightClick ? Color.FromRgb(245, 158, 11) : Color.FromRgb(0, 212, 255);
             _strokeBrush.Color = color;
             _ring.Fill = new SolidColorBrush(Color.FromArgb(44, color.R, color.G, color.B));
 
             if (!IsVisible) Show();
-            var hwnd = new WindowInteropHelper(this).Handle;
-            if (hwnd != IntPtr.Zero)
-                SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            if (GetWindowRect(hwnd, out var rect))
+                SetWindowPos(hwnd, HWND_TOPMOST, physicalX - (rect.Right - rect.Left) / 2,
+                    physicalY - (rect.Bottom - rect.Top) / 2, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
 
             var dur = TimeSpan.FromMilliseconds(240);
             var scaleAnim = new DoubleAnimation(0.32, 1.18, dur) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } };
@@ -97,11 +93,20 @@ public sealed class ClickRippleWindow : Window
     private const int WS_EX_NOACTIVATE = 0x08000000;
     private static readonly IntPtr HWND_TOPMOST = new(-1);
     private const uint SWP_NOSIZE = 0x0001;
-    private const uint SWP_NOMOVE = 0x0002;
     private const uint SWP_NOACTIVATE = 0x0010;
     private const uint SWP_SHOWWINDOW = 0x0040;
 
     [DllImport("user32.dll")] private static extern int GetWindowLong(IntPtr hwnd, int index);
     [DllImport("user32.dll")] private static extern int SetWindowLong(IntPtr hwnd, int index, int newStyle);
     [DllImport("user32.dll", SetLastError = true)] private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeRect
+    {
+        public int Left, Top, Right, Bottom;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern bool GetWindowRect(IntPtr hwnd, out NativeRect rect);
+
 }

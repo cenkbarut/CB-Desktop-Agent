@@ -257,5 +257,9 @@
   "set_sec_diag": "Live Telemetry & Diagnostics",
   "set_btn_refresh_diag": "Refresh Telemetry",
   "set_about_dev": "Մշակող՝ Cenk Barut",
-  "wiz_step_fmt": "Քայլ {0} / {1} — {2}"
+  "wiz_step_fmt": "Քայլ {0} / {1} — {2}",
+  "msg_response_filtered": "Բովանդակության զտիչը դադարեցրեց պատասխանը։",
+  "msg_response_token_limit": "Պատասխանը հասել է թողարկման սահմանին։",
+  "msg_response_interrupted": "Պատասխանն ընդհատվել է մինչև ավարտը։",
+  "msg_confirm_launch": "Թույլատրե՞լ այս հավելվածի գործարկումը։"
 }

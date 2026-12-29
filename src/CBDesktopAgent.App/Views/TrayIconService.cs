@@ -7,6 +7,9 @@ namespace CBDesktopAgent.App.Views;
 public sealed class TrayIconService : IDisposable
 {
     private readonly NotifyIcon _notifyIcon;
+    private readonly Icon? _ownedIcon;
+    private readonly ContextMenuStrip _menu;
+    private bool _disposed;
     private readonly LocalizationService _loc;
     private readonly ToolStripMenuItem _mShow;
     private readonly ToolStripMenuItem _mSettings;
@@ -34,19 +37,20 @@ public sealed class TrayIconService : IDisposable
 
         static void SafeRun(Action act) { try { act(); } catch { } }
 
-        var menu = new ContextMenuStrip();
+        _ownedIcon = appIcon;
+        _menu = new ContextMenuStrip();
         _mShow = new ToolStripMenuItem("", null, (_, _) => SafeRun(onToggleOverlay));
         _mSettings = new ToolStripMenuItem("", null, (_, _) => SafeRun(onOpenSettings));
         _mHistory = new ToolStripMenuItem("", null, (_, _) => SafeRun(onOpenHistory));
         _mStop = new ToolStripMenuItem("", null, (_, _) => SafeRun(onEmergencyStop));
         _mExit = new ToolStripMenuItem("", null, (_, _) => SafeRun(onExit));
 
-        menu.Items.Add(_mShow);
-        menu.Items.Add(_mSettings);
-        menu.Items.Add(_mHistory);
-        menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add(_mStop);
-        menu.Items.Add(_mExit);
+        _menu.Items.Add(_mShow);
+        _menu.Items.Add(_mSettings);
+        _menu.Items.Add(_mHistory);
+        _menu.Items.Add(new ToolStripSeparator());
+        _menu.Items.Add(_mStop);
+        _menu.Items.Add(_mExit);
 
         var v = typeof(TrayIconService).Assembly.GetName().Version;
         var ver = v != null ? $"{v.Major}.{v.Minor}.{Math.Max(0, v.Build)}" : "2.0.1";
@@ -55,13 +59,15 @@ public sealed class TrayIconService : IDisposable
             Icon = appIcon ?? SystemIcons.Application,
             Text = $"CB Desktop Agent v{ver}",
             Visible = true,
-            ContextMenuStrip = menu
+            ContextMenuStrip = _menu
         };
         _notifyIcon.DoubleClick += (_, _) => SafeRun(onToggleOverlay);
 
         RefreshLabels();
-        _loc.LanguageChanged += _ => RefreshLabels();
+        _loc.LanguageChanged += OnLanguageChanged;
     }
+
+    private void OnLanguageChanged(string _) => RefreshLabels();
 
     private void RefreshLabels()
     {
@@ -74,7 +80,12 @@ public sealed class TrayIconService : IDisposable
 
     public void Dispose()
     {
+        if (_disposed) return;
+        _disposed = true;
+        _loc.LanguageChanged -= OnLanguageChanged;
         _notifyIcon.Visible = false;
         _notifyIcon.Dispose();
+        _menu.Dispose();
+        _ownedIcon?.Dispose();
     }
 }

@@ -141,15 +141,18 @@ public sealed class TranscribeClient
                 ? languageOverride
                 : (_settings.AiCommandLanguage != "auto" ? _settings.AiCommandLanguage : string.Empty);
 
-            if (!string.IsNullOrWhiteSpace(lang))
-                form.Add(new StringContent(lang), "language");
+            string primaryLanguage = lang.Trim().Split('-', '_')[0].ToLowerInvariant();
+            if (primaryLanguage.Length == 2 && primaryLanguage.All(char.IsAsciiLetter))
+                form.Add(new StringContent(primaryLanguage), "language");
 
             using var req = new HttpRequestMessage(HttpMethod.Post, $"{_settings.OpenAiBaseUrl.TrimEnd('/')}/audio/transcriptions");
             req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
             req.Content = form;
 
-            using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
-            var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            deadline.CancelAfter(TimeSpan.FromSeconds(15));
+            using var resp = await _http.SendAsync(req, deadline.Token).ConfigureAwait(false);
+            var body = await resp.Content.ReadAsStringAsync(deadline.Token).ConfigureAwait(false);
             if (!resp.IsSuccessStatusCode)
                 return (false, "", modelId, (int)resp.StatusCode, $"STT HTTP {(int)resp.StatusCode}: {DpapiSecretStore.RedactSecrets(body)}");
 

@@ -257,5 +257,9 @@
   "set_sec_diag": "实时诊断",
   "set_btn_refresh_diag": "Refresh Telemetry",
   "set_about_dev": "开发者：Cenk Barut",
-  "wiz_step_fmt": "第 {0} / {1} 步 — {2}"
+  "wiz_step_fmt": "第 {0} / {1} 步 — {2}",
+  "msg_response_filtered": "内容过滤器已停止生成回复。",
+  "msg_response_token_limit": "回复已达到输出上限。",
+  "msg_response_interrupted": "回复在完成前中断。",
+  "msg_confirm_launch": "允许启动此应用程序吗？"
 }

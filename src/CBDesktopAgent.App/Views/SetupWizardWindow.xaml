@@ -38,7 +38,7 @@
                     <TextBlock x:Name="TxtWelcomeDesc" TextWrapping="Wrap" FontSize="13.5" Foreground="#CBD5E1" LineHeight="22"/>
                     <Border Background="#0F172A" BorderBrush="#1E3A5F" BorderThickness="1" CornerRadius="8" Padding="12" Margin="0,16,0,0">
                         <StackPanel>
-                            <TextBlock Text="• Adaptive OpenAI Model Cadre: GPT-Realtime-2.1 Mini + Decisions (/v1/decisions) + GPT-6 Luna Medium + GPT-6.1 Terra Medium" Foreground="#93C5FD" FontSize="12" TextWrapping="Wrap" Margin="0,2"/>
+                            <TextBlock Text="• Adaptive OpenAI Model Cadre: GPT-Transcribe + Decisions (/v1/decisions) + GPT-6 Luna Medium + GPT-6.1 Terra Medium" Foreground="#93C5FD" FontSize="12" TextWrapping="Wrap" Margin="0,2"/>
                             <TextBlock Text="• Strictly Text-Only Animated Responses (NO AI Voice Output / NO TTS)" Foreground="#6EE7B7" FontSize="12" TextWrapping="Wrap" Margin="0,2"/>
                             <TextBlock Text="• Bring Your Own Key (BYOK) encrypted locally via Windows DPAPI" Foreground="#FDE68A" FontSize="12" TextWrapping="Wrap" Margin="0,2"/>
                         </StackPanel>
@@ -84,7 +84,7 @@
                     <TextBlock Text="Microphone, Screen, System Audio &amp; Desktop Control" FontSize="15" FontWeight="SemiBold" Margin="0,0,0,12"/>
                     <TextBlock Text="Microphone Device (WASAPI):" Foreground="#94A3B8" FontSize="12" Margin="0,0,0,4"/>
                     <ComboBox x:Name="CmbWizardMic" Height="32" Margin="0,0,0,12"/>
-                    <CheckBox x:Name="ChkWizMic" Content="Enable Microphone Voice Commands (GPT-Realtime-2.1 Mini)" IsChecked="True" Foreground="#F1F5F9" Margin="0,4"/>
+                    <CheckBox x:Name="ChkWizMic" Content="Enable Microphone Voice Commands (GPT-Transcribe)" IsChecked="True" Foreground="#F1F5F9" Margin="0,4"/>
                     <CheckBox x:Name="ChkWizScreen" Content="Enable Adaptive Local Screen Tracking" IsChecked="True" Foreground="#F1F5F9" Margin="0,4"/>
                     <CheckBox x:Name="ChkWizSysAudio" Content="Enable System Audio Context (WASAPI Loopback — non-authoritative)" IsChecked="False" Foreground="#F1F5F9" Margin="0,4"/>
                     <CheckBox x:Name="ChkWizControl" Content="Enable Desktop Mouse &amp; Keyboard Control (with instant User Takeover)" IsChecked="True" Foreground="#F1F5F9" Margin="0,4"/>

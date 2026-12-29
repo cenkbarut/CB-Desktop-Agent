@@ -383,7 +383,7 @@ public sealed class UiAutomationEngine
 
     public static bool TryFocus(IntPtr hwnd)
     {
-        if (hwnd == IntPtr.Zero || IsOwnProcessWindow(hwnd) || !IsWindowVisible(hwnd)) return false;
+        if (hwnd == IntPtr.Zero || IsOwnProcessWindow(hwnd) || !IsWindowVisible(hwnd) || IsHungAppWindow(hwnd)) return false;
         if (GetForegroundWindow() == hwnd) return true;
 
         if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
@@ -398,7 +398,7 @@ public sealed class UiAutomationEngine
             bool attachedFg = false, attachedTarget = false;
             try
             {
-                if (fgThread != 0 && fgThread != curThread)
+                if (fgThread != 0 && fgThread != curThread && !IsHungAppWindow(fg))
                     attachedFg = AttachThreadInput(curThread, fgThread, true);
                 if (targetThread != 0 && targetThread != curThread)
                     attachedTarget = AttachThreadInput(curThread, targetThread, true);
@@ -559,7 +559,11 @@ public sealed class UiAutomationEngine
                 !PostMessage(hwnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero))
                 return (false, "Blocked or rejected window close.");
         }
-        bool closed = SpinWait.SpinUntil(() => handles.All(h => !IsWindow(h) || !IsWindowVisible(h)), 1100);
+        bool AllClosed() => handles.All(h => !IsWindow(h) || !IsWindowVisible(h));
+        var deadline = System.Diagnostics.Stopwatch.StartNew();
+        while (!AllClosed() && deadline.ElapsedMilliseconds < 1100)
+            Thread.Sleep(25);
+        bool closed = AllClosed();
         return (closed, closed ? $"Closed {handles.Count} window(s)." : "Window still open. Check for unsaved changes.");
     }
 
@@ -1127,4 +1131,7 @@ public sealed class UiAutomationEngine
     [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
     [DllImport("user32.dll")] private static extern bool MoveWindow(IntPtr hWnd, int X, int Y, int nWidth, int nHeight, bool bRepaint);
     [DllImport("user32.dll")] private static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll")]
+    private static extern bool IsHungAppWindow(IntPtr hwnd);
+
 }

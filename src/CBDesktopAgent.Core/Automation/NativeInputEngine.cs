@@ -14,7 +14,7 @@ namespace CBDesktopAgent.Core.Automation;
 public sealed class NativeInputEngine
 {
     public static readonly UIntPtr AgentInputMagic = new(0x43424147); // "CBAG"
-    private readonly HashSet<ushort> _pressedVirtualKeys = new();
+    private readonly Dictionary<ushort, bool> _pressedVirtualKeys = new();
     private bool _leftButtonDown;
     private bool _rightButtonDown;
     private bool _middleButtonDown;
@@ -320,7 +320,6 @@ public sealed class NativeInputEngine
     /// - Uses physical virtual-key + Shift events (VkKeyScanEx) for standard ASCII & punctuation (',', '.', ';', etc.) so strict
     ///   Chromium/React/JS keydown listeners (typing tests, games, terminals) NEVER drop commas/periods!
     /// - Uses layout-independent KEYEVENTF_UNICODE for Turkish letters & AltGr/Unicode characters.
-    /// - Supports optional atomic clipboard paste for large standard editor blocks unless forceKeystrokes=true.
     /// </summary>
     public async Task TypeUnicodeTextAsync(string text, CancellationToken ct, bool forceKeystrokes = false)
     {
@@ -349,10 +348,6 @@ public sealed class NativeInputEngine
                 return;
             }
         }
-
-        // Atomic clipboard paste for long texts (>=80 chars) in standard editors/chatboxes when forceKeystrokes is not requested
-        if (!forceKeystrokes && text.Length >= 80 && await TryAtomicClipboardPasteAsync(text, target.Hwnd, ct).ConfigureAwait(false))
-            return;
 
         uint fgThread = target.Hwnd != IntPtr.Zero ? GetWindowThreadProcessId(target.Hwnd, out _) : 0;
         IntPtr hkl = GetKeyboardLayout(fgThread);
@@ -424,7 +419,7 @@ public sealed class NativeInputEngine
 
             // Pace keystrokes cleanly (1-2 chars per flush in keystroke mode) so strict web keydown handlers NEVER drop punctuation!
             int flushThreshold = forceKeystrokes ? 4 : 8;
-            if (batch.Count >= flushThreshold)
+            if (batch.Count >= flushThreshold && !char.IsHighSurrogate(step.RawChar))
                 await FlushBatchAsync().ConfigureAwait(false);
         }
 
@@ -559,13 +554,13 @@ public sealed class NativeInputEngine
 
         int holdMs = Math.Clamp(durationMs, 80, 3000);
 
+        var pressed = new List<ushort>(vks.Count);
         try
         {
             foreach (var vk in vks)
             {
-                ct.ThrowIfCancellationRequested();
-                SendVirtualKey(vk, keyUp: false, useScanCode: true);
-                lock (_stateLock) _pressedVirtualKeys.Add(vk);
+                if (PressTrackedKey(vk, useScanCode: true, ct))
+                    pressed.Add(vk);
             }
 
             int remaining = holdMs;
@@ -581,11 +576,8 @@ public sealed class NativeInputEngine
         }
         finally
         {
-            for (int i = vks.Count - 1; i >= 0; i--)
-            {
-                try { SendVirtualKey(vks[i], keyUp: true, useScanCode: true); } catch (System.ComponentModel.Win32Exception) { }
-                lock (_stateLock) _pressedVirtualKeys.Remove(vks[i]);
-            }
+            for (int i = pressed.Count - 1; i >= 0; i--)
+                ReleaseTrackedKey(pressed[i]);
         }
     }
 
@@ -602,23 +594,49 @@ public sealed class NativeInputEngine
         }
         if (vks.Count == 0) return;
 
+        var pressed = new List<ushort>(vks.Count);
         try
         {
             foreach (var vk in vks)
             {
-                ct.ThrowIfCancellationRequested();
-                SendVirtualKey(vk, keyUp: false);
-                lock (_stateLock) _pressedVirtualKeys.Add(vk);
+                if (PressTrackedKey(vk, useScanCode: false, ct))
+                    pressed.Add(vk);
                 await Task.Delay(10, ct).ConfigureAwait(false);
             }
             await Task.Delay(25, ct).ConfigureAwait(false);
         }
         finally
         {
-            for (int i = vks.Count - 1; i >= 0; i--)
+            for (int i = pressed.Count - 1; i >= 0; i--)
+                ReleaseTrackedKey(pressed[i]);
+        }
+    }
+
+    private bool PressTrackedKey(ushort vk, bool useScanCode, CancellationToken ct)
+    {
+        lock (_stateLock)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (_pressedVirtualKeys.ContainsKey(vk)) return false;
+            SendVirtualKey(vk, keyUp: false, useScanCode);
+            _pressedVirtualKeys.Add(vk, useScanCode);
+            return true;
+        }
+    }
+
+    private void ReleaseTrackedKey(ushort vk)
+    {
+        lock (_stateLock)
+        {
+            if (!_pressedVirtualKeys.TryGetValue(vk, out bool useScanCode)) return;
+            try
             {
-                SendVirtualKey(vks[i], keyUp: true);
-                lock (_stateLock) _pressedVirtualKeys.Remove(vks[i]);
+                SendVirtualKey(vk, keyUp: true, useScanCode);
+                _pressedVirtualKeys.Remove(vk);
+            }
+            catch (System.ComponentModel.Win32Exception)
+            {
+                // Keep the release pending when Windows temporarily disallows injection.
             }
         }
     }
@@ -632,8 +650,7 @@ public sealed class NativeInputEngine
         bool relLeft, relRight, relMiddle;
         lock (_stateLock)
         {
-            keysToRelease = _pressedVirtualKeys.ToArray();
-            _pressedVirtualKeys.Clear();
+            keysToRelease = _pressedVirtualKeys.Keys.Reverse().ToArray();
             relLeft = _leftButtonDown;
             relRight = _rightButtonDown;
             relMiddle = _middleButtonDown;
@@ -643,14 +660,7 @@ public sealed class NativeInputEngine
         }
 
         foreach (var vk in keysToRelease)
-            try { SendVirtualKey(vk, keyUp: true); } catch (System.ComponentModel.Win32Exception) { }
-
-        // Also ensure modifier keys aren't stuck
-        foreach (ushort mod in new ushort[] { 0x11, 0x10, 0x12, 0x5B })
-        {
-            if ((GetAsyncKeyState(mod) & 0x8000) != 0 && keysToRelease.Contains(mod))
-                SendVirtualKey(mod, keyUp: true);
-        }
+            ReleaseTrackedKey(vk);
 
         try { if (relLeft) SendMouseFlags(MOUSEEVENTF_LEFTUP); } catch (System.ComponentModel.Win32Exception) { }
         try { if (relRight) SendMouseFlags(MOUSEEVENTF_RIGHTUP); } catch (System.ComponentModel.Win32Exception) { }
@@ -900,33 +910,6 @@ public sealed class NativeInputEngine
     [DllImport("user32.dll")]
     private static extern IntPtr GetKeyboardLayout(uint idThread);
 
-    internal async Task<bool> PasteTextAtomicallyAsync(string text, IntPtr expectedHwnd, CancellationToken ct)
-    {
-        if (string.IsNullOrEmpty(text)) return false;
-        return await TryAtomicClipboardPasteAsync(text, expectedHwnd, ct).ConfigureAwait(false);
-    }
-
-    private async Task<bool> TryAtomicClipboardPasteAsync(string text, IntPtr expectedHwnd, CancellationToken ct)
-    {
-        if (GetForegroundWindow() != expectedHwnd) return false;
-        string? previousText = TryGetClipboardUnicodeText();
-        if (!TrySetClipboardUnicodeText(text)) return false;
-        try
-        {
-            ct.ThrowIfCancellationRequested();
-            if (GetForegroundWindow() != expectedHwnd) return false;
-            await PressHotkeyAsync(new[] { "Ctrl", "V" }, ct).ConfigureAwait(false);
-            // Allow busy Chromium/Electron/Office tabs enough time (150ms) to process WM_PASTE before restoring the user's prior clipboard!
-            await Task.Delay(150, ct).ConfigureAwait(false);
-            return true;
-        }
-        finally
-        {
-            if (previousText != null)
-                _ = TrySetClipboardUnicodeText(previousText);
-        }
-    }
-
     internal static string? TryGetClipboardUnicodeText()
     {
         const uint CF_UNICODETEXT = 13;
@@ -944,49 +927,9 @@ public sealed class NativeInputEngine
         finally { CloseClipboard(); }
     }
 
-    private static bool TrySetClipboardUnicodeText(string text)
-    {
-        const uint CF_UNICODETEXT = 13;
-        const uint GMEM_MOVEABLE = 0x0002;
-        for (int attempt = 0; attempt < 3; attempt++)
-        {
-            if (OpenClipboard(IntPtr.Zero))
-            {
-                try
-                {
-                    EmptyClipboard();
-                    var bytes = Encoding.Unicode.GetBytes(text + "\0");
-                    var hGlobal = GlobalAlloc(GMEM_MOVEABLE, (UIntPtr)bytes.Length);
-                    if (hGlobal == IntPtr.Zero) return false;
-                    var ptr = GlobalLock(hGlobal);
-                    if (ptr == IntPtr.Zero) { GlobalFree(hGlobal); return false; }
-                    try { Marshal.Copy(bytes, 0, ptr, bytes.Length); }
-                    finally { GlobalUnlock(hGlobal); }
-                    if (SetClipboardData(CF_UNICODETEXT, hGlobal) == IntPtr.Zero)
-                    {
-                        GlobalFree(hGlobal);
-                        return false;
-                    }
-                    return true;
-                }
-                catch { return false; }
-                finally { CloseClipboard(); }
-            }
-            Thread.Sleep(15);
-        }
-        return false;
-    }
-
-    [DllImport("user32.dll")]
-    private static extern short GetAsyncKeyState(int vKey);
-
     [DllImport("user32.dll", SetLastError = true)] private static extern bool OpenClipboard(IntPtr hWndNewOwner);
     [DllImport("user32.dll", SetLastError = true)] private static extern bool CloseClipboard();
-    [DllImport("user32.dll", SetLastError = true)] private static extern bool EmptyClipboard();
     [DllImport("user32.dll", SetLastError = true)] private static extern IntPtr GetClipboardData(uint uFormat);
-    [DllImport("user32.dll", SetLastError = true)] private static extern IntPtr SetClipboardData(uint uFormat, IntPtr hMem);
-    [DllImport("kernel32.dll", SetLastError = true)] private static extern IntPtr GlobalAlloc(uint uFlags, UIntPtr dwBytes);
     [DllImport("kernel32.dll", SetLastError = true)] private static extern IntPtr GlobalLock(IntPtr hMem);
     [DllImport("kernel32.dll", SetLastError = true)] private static extern bool GlobalUnlock(IntPtr hMem);
-    [DllImport("kernel32.dll", SetLastError = true)] private static extern IntPtr GlobalFree(IntPtr hMem);
 }

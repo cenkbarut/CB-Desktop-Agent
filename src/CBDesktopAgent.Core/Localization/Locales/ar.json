@@ -257,5 +257,9 @@
   "set_sec_diag": "التشخيص والقياس",
   "set_btn_refresh_diag": "Refresh Telemetry",
   "set_about_dev": "المطور: Cenk Barut",
-  "wiz_step_fmt": "الخطوة {0} / {1} — {2}"
+  "wiz_step_fmt": "الخطوة {0} / {1} — {2}",
+  "msg_response_filtered": "أوقف عامل تصفية المحتوى الاستجابة.",
+  "msg_response_token_limit": "بلغت الاستجابة الحد الأقصى للمخرجات.",
+  "msg_response_interrupted": "انقطعت الاستجابة قبل اكتمالها.",
+  "msg_confirm_launch": "هل تسمح بتشغيل هذا التطبيق؟"
 }

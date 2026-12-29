@@ -312,13 +312,15 @@ public sealed class CoreUnitTests
             }
 
             // Exit/close window vs genuine archive extract disambiguation
-            foreach (var exitCmd in new[] { "çık oradan", "kanka çıkar mısın?", "zipi kapat", "winrarı kapat", "tamam neyse çık oradan kanka" })
+            foreach (var exitCmd in new[] { "pencereyi kapat", "zipi kapat", "winrarı kapat" })
             {
                 var rExit = localFast.TryMatch(exitCmd);
                 Assert.True(rExit.Matched, $"Expected '{exitCmd}' to match local close_window fast-path.");
                 Assert.Equal("close_window", rExit.Actions[0].Type);
             }
             Assert.False(localFast.TryMatch("zipten dosyaları klasöre ayıkla").Matched);
+            Assert.False(localFast.TryMatch("çık oradan").Matched);
+            Assert.False(localFast.TryMatch("kanka çıkar mısın?").Matched);
 
             // gpt-transcribe pricing math ($0.0045 / minute)
             Assert.Equal(0.0045m, OpenAiPricingCatalog.EstimateTranscriptionCostUsd(60.0));

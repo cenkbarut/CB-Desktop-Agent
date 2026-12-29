@@ -14,6 +14,7 @@ public sealed class CostBudgetTracker : IDisposable
     private readonly AppSettings _settings;
     private readonly object _lock = new();
     private decimal _inFlightEstimatedUsd;
+    private (DateTime DateUtc, long ReadAtTick, decimal Today, decimal Month)? _cachedSpend;
 
     public event Action<BudgetSnapshot>? BudgetUpdated;
     public event Action<string>? BudgetWarningRaised;
@@ -32,6 +33,7 @@ public sealed class CostBudgetTracker : IDisposable
         using var conn = OpenConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
+            PRAGMA journal_mode=WAL;
             CREATE TABLE IF NOT EXISTS api_usage (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 timestamp_utc TEXT NOT NULL,
@@ -57,29 +59,40 @@ public sealed class CostBudgetTracker : IDisposable
 
     public bool CanSpend(decimal estimatedNewRequestUsd, out string? reason)
     {
-        var snap = GetBudgetSnapshot();
         if (!_settings.PausePaidTasksWhenBudgetExceeded)
         {
             reason = null;
             return true;
         }
 
-        decimal projectedMonth = snap.MonthCostUsd + _inFlightEstimatedUsd + estimatedNewRequestUsd;
-        decimal projectedDay = snap.TodayCostUsd + _inFlightEstimatedUsd + estimatedNewRequestUsd;
-
-        if (_settings.MonthlyBudgetUsd > 0 && projectedMonth > _settings.MonthlyBudgetUsd)
+        lock (_lock)
         {
-            reason = $"Monthly budget limit (${_settings.MonthlyBudgetUsd:F2}) reached (current: ${snap.MonthCostUsd:F3}). Update budget in Settings to continue paid API tasks.";
-            return false;
-        }
-        if (_settings.DailyBudgetUsd > 0 && projectedDay > _settings.DailyBudgetUsd)
-        {
-            reason = $"Daily budget limit (${_settings.DailyBudgetUsd:F2}) reached (today: ${snap.TodayCostUsd:F3}). Update budget in Settings to continue paid API tasks.";
-            return false;
-        }
+            var utcDate = DateTime.UtcNow.Date;
+            long nowTick = Environment.TickCount64;
+            if (_cachedSpend is not { } spend || spend.DateUtc != utcDate || nowTick - spend.ReadAtTick >= 1000)
+            {
+                var snap = GetBudgetSnapshot();
+                spend = (utcDate, nowTick, snap.TodayCostUsd, snap.MonthCostUsd);
+                _cachedSpend = spend;
+            }
 
-        reason = null;
-        return true;
+            decimal projectedMonth = spend.Month + _inFlightEstimatedUsd + estimatedNewRequestUsd;
+            decimal projectedDay = spend.Today + _inFlightEstimatedUsd + estimatedNewRequestUsd;
+
+            if (_settings.MonthlyBudgetUsd > 0 && projectedMonth > _settings.MonthlyBudgetUsd)
+            {
+                reason = $"Monthly budget limit (${_settings.MonthlyBudgetUsd:F2}) reached (current: ${spend.Month:F3}). Update budget in Settings to continue paid API tasks.";
+                return false;
+            }
+            if (_settings.DailyBudgetUsd > 0 && projectedDay > _settings.DailyBudgetUsd)
+            {
+                reason = $"Daily budget limit (${_settings.DailyBudgetUsd:F2}) reached (today: ${spend.Today:F3}). Update budget in Settings to continue paid API tasks.";
+                return false;
+            }
+
+            reason = null;
+            return true;
+        }
     }
 
     public IDisposable? TryReserve(decimal estimate, out string? reason)
@@ -134,6 +147,7 @@ public sealed class CostBudgetTracker : IDisposable
             cmd.Parameters.AddWithValue("$cost", (double)record.EstimatedCostUsd);
             cmd.Parameters.AddWithValue("$lat", record.LatencyMs);
             record.Id = (long)(cmd.ExecuteScalar() ?? 0L);
+            _cachedSpend = null;
         }
 
         var snap = GetBudgetSnapshot();
@@ -251,7 +265,7 @@ public sealed class CostBudgetTracker : IDisposable
 
     private SqliteConnection OpenConnection()
     {
-        var conn = new SqliteConnection($"Data Source={_dbPath}");
+        var conn = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = _dbPath, DefaultTimeout = 5 }.ToString());
         conn.Open();
         return conn;
     }

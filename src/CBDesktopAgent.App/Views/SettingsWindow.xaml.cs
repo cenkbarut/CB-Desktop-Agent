@@ -232,7 +232,8 @@ public partial class SettingsWindow : Window
         CmbMonitor.Items.Add("Auto (Active Foreground Monitor)");
         foreach (var mon in ScreenCaptureEngine.ListMonitors())
             CmbMonitor.Items.Add($"Monitor {mon.Index + 1}: {mon.Bounds.Width}x{mon.Bounds.Height} {(mon.IsPrimary ? "(Primary)" : "")}");
-        CmbMonitor.SelectedIndex = _settings.SelectedMonitorIndex >= 0 ? _settings.SelectedMonitorIndex + 1 : 0;
+        CmbMonitor.SelectedIndex = _settings.SelectedMonitorIndex >= 0 &&
+            _settings.SelectedMonitorIndex < CmbMonitor.Items.Count - 1 ? _settings.SelectedMonitorIndex + 1 : 0;
         TxtIdleFps.Text = _settings.IdleFps.ToString();
         TxtSpeakFps.Text = _settings.SpeakingFps.ToString();
         TxtActFps.Text = _settings.ActingFps.ToString();
@@ -435,7 +436,7 @@ public partial class SettingsWindow : Window
         _settings.ScreenTrackingEnabled = ChkSetScreen.IsChecked == true;
         _settings.EnableLocalOcr = ChkLocalOcr.IsChecked == true;
         _settings.ExcludeOverlayFromCapture = ChkExcludeOverlay.IsChecked == true;
-        _settings.SelectedMonitorIndex = CmbMonitor.SelectedIndex - 1;
+        _settings.SelectedMonitorIndex = Math.Max(-1, CmbMonitor.SelectedIndex - 1);
         if (int.TryParse(TxtIdleFps.Text, out var iFps)) _settings.IdleFps = Math.Clamp(iFps, 1, 5);
         if (int.TryParse(TxtSpeakFps.Text, out var sFps)) _settings.SpeakingFps = Math.Clamp(sFps, 4, 15);
         if (int.TryParse(TxtActFps.Text, out var aFps)) _settings.ActingFps = Math.Clamp(aFps, 5, 20);

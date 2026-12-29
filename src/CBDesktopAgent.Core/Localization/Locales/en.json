@@ -257,5 +257,9 @@
   "set_sec_diag": "Live Telemetry & Diagnostics",
   "set_btn_refresh_diag": "Refresh Telemetry",
   "set_about_dev": "Developer: Cenk Barut",
-  "wiz_step_fmt": "Step {0} / {1} — {2}"
+  "wiz_step_fmt": "Step {0} / {1} — {2}",
+  "msg_response_filtered": "The response was stopped by the content filter.",
+  "msg_response_token_limit": "The response reached its output limit.",
+  "msg_response_interrupted": "The response was interrupted before completion.",
+  "msg_confirm_launch": "Allow this application to launch?"
 }

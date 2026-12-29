@@ -7,6 +7,7 @@
         Background="Transparent"
         Topmost="True"
         ShowInTaskbar="False"
+        ShowActivated="False"
         ResizeMode="NoResize"
         SizeToContent="WidthAndHeight"
         UseLayoutRounding="True">
@@ -37,17 +38,6 @@
                     <Ellipse.RenderTransform>
                         <RotateTransform x:Name="OrbSpinAngle" Angle="0"/>
                     </Ellipse.RenderTransform>
-                    <Ellipse.Triggers>
-                        <EventTrigger RoutedEvent="Loaded">
-                            <BeginStoryboard>
-                                <Storyboard RepeatBehavior="Forever">
-                                    <DoubleAnimation Storyboard.TargetName="OrbSpinAngle"
-                                                     Storyboard.TargetProperty="Angle"
-                                                     From="0" To="360" Duration="0:0:12"/>
-                                </Storyboard>
-                            </BeginStoryboard>
-                        </EventTrigger>
-                    </Ellipse.Triggers>
                 </Ellipse>
 
                 <!-- Sculpted dark obsidian-glass AI sphere -->
@@ -159,7 +149,7 @@
                         <DockPanel Margin="0,0,0,5">
                             <StackPanel Orientation="Horizontal" DockPanel.Dock="Left" VerticalAlignment="Center">
                                 <Ellipse x:Name="StateDot" Width="7" Height="7" Fill="#10E89A" Margin="0,0,5,0"/>
-                                <TextBlock x:Name="LblState" Text="Hazır" Foreground="#FFFFFF" FontSize="10.5" FontWeight="SemiBold"/>
+                                <TextBlock x:Name="LblState" Foreground="#FFFFFF" FontSize="10.5" FontWeight="SemiBold"/>
                                 <TextBlock x:Name="LblLiveTelemetry" Text=" • STT ✓" Foreground="#94A3B8" FontSize="10" Margin="3,0,0,0"
                                            MaxWidth="115" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
                             </StackPanel>

@@ -115,9 +115,14 @@ public sealed class LocalFastPathExecutor
                 return new LocalFastMatch(true, F("fp_scroll_up"), new() { new DesktopAction { Type = "scroll", Direction = "up", DeltaY = 720, Description = F("step_scroll_up") } });
         }
 
+        if (Regex.IsMatch(cursorNorm, @"\b(kaydırma|kaydırmayın|kaydırmayalım)\b"))
+            return new LocalFastMatch(false, "", new());
+
         // D6: Continuous scroll with STT typo tolerance ("Ben durduyaka durma, aşağı kaydırmada.")
         if (Regex.IsMatch(cursorNorm, @"\b(dur\s+diyene|durdur\s+diyene|durduyaka|sürekli|until\s+i\s+say\s+stop|keep\s+scrolling)\b") &&
-            (cursorNorm.Contains("kaydır") || cursorNorm.Contains("scroll")))
+            (cursorNorm.Contains("kaydır") || cursorNorm.Contains("scroll")) &&
+            !Regex.IsMatch(cursorNorm,
+                @"\b(kaydırma|kaydırmayın|kaydırmayalım|yapma|don'?t|do\s+not|never|ve|sonra|and|then|ama|but)\b"))
         {
             string dir = (cursorNorm.Contains("yukarı") || cursorNorm.Contains("up")) ? "up" : "down";
             string spd = (cursorNorm.Contains("hızlı") || cursorNorm.Contains("fast")) ? "fast" : ((cursorNorm.Contains("yavaş") || cursorNorm.Contains("slow")) ? "slow" : "medium");
@@ -236,7 +241,7 @@ public sealed class LocalFastPathExecutor
                     new() { new DesktopAction { Type = "set_volume", DeltaY = pct, Description = F("step_volume") } });
             }
 
-            if (lower.Contains("fulle") || lower.Contains("fullle") || lower.Contains("maksimum") || lower.Contains("en yüksek") || lower.Contains("full") || lower.Contains("max"))
+            if (Regex.IsMatch(lower, @"\btam\s+aç\b") || lower.Contains("fulle") || lower.Contains("fullle") || lower.Contains("maksimum") || lower.Contains("en yüksek") || lower.Contains("full") || lower.Contains("max"))
                 return new LocalFastMatch(true, F("fp_vol_max"),
                     new() { new DesktopAction { Type = "set_volume", DeltaY = 100, Description = F("step_volume") } });
 
@@ -307,10 +312,7 @@ public sealed class LocalFastPathExecutor
             return new LocalFastMatch(true, F("msg_window_maximized"), new() { new DesktopAction { Type = "maximize_window", Description = F("step_maximize") } });
         if (lower is "pencereyi kapat" or "pencereyi kapatır mısın" or "close window"
             or "zipi kapat" or "zip'i kapat" or "zipi kapatır mısın" or "zip'i kapatır mısın"
-            or "winrarı kapat" or "winrar'ı kapat" or "arşivi kapat" or "klasörü kapat"
-            or "çık oradan" or "oradan çık" or "buradan çık" or "tamam çık" or "tamam neyse çık"
-            or "tamam neyse çık oradan" or "tamam neyse çık oradan kanka" or "neyse çık oradan"
-            or "kanka çık" or "kanka çıkar mısın" or "çıkar mısın" or "oradan çıkar mısın" or "buradan çıkar mısın")
+            or "winrarı kapat" or "winrar'ı kapat" or "arşivi kapat" or "klasörü kapat")
             return new LocalFastMatch(true, F("step_close"), new() { new DesktopAction { Type = "close_window", Description = F("step_close") } });
         if (Regex.IsMatch(lower, @"^(?:(?:tüm|bütün) )?chrome(?:'u| pencerelerini)? (?:tamamen |hepsini )?kapat(?:ır mısın)?$") &&
             Regex.IsMatch(lower, @"\b(tüm|bütün|tamamen|hepsini)\b"))
@@ -422,6 +424,12 @@ public sealed class LocalFastPathExecutor
 
     private static bool TryParseVolumePercent(string lower, out int pct)
     {
+        if (Regex.Matches(lower, @"\d+").Count > 1)
+        {
+            pct = 0;
+            return false;
+        }
+
         var m = SetVolumePercentRegex.Match(lower);
         if (m.Success && int.TryParse(m.Groups[1].Value, out pct))
             return true;

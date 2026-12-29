@@ -45,6 +45,7 @@ public sealed class ResponsesTurnResult
     public long FirstTokenMs { get; init; }
     public long TotalLatencyMs { get; init; }
     public string? ErrorMessage { get; init; }
+    public bool TransportInterrupted { get; init; }
     public int HttpStatusCode { get; init; }
 }
 
@@ -150,7 +151,8 @@ public sealed class ResponsesClient
         CancellationToken ct,
         string? reasoningEffortOverride = null,
         int maxActionsPerTurn = 6,
-        string? imageDetailOverride = null)
+        string? imageDetailOverride = null,
+        string? responseLanguage = null)
     {
         var apiKey = _secrets.LoadApiKey();
         if (string.IsNullOrWhiteSpace(apiKey))
@@ -169,7 +171,7 @@ public sealed class ResponsesClient
         var result = await ExecuteStreamingRequestAsync(
             apiKey, modelId, systemInstructions, userContextMessage, screenshot,
             includeComputerTools, tryNative, taskId, previousResponseId, priorToolOutputs, onTextDelta, ct,
-            reasoningEffortOverride, maxActionsPerTurn, imageDetailOverride).ConfigureAwait(false);
+            reasoningEffortOverride, maxActionsPerTurn, imageDetailOverride, responseLanguage).ConfigureAwait(false);
 
         // Automatic fallback if native computer_use_preview tool is rejected
         if (!result.Success && includeComputerTools && tryNative && result.HttpStatusCode is 400 or 404 &&
@@ -178,7 +180,7 @@ public sealed class ResponsesClient
             result = await ExecuteStreamingRequestAsync(
                 apiKey, modelId, systemInstructions, userContextMessage, screenshot,
                 includeComputerTools, tryNativeComputerTool: false, taskId, previousResponseId, priorToolOutputs, onTextDelta, ct,
-                reasoningEffortOverride, maxActionsPerTurn, imageDetailOverride).ConfigureAwait(false);
+                reasoningEffortOverride, maxActionsPerTurn, imageDetailOverride, responseLanguage).ConfigureAwait(false);
         }
 
         return result;
@@ -199,7 +201,8 @@ public sealed class ResponsesClient
         CancellationToken ct,
         string? reasoningEffortOverride = null,
         int maxActionsPerTurn = 6,
-        string? imageDetailOverride = null)
+        string? imageDetailOverride = null,
+        string? responseLanguage = null)
     {
         var sw = Stopwatch.StartNew();
         long firstTokenMs = 0;
@@ -273,6 +276,7 @@ public sealed class ResponsesClient
         int maxRetries = 2;
         for (int attempt = 0; attempt <= maxRetries; attempt++)
         {
+            bool receivedSuccessfulHeaders = false;
             try
             {
                 using var req = new HttpRequestMessage(HttpMethod.Post, $"{_settings.OpenAiBaseUrl.TrimEnd('/')}/responses")
@@ -292,8 +296,14 @@ public sealed class ResponsesClient
 
                     if ((code == 429 || code >= 500) && attempt < maxRetries)
                     {
-                        await Task.Delay(750 * (attempt + 1), ct).ConfigureAwait(false);
-                        continue;
+                        var retryAfter = resp.Headers.RetryAfter;
+                        var delay = retryAfter?.Delta ??
+                            (retryAfter?.Date is { } date ? date - DateTimeOffset.UtcNow : TimeSpan.FromMilliseconds(750 * (attempt + 1)));
+                        if (delay <= TimeSpan.FromSeconds(5))
+                        {
+                            if (delay > TimeSpan.Zero) await Task.Delay(delay, ct).ConfigureAwait(false);
+                            continue;
+                        }
                     }
 
                     sw.Stop();
@@ -306,6 +316,7 @@ public sealed class ResponsesClient
                     };
                 }
 
+                receivedSuccessfulHeaders = true;
                 var textBuilder = new StringBuilder();
                 var actions = new List<DesktopAction>();
                 var toolCallIds = new List<string>();
@@ -336,8 +347,8 @@ public sealed class ResponsesClient
                     if (string.IsNullOrEmpty(data) || data == "[DONE]")
                         continue;
 
-                    JsonNode? evt;
-                    try { evt = JsonNode.Parse(data); } catch { continue; }
+                    JsonObject? evt;
+                    try { evt = JsonNode.Parse(data) as JsonObject; } catch (JsonException) { continue; }
                     if (evt == null) continue;
 
                     string evtType = evt["type"]?.GetValue<string>() ?? string.Empty;
@@ -357,15 +368,9 @@ public sealed class ResponsesClient
                         var item = evt["item"];
                         if (item?["call_id"]?.GetValue<string>() is string id) items[id] = item;
                     }
-                    else if (evtType == "response.completed")
+                    else if (evtType is "response.completed" or "response.failed" or "response.incomplete" or "error")
                     {
-                        var respNode = evt["response"];
-                        responseId = respNode?["id"]?.GetValue<string>() ?? responseId;
-
-                        if (respNode?["output"] is JsonArray outArr)
-                            foreach (var item in outArr)
-                                if (item?["call_id"]?.GetValue<string>() is string id) items[id] = item;
-
+                        var respNode = evt["response"] as JsonObject;
                         if (respNode?["usage"] is JsonObject u)
                         {
                             usageRecord = _budget.RecordUsage(new UsageRecord
@@ -381,25 +386,35 @@ public sealed class ResponsesClient
                                 LatencyMs = sw.ElapsedMilliseconds
                             });
                         }
-                    }
-                    else if (evtType is "error" or "response.failed" or "response.incomplete")
-                    {
-                        var errMsg = evt["error"]?["message"]?.GetValue<string>()
-                                     ?? evt["response"]?["error"]?["message"]?.GetValue<string>()
-                                     ?? evt["message"]?.GetValue<string>()
-                                     ?? data;
-                        sw.Stop();
+
+                        if (evtType == "response.completed")
+                        {
+                            responseId = respNode?["id"]?.GetValue<string>() ?? string.Empty;
+                            if (respNode?["output"] is JsonArray outArr)
+                                foreach (var item in outArr)
+                                    if (item?["call_id"]?.GetValue<string>() is string id) items[id] = item;
+                            break;
+                        }
+
+                        string? reason = (respNode?["incomplete_details"] as JsonObject)?["reason"]?.GetValue<string>();
+                        string key = reason switch
+                        {
+                            "content_filter" => "msg_response_filtered",
+                            "max_output_tokens" => "msg_response_token_limit",
+                            _ => "msg_response_interrupted"
+                        };
                         return new ResponsesTurnResult
                         {
                             Success = false,
                             TotalLatencyMs = sw.ElapsedMilliseconds,
-                            ErrorMessage = DpapiSecretStore.RedactSecrets(Truncate(errMsg, 320))
+                            Usage = usageRecord,
+                            ErrorMessage = Localization.LocalizationService.GetForLanguage(responseLanguage ?? _settings.UiLanguage, key)
                         };
                     }
                 }
 
                 sw.Stop();
-                if (responseId.Length == 0) return new() { ErrorMessage = "Incomplete Responses stream." };
+                if (responseId.Length == 0) return new() { Usage = usageRecord, TransportInterrupted = true, TotalLatencyMs = sw.ElapsedMilliseconds, ErrorMessage = Localization.LocalizationService.GetForLanguage(responseLanguage ?? _settings.UiLanguage, "msg_response_interrupted") };
                 try
                 {
                     foreach (var (id, item) in items)
@@ -411,7 +426,7 @@ public sealed class ResponsesClient
                             nativeIds.Add(id);
                         }
                         if (item["name"]?.GetValue<string>() == "mark_task_complete")
-                            summary = ParseJsonLenient(item["arguments"]!.GetValue<string>())?["summary"]?.GetValue<string>();
+                            summary = ParseJsonLenient(item["arguments"]?.GetValue<string>() ?? "{}")?["summary"]?.GetValue<string>();
                         if (item["name"]?.GetValue<string>() == "request_regional_zoom")
                         {
                             var zArgs = ParseJsonLenient(item["arguments"]?.GetValue<string>() ?? "{}");
@@ -487,24 +502,19 @@ public sealed class ResponsesClient
                     ErrorMessage = FormatFriendlyNetworkError("Request timed out.", _settings.UiLanguage)
                 };
             }
-            catch (OperationCanceledException)
-            {
-                sw.Stop();
-                return new ResponsesTurnResult { Success = false, TotalLatencyMs = sw.ElapsedMilliseconds, ErrorMessage = "Request cancelled." };
-            }
-            catch (Exception ex) when (ex is HttpRequestException or IOException && attempt < maxRetries)
+            catch (Exception ex) when (!receivedSuccessfulHeaders && attempt < maxRetries &&
+                                       ex is HttpRequestException or IOException)
             {
                 await Task.Delay(600 * (attempt + 1), ct).ConfigureAwait(false);
-                if (attempt == maxRetries - 1)
+            }
+            catch (Exception ex) when (ex is JsonException or InvalidOperationException or FormatException)
+            {
+                return new ResponsesTurnResult
                 {
-                    sw.Stop();
-                    return new ResponsesTurnResult
-                    {
-                        Success = false,
-                        TotalLatencyMs = sw.ElapsedMilliseconds,
-                        ErrorMessage = FormatFriendlyNetworkError(ex.Message, _settings.UiLanguage)
-                    };
-                }
+                    Success = false,
+                    TotalLatencyMs = sw.ElapsedMilliseconds,
+                    ErrorMessage = Localization.LocalizationService.GetForLanguage(responseLanguage ?? _settings.UiLanguage, "msg_response_interrupted")
+                };
             }
             catch (Exception ex) when (ex is HttpRequestException or IOException)
             {
@@ -513,7 +523,8 @@ public sealed class ResponsesClient
                 {
                     Success = false,
                     TotalLatencyMs = sw.ElapsedMilliseconds,
-                    ErrorMessage = FormatFriendlyNetworkError(ex.Message, _settings.UiLanguage)
+                    TransportInterrupted = receivedSuccessfulHeaders,
+                    ErrorMessage = FormatFriendlyNetworkError(ex.Message, responseLanguage ?? _settings.UiLanguage)
                 };
             }
         }

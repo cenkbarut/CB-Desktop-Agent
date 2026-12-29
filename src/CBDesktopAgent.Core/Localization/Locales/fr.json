@@ -257,5 +257,9 @@
   "set_sec_diag": "Télémétrie & Diagnostic",
   "set_btn_refresh_diag": "Refresh Telemetry",
   "set_about_dev": "Développeur : Cenk Barut",
-  "wiz_step_fmt": "Étape {0} / {1} — {2}"
+  "wiz_step_fmt": "Étape {0} / {1} — {2}",
+  "msg_response_filtered": "Le filtre de contenu a arrêté la réponse.",
+  "msg_response_token_limit": "La réponse a atteint sa limite de sortie.",
+  "msg_response_interrupted": "La réponse a été interrompue avant la fin.",
+  "msg_confirm_launch": "Autoriser le lancement de cette application ?"
 }

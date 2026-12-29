@@ -24,9 +24,11 @@ public sealed class WasapiAudioEngine : IDisposable
     private readonly object _sysLock = new();
 
     private WasapiCapture? _micCapture;
+    private MMDevice? _micDevice;
     private WasapiLoopbackCapture? _loopbackCapture;
     private readonly Queue<byte[]> _preSpeechRing = new();
     private int _preSpeechBytes;
+    private int _voicedSpeechBytes;
     private readonly MemoryStream _utteranceBuffer = new(192000);
     private readonly Queue<byte[]> _systemAudioRing = new();
     private int _systemAudioRingBytes;
@@ -190,6 +192,7 @@ public sealed class WasapiAudioEngine : IDisposable
         bool isWebMediaAlias = q is "youtube" or "yt" or "twitch" or "netflix" or "kick" or "video" or "browser" or "tarayıcı" or "tarayici";
         var browserProcs = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "chrome", "brave", "msedge", "firefox", "opera", "vivaldi", "arc" };
 
+        var heldSessions = new List<AudioSessionControl>();
         try
         {
             using var enumerator = new MMDeviceEnumerator();
@@ -200,6 +203,7 @@ public sealed class WasapiAudioEngine : IDisposable
             for (int i = 0; i < sessions.Count; i++)
             {
                 var s = sessions[i];
+                heldSessions.Add(s);
                 uint pid = s.GetProcessID;
                 string procName = string.Empty;
                 string winTitle = string.Empty;
@@ -265,6 +269,10 @@ public sealed class WasapiAudioEngine : IDisposable
         {
             return (false, 0, $"App volume error ({appQuery}): {ex.Message}");
         }
+        finally
+        {
+            foreach (var session in heldSessions) session.Dispose();
+        }
     }
 
     public static List<string> GetActiveAudioSessionNames()
@@ -277,7 +285,7 @@ public sealed class WasapiAudioEngine : IDisposable
             var sessions = dev.AudioSessionManager.Sessions;
             for (int i = 0; i < sessions.Count; i++)
             {
-                var s = sessions[i];
+                using var s = sessions[i];
                 if (s.State == NAudio.CoreAudioApi.Interfaces.AudioSessionState.AudioSessionStateActive)
                 {
                     var name = s.DisplayName;
@@ -345,6 +353,7 @@ public sealed class WasapiAudioEngine : IDisposable
                 }
                 device ??= GetPreferredCaptureDevice(enumerator);
 
+                _micDevice = device;
                 _micCapture = new WasapiCapture(device);
                 _micCapture.DataAvailable += OnMicDataAvailable;
                 _micCapture.RecordingStopped += OnMicRecordingStopped;
@@ -384,6 +393,8 @@ public sealed class WasapiAudioEngine : IDisposable
             catch { }
             _micCapture = null;
         }
+        _micDevice?.Dispose();
+        _micDevice = null;
         bool wasRunning = IsMicrophoneRunning;
         IsMicrophoneRunning = false;
         _micSpeaking = false;
@@ -454,10 +465,11 @@ public sealed class WasapiAudioEngine : IDisposable
 
     private void OnMicDataAvailable(object? sender, WaveInEventArgs e)
     {
-        if (e.BytesRecorded <= 0 || _micCapture == null) return;
-        Volatile.Write(ref _micRecoveryAttempts, 0);
+        if (e.BytesRecorded <= 0 || !Monitor.TryEnter(_micLock)) return;
         try
         {
+            if (_micCapture == null || !ReferenceEquals(sender, _micCapture) || _disposed) return;
+            Volatile.Write(ref _micRecoveryAttempts, 0);
             var (pcm24k, rms) = ResampleToPcm24kMono(
                 e.Buffer, e.BytesRecorded, _micCapture.WaveFormat,
                 _settings.EnableNoiseGate, ref _micResamplePos, ref _micPrevSample);
@@ -488,7 +500,9 @@ public sealed class WasapiAudioEngine : IDisposable
                     _micSpeaking = true;
                     _speechStartedAt = now;
                     _utteranceBuffer.SetLength(0);
-                    Task.Run(() => UserSpeechStarted?.Invoke());
+                    _voicedSpeechBytes = 0;
+                    if (!isSttMode)
+                        Task.Run(() => UserSpeechStarted?.Invoke());
 
                     while (_preSpeechRing.Count > 0)
                     {
@@ -501,6 +515,10 @@ public sealed class WasapiAudioEngine : IDisposable
 
                 if (isSttMode)
                 {
+                    var previousVoicedBytes = _voicedSpeechBytes;
+                    _voicedSpeechBytes += pcm24k.Length;
+                    if (!HasEnoughVoicedAudio(previousVoicedBytes) && HasEnoughVoicedAudio(_voicedSpeechBytes))
+                        Task.Run(() => UserSpeechStarted?.Invoke());
                     _utteranceBuffer.Write(pcm24k, 0, pcm24k.Length);
                     // Cap single utterance at 25 seconds so runaway noise can never stall or waste money
                     if ((now - _speechStartedAt).TotalSeconds >= 25.0)
@@ -545,18 +563,23 @@ public sealed class WasapiAudioEngine : IDisposable
         {
             AudioError?.Invoke($"Mic processing error: {ex.Message}");
         }
+        finally
+        {
+            Monitor.Exit(_micLock);
+        }
     }
 
     private void FlushSttUtterance(DateTimeOffset now)
     {
         _micSpeaking = false;
         long silenceMs = (long)(now - _lastVoiceDetectedAt).TotalMilliseconds;
-        var bytes = _utteranceBuffer.ToArray();
+        bool hasSpeech = HasEnoughVoicedAudio(_voicedSpeechBytes);
+        _voicedSpeechBytes = 0;
+        var bytes = hasSpeech ? _utteranceBuffer.ToArray() : [];
         _utteranceBuffer.SetLength(0);
 
         double durationSec = bytes.Length / (TargetSampleRate * 2.0);
-        // Ignore tiny <0.30s pops/clicks so keyboard taps never fire STT calls
-        if (durationSec >= 0.30)
+        if (hasSpeech)
         {
             // Preserve capture order. The orchestrator enqueues PCM without blocking the audio callback.
             UserSpeechEnded?.Invoke(silenceMs);
@@ -564,12 +587,16 @@ public sealed class WasapiAudioEngine : IDisposable
         }
     }
 
+    internal static bool HasEnoughVoicedAudio(int pcmBytes)
+        => pcmBytes >= TargetSampleRate * sizeof(short) * 160 / 1000;
+
     private void OnSystemDataAvailable(object? sender, WaveInEventArgs e)
     {
-        if (e.BytesRecorded <= 0 || _loopbackCapture == null) return;
-        Volatile.Write(ref _sysRecoveryAttempts, 0);
+        if (e.BytesRecorded <= 0 || !Monitor.TryEnter(_sysLock)) return;
         try
         {
+            if (_loopbackCapture == null || !ReferenceEquals(sender, _loopbackCapture) || _disposed) return;
+            Volatile.Write(ref _sysRecoveryAttempts, 0);
             var (pcm24k, rms) = ResampleToPcm24kMono(
                 e.Buffer, e.BytesRecorded, _loopbackCapture.WaveFormat,
                 applyNoiseGate: false, ref _sysResamplePos, ref _sysPrevSample);
@@ -580,20 +607,18 @@ public sealed class WasapiAudioEngine : IDisposable
 
             if (rms >= 0.01 && pcm24k.Length > 0)
             {
-                lock (_sysLock)
+                _systemAudioRing.Enqueue(pcm24k);
+                _systemAudioRingBytes += pcm24k.Length;
+                while (_systemAudioRingBytes > MaxSystemAudioBufferBytes && _systemAudioRing.Count > 0)
                 {
-                    _systemAudioRing.Enqueue(pcm24k);
-                    _systemAudioRingBytes += pcm24k.Length;
-                    while (_systemAudioRingBytes > MaxSystemAudioBufferBytes && _systemAudioRing.Count > 0)
-                    {
-                        var old = _systemAudioRing.Dequeue();
-                        _systemAudioRingBytes -= old.Length;
-                    }
+                    var old = _systemAudioRing.Dequeue();
+                    _systemAudioRingBytes -= old.Length;
                 }
                 Pcm24kAudioChunkReady?.Invoke(pcm24k, AudioSourceKind.SystemLoopback);
             }
         }
         catch { }
+        finally { Monitor.Exit(_sysLock); }
     }
 
     private void OnMicRecordingStopped(object? sender, StoppedEventArgs e)
@@ -601,6 +626,7 @@ public sealed class WasapiAudioEngine : IDisposable
         bool shouldRecover;
         lock (_micLock)
         {
+            if (!ReferenceEquals(sender, _micCapture)) return;
             IsMicrophoneRunning = false;
             _micSpeaking = false;
             shouldRecover = _micDesiredRunning && !_disposed;
@@ -621,9 +647,11 @@ public sealed class WasapiAudioEngine : IDisposable
                     try
                     {
                         await Task.Delay(delayMs).ConfigureAwait(false);
-                        if (_micDesiredRunning && !_disposed)
+                        lock (_micLock)
                         {
-                            lock (_micLock) StopMicrophoneInternal();
+                            if (!_micDesiredRunning || _disposed || IsMicrophoneRunning ||
+                                !ReferenceEquals(sender, _micCapture)) return;
+                            StopMicrophoneInternal();
                             StartMicrophone();
                         }
                     }
@@ -638,6 +666,7 @@ public sealed class WasapiAudioEngine : IDisposable
         bool shouldRecover;
         lock (_sysLock)
         {
+            if (!ReferenceEquals(sender, _loopbackCapture)) return;
             IsSystemAudioRunning = false;
             shouldRecover = _sysDesiredRunning && !_disposed;
         }
@@ -654,9 +683,11 @@ public sealed class WasapiAudioEngine : IDisposable
                     try
                     {
                         await Task.Delay(600 * attempt).ConfigureAwait(false);
-                        if (_sysDesiredRunning && !_disposed)
+                        lock (_sysLock)
                         {
-                            lock (_sysLock) StopSystemAudioInternal();
+                            if (!_sysDesiredRunning || _disposed || IsSystemAudioRunning ||
+                                !ReferenceEquals(sender, _loopbackCapture)) return;
+                            StopSystemAudioInternal();
                             StartSystemAudio();
                         }
                     }
@@ -666,7 +697,7 @@ public sealed class WasapiAudioEngine : IDisposable
         }
     }
 
-    private static (byte[] Pcm16Bytes, double Rms) ResampleToPcm24kMono(
+    internal static (byte[] Pcm16Bytes, double Rms) ResampleToPcm24kMono(
         byte[] buffer, int bytesRecorded, WaveFormat fmt, bool applyNoiseGate,
         ref double resamplePos, ref float prevSample)
     {
@@ -681,38 +712,33 @@ public sealed class WasapiAudioEngine : IDisposable
         var mono = new float[frameCount];
         double sumSq = 0;
 
-        if (fmt.Encoding == WaveFormatEncoding.IeeeFloat && bytesPerSample == 4)
+        var format = fmt is WaveFormatExtensible extended ? extended.ToStandardWaveFormat().Encoding : fmt.Encoding;
+        bool isFloat = format == WaveFormatEncoding.IeeeFloat && bytesPerSample == 4;
+        if (!isFloat && (format != WaveFormatEncoding.Pcm || bytesPerSample is < 2 or > 4))
+            return ([], 0);
+
+        for (int i = 0; i < frameCount; i++)
         {
-            for (int i = 0; i < frameCount; i++)
+            float acc = 0;
+            for (int c = 0; c < channels; c++)
             {
-                float acc = 0;
-                int baseOff = i * frameBytes;
-                for (int c = 0; c < channels; c++)
-                    acc += BitConverter.ToSingle(buffer, baseOff + c * 4);
-                float s = acc / channels;
-                sumSq += s * s;
-                mono[i] = (applyNoiseGate && MathF.Abs(s) < 0.0025f) ? 0f : s;
+                int offset = i * frameBytes + c * bytesPerSample;
+                float sample = isFloat ? BitConverter.ToSingle(buffer, offset) : bytesPerSample switch
+                {
+                    2 => BitConverter.ToInt16(buffer, offset) / 32768f,
+                    3 => ((buffer[offset] << 8) | (buffer[offset + 1] << 16) | (buffer[offset + 2] << 24)) / 2147483648f,
+                    _ => BitConverter.ToInt32(buffer, offset) / 2147483648f
+                };
+                acc += float.IsFinite(sample) ? sample : 0;
             }
-        }
-        else if (bytesPerSample == 2)
-        {
-            for (int i = 0; i < frameCount; i++)
-            {
-                float acc = 0;
-                int baseOff = i * frameBytes;
-                for (int c = 0; c < channels; c++)
-                    acc += BitConverter.ToInt16(buffer, baseOff + c * 2) / 32768f;
-                float s = acc / channels;
-                sumSq += s * s;
-                mono[i] = (applyNoiseGate && MathF.Abs(s) < 0.0025f) ? 0f : s;
-            }
-        }
-        else
-        {
-            return (Array.Empty<byte>(), 0.0);
+            float value = acc / channels;
+            sumSq += value * value;
+            mono[i] = value;
         }
 
         double rms = Math.Sqrt(sumSq / frameCount);
+        if (applyNoiseGate && rms < 0.0025)
+            Array.Clear(mono);
         double ratio = (double)fmt.SampleRate / TargetSampleRate;
         var outSamples = new List<short>((int)(frameCount / ratio) + 4);
 
