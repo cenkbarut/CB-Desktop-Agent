@@ -24,6 +24,17 @@ public sealed class UserTakeoverMonitor : IDisposable
     private int _lastPhysicalY = int.MinValue;
     private long _suppressMoveUntilTick;
     private DateTimeOffset _lastTakeoverRaise = DateTimeOffset.MinValue;
+    private long _lastEmergencyStopTick;
+    private long _lastSilentCommandTick;
+    internal const long ShortcutDebounceMs = 250;
+
+    internal static bool ShouldDispatchShortcut(ref long lastTick, long nowTick, long debounceMs = ShortcutDebounceMs)
+    {
+        long prev = Volatile.Read(ref lastTick);
+        if (prev != 0 && nowTick - prev < debounceMs)
+            return false;
+        return Interlocked.CompareExchange(ref lastTick, nowTick, prev) == prev;
+    }
 
     public event Action<string>? UserTakeoverDetected;
     public event Action? EmergencyStopTriggered;
@@ -78,7 +89,14 @@ public sealed class UserTakeoverMonitor : IDisposable
             };
             _hookThread.Start();
             if (!_queueReady.Wait(1000) || !_hooksInstalled)
+            {
+                // Cleanly tear down stalled/partially initialized hook thread so zero orphan hooks or threads leak
+                if (_hookThreadId != 0)
+                    PostThreadMessage(_hookThreadId, WM_QUIT, IntPtr.Zero, IntPtr.Zero);
+                if (_hookThread != null && _hookThread != Thread.CurrentThread && _hookThread.Join(500))
+                    _hookThread = null;
                 throw new InvalidOperationException("Windows input monitoring could not be installed.");
+            }
         }
     }
 
@@ -143,13 +161,13 @@ public sealed class UserTakeoverMonitor : IDisposable
         return pid == (uint)Environment.ProcessId;
     }
 
-    private IntPtr MouseHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
+    private unsafe IntPtr MouseHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
     {
         try
         {
-            if (nCode >= 0 && _isAgentExecuting && _pauseOnUserInput)
+            if (nCode >= 0 && lParam != IntPtr.Zero && _isAgentExecuting && _pauseOnUserInput)
             {
-                var info = Marshal.PtrToStructure<MSLLHOOKSTRUCT>(lParam);
+                MSLLHOOKSTRUCT info = *(MSLLHOOKSTRUCT*)lParam;
                 bool isAgentSynthetic = info.dwExtraInfo == NativeInputEngine.AgentInputMagic;
 
                 if (!isAgentSynthetic)
@@ -198,26 +216,29 @@ public sealed class UserTakeoverMonitor : IDisposable
         return CallNextHookEx(_mouseHook, nCode, wParam, lParam);
     }
 
-    private IntPtr KeyboardHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
+    private unsafe IntPtr KeyboardHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
     {
         try
         {
-            if (nCode >= 0 && (wParam.ToInt32() == WM_KEYDOWN || wParam.ToInt32() == WM_SYSKEYDOWN))
+            if (nCode >= 0 && lParam != IntPtr.Zero && (wParam.ToInt32() == WM_KEYDOWN || wParam.ToInt32() == WM_SYSKEYDOWN))
             {
-                var info = Marshal.PtrToStructure<KBDLLHOOKSTRUCT>(lParam);
+                KBDLLHOOKSTRUCT info = *(KBDLLHOOKSTRUCT*)lParam;
                 bool isAgentSynthetic = info.dwExtraInfo == NativeInputEngine.AgentInputMagic;
 
                 if (!isAgentSynthetic)
                 {
-                    // Global Emergency Stop: Ctrl + Alt + Shift + Escape (ALWAYS active even inside our own overlay!)
+                    long nowTick = Environment.TickCount64;
+                    // Global Emergency Stop: Ctrl + Alt + Shift + Escape (ALWAYS active, 250ms auto-repeat debounce!)
                     if (info.vkCode == 0x1B && IsPressed(0x11) && IsPressed(0x12) && IsPressed(0x10))
                     {
-                        Task.Run(() => EmergencyStopTriggered?.Invoke());
+                        if (ShouldDispatchShortcut(ref _lastEmergencyStopTick, nowTick))
+                            Task.Run(() => EmergencyStopTriggered?.Invoke());
                     }
-                    // Global Silent Written Command Shortcut: Ctrl + Alt + Space -> opens/focuses overlay command box WITHOUT triggering Takeover!
+                    // Global Silent Written Command Shortcut: Ctrl + Alt + Space (250ms auto-repeat debounce!)
                     else if (info.vkCode == 0x20 && IsPressed(0x11) && IsPressed(0x12) && !IsPressed(0x10))
                     {
-                        Task.Run(() => SilentCommandInputRequested?.Invoke());
+                        if (ShouldDispatchShortcut(ref _lastSilentCommandTick, nowTick))
+                            Task.Run(() => SilentCommandInputRequested?.Invoke());
                     }
                     else if (_isAgentExecuting && _pauseOnUserInput && !IsOwnProcessWindowHandle(GetForegroundWindow()))
                     {

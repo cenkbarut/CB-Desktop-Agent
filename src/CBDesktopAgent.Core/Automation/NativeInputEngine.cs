@@ -64,6 +64,80 @@ public sealed class NativeInputEngine
         return (screenX, screenY);
     }
 
+    /// <summary>
+    /// Fault-tolerant multi-space coordinate resolver that NEVER crashes a task with an uncaught
+    /// ArgumentOutOfRangeException("imageX") when a model mixes full-screen image coordinates (e.g. 1280x800)
+    /// right after a regional crop (e.g. 640x400), while preserving exact 1:1 scaling across crop, full-screen
+    /// snapshot, and virtual monitor coordinate spaces.
+    /// </summary>
+    public (int X, int Y, string SpaceUsed) ResolveSafeImageToScreen(
+        int imageX,
+        int imageY,
+        ScreenSnapshot? currentSnap,
+        ScreenSnapshot? fullScreenFallback = null,
+        int? explicitImgW = null,
+        int? explicitImgH = null,
+        int edgeTolerancePx = 16)
+    {
+        if (currentSnap == null)
+            return (imageX, imageY, "raw");
+
+        int srcW = explicitImgW is > 0 ? explicitImgW.Value : currentSnap.Width;
+        int srcH = explicitImgH is > 0 ? explicitImgH.Value : currentSnap.Height;
+        if (srcW <= 0 || srcH <= 0)
+            return (imageX, imageY, "raw");
+
+        // 1. Inside active snapshot bounds (with edge tolerance) -> exact mapping
+        if (imageX >= -edgeTolerancePx && imageX < srcW + edgeTolerancePx &&
+            imageY >= -edgeTolerancePx && imageY < srcH + edgeTolerancePx)
+        {
+            var mapped = MapImageToScreen(imageX, imageY, currentSnap, explicitImgW, explicitImgH, clampToBounds: true);
+            return (mapped.X, mapped.Y, currentSnap.IsRegionalCrop ? "crop" : "full_image");
+        }
+
+        // 2. Active snapshot is a regional crop, and model passed coordinates from the full-screen image (e.g. 1280x800)!
+        if (currentSnap.IsRegionalCrop)
+        {
+            int fullW = fullScreenFallback is { IsRegionalCrop: false, Width: > 0 }
+                ? fullScreenFallback.Width
+                : currentSnap.ReferenceFullWidth;
+            int fullH = fullScreenFallback is { IsRegionalCrop: false, Height: > 0 }
+                ? fullScreenFallback.Height
+                : currentSnap.ReferenceFullHeight;
+
+            if (fullW > 0 && fullH > 0 &&
+                imageX >= -edgeTolerancePx && imageX < fullW + edgeTolerancePx &&
+                imageY >= -edgeTolerancePx && imageY < fullH + edgeTolerancePx)
+            {
+                int cx = Math.Clamp(imageX, 0, fullW - 1);
+                int cy = Math.Clamp(imageY, 0, fullH - 1);
+                int vLeft = fullScreenFallback?.VirtualLeft ?? currentSnap.VirtualLeft;
+                int vTop = fullScreenFallback?.VirtualTop ?? currentSnap.VirtualTop;
+                int vW = fullScreenFallback is { VirtualWidth: > 0 } ? fullScreenFallback.VirtualWidth : currentSnap.VirtualWidth;
+                int vH = fullScreenFallback is { VirtualHeight: > 0 } ? fullScreenFallback.VirtualHeight : currentSnap.VirtualHeight;
+                int sx = vLeft + (int)Math.Round((double)cx / fullW * vW);
+                int sy = vTop + (int)Math.Round((double)cy / fullH * vH);
+                return (sx, sy, "full_image_fallback");
+            }
+
+            // 3. Raw virtual screen pixel coordinates (e.g. 1920x1200)
+            if (currentSnap.VirtualWidth > 0 && currentSnap.VirtualHeight > 0 &&
+                imageX >= currentSnap.VirtualLeft - edgeTolerancePx &&
+                imageX < currentSnap.VirtualLeft + currentSnap.VirtualWidth + edgeTolerancePx &&
+                imageY >= currentSnap.VirtualTop - edgeTolerancePx &&
+                imageY < currentSnap.VirtualTop + currentSnap.VirtualHeight + edgeTolerancePx)
+            {
+                int sx = Math.Clamp(imageX, currentSnap.VirtualLeft, currentSnap.VirtualLeft + currentSnap.VirtualWidth - 1);
+                int sy = Math.Clamp(imageY, currentSnap.VirtualTop, currentSnap.VirtualTop + currentSnap.VirtualHeight - 1);
+                return (sx, sy, "virtual_screen_fallback");
+            }
+        }
+
+        // 4. Safe clamped fallback (never throw uncaught ArgumentOutOfRangeException mid-task!)
+        var clamped = MapImageToScreen(imageX, imageY, currentSnap, explicitImgW, explicitImgH, clampToBounds: true);
+        return (clamped.X, clamped.Y, "clamped");
+    }
+
     public (int X, int Y) GetCursorPosition()
     {
         GetCursorPos(out POINT pt);
@@ -336,6 +410,28 @@ public sealed class NativeInputEngine
     /// - Uses tiered SendInput batching (no clipboard mutation!) so long paragraphs &amp; URLs type ~10x faster while strict
     ///   keystroke mode (forceKeystrokes=true) paces 1-2 chars/flush for typing tests and games.
     /// </summary>
+    /// <summary>
+    /// Detects chat/messaging/AI-prompt surfaces where pressing plain Enter (\n -> VK_RETURN) prematurely SUBMITS
+    /// the message or strips newlines instead of inserting a line break — in these surfaces, Shift+Enter preserves
+    /// multi-line reports, tables, and bullet formatting cleanly without touching the clipboard!
+    /// </summary>
+    internal static bool ShouldUseShiftEnterForNewlines(string? processName, string? windowTitle)
+    {
+        var proc = (processName ?? string.Empty).Trim().ToLowerInvariant();
+        var title = (windowTitle ?? string.Empty).Trim();
+
+        if (proc is "discord" or "telegram" or "slack" or "ms-teams" or "teams" or "whatsapp" or "whatsapp.root" or "signal")
+            return true;
+
+        if (UiAutomationEngine.IsBrowserProcess(proc) && !string.IsNullOrWhiteSpace(title))
+        {
+            return System.Text.RegularExpressions.Regex.IsMatch(
+                title,
+                @"(?i)\b(chatgpt|claude|gemini|deepseek|perplexity|poe|copilot|discord|whatsapp|telegram|slack|teams|messenger|instagram|x\s*/|twitter|linkedin)\b");
+        }
+        return false;
+    }
+
     public async Task TypeUnicodeTextAsync(string text, CancellationToken ct, bool forceKeystrokes = false)
     {
         if (string.IsNullOrEmpty(text)) return;
@@ -345,25 +441,40 @@ public sealed class NativeInputEngine
         if (target.ProcessName.Equals("notepad", StringComparison.OrdinalIgnoreCase) &&
             target.Hwnd != IntPtr.Zero && !IsHungAppWindow(target.Hwnd))
         {
-            // Win11 Notepad main document uses RichEdit where VK_PACKET can coalesce -> use EM_REPLACESEL cleanly.
-            // For Win11 Notepad WinUI sub-controls (Ctrl+F Find, Ctrl+H Replace, Go To), fall through to standard SendInput!
-            var editor = System.Windows.Automation.AutomationElement.FocusedElement;
-            var handle = new IntPtr(editor?.Current.NativeWindowHandle ?? 0);
-            string cls = editor?.Current.ClassName ?? "";
-            bool isMainRichEdit = handle != IntPtr.Zero &&
+            // Fast 0.05ms pure Win32 focus check (zero UIA COM hang risk!) to locate Win11 Notepad's RichEdit/Edit control.
+            IntPtr focusHwnd = TryGetFocusedChildHandle(target.Hwnd);
+            string cls = focusHwnd != IntPtr.Zero ? GetWindowClassName(focusHwnd) : string.Empty;
+            bool isMainRichEdit = focusHwnd != IntPtr.Zero &&
                 (cls.StartsWith("RichEdit", StringComparison.OrdinalIgnoreCase) || cls == "Edit") &&
-                GetAncestor(handle, 2) == target.Hwnd;
+                GetAncestor(focusHwnd, 2) == target.Hwnd;
+            if (!isMainRichEdit && !UiAutomationEngine.IsUiaCoolingDown(target.Hwnd))
+            {
+                if (UiAutomationEngine.TryRunBoundedUia(target.Hwnd, 250, () =>
+                {
+                    var ed = System.Windows.Automation.AutomationElement.FocusedElement;
+                    return (Handle: new IntPtr(ed?.Current.NativeWindowHandle ?? 0), ClassName: ed?.Current.ClassName ?? "");
+                }, out var uiaFocus) && uiaFocus.Handle != IntPtr.Zero)
+                {
+                    focusHwnd = uiaFocus.Handle;
+                    cls = uiaFocus.ClassName;
+                    isMainRichEdit = (cls.StartsWith("RichEdit", StringComparison.OrdinalIgnoreCase) || cls == "Edit") &&
+                        GetAncestor(focusHwnd, 2) == target.Hwnd;
+                }
+            }
             if (isMainRichEdit)
             {
                 if (GetForegroundWindow() != target.Hwnd ||
                     new Security.ElevationService().IsWindowElevatedBeyondCurrentProcess(target.Hwnd))
                     throw new InvalidOperationException("Notepad editor is not focused.");
                 ct.ThrowIfCancellationRequested();
-                if (SendMessageTimeout(handle, 0x00C2, new IntPtr(1), text.ReplaceLineEndings("\r\n"), 2, 750, out _) == IntPtr.Zero)
+                if (SendMessageTimeout(focusHwnd, 0x00C2, new IntPtr(1), text.ReplaceLineEndings("\r\n"), 2, 750, out _) == IntPtr.Zero)
                     throw new InvalidOperationException("Notepad did not confirm insertion. Inspect before retrying.");
                 return;
             }
         }
+
+        bool useShiftEnter = !forceKeystrokes && text.Contains('\n') &&
+                             ShouldUseShiftEnterForNewlines(target.ProcessName, target.Title);
 
         uint fgThread = target.Hwnd != IntPtr.Zero ? GetWindowThreadProcessId(target.Hwnd, out _) : 0;
         IntPtr hkl = GetKeyboardLayout(fgThread);
@@ -424,8 +535,15 @@ public sealed class NativeInputEngine
                 if (forceKeystrokes)
                     await FlushBatchAsync(waitAfter: true).ConfigureAwait(false);
 
+                bool wrapWithShift = step.RawChar == '\n' && useShiftEnter;
+                if (wrapWithShift)
+                    batch.Add(new INPUT { type = INPUT_KEYBOARD, U = new InputUnion { ki = new KEYBDINPUT { wVk = 0x10, wScan = shiftScan, dwFlags = 0, dwExtraInfo = AgentInputMagic } } });
+
                 batch.Add(new INPUT { type = INPUT_KEYBOARD, U = new InputUnion { ki = new KEYBDINPUT { wVk = keyVk, wScan = keyScan, dwFlags = 0, dwExtraInfo = AgentInputMagic } } });
                 batch.Add(new INPUT { type = INPUT_KEYBOARD, U = new InputUnion { ki = new KEYBDINPUT { wVk = keyVk, wScan = keyScan, dwFlags = KEYEVENTF_KEYUP, dwExtraInfo = AgentInputMagic } } });
+
+                if (wrapWithShift)
+                    batch.Add(new INPUT { type = INPUT_KEYBOARD, U = new InputUnion { ki = new KEYBDINPUT { wVk = 0x10, wScan = shiftScan, dwFlags = KEYEVENTF_KEYUP, dwExtraInfo = AgentInputMagic } } });
 
                 if (forceKeystrokes || batch.Count >= flushThreshold)
                     await FlushBatchAsync(waitAfter: hasMore).ConfigureAwait(false);
@@ -986,6 +1104,47 @@ public sealed class NativeInputEngine
         finally { CloseClipboard(); }
     }
 
+    private static IntPtr TryGetFocusedChildHandle(IntPtr rootHwnd)
+    {
+        try
+        {
+            uint tid = GetWindowThreadProcessId(rootHwnd, out _);
+            if (tid == 0) return IntPtr.Zero;
+            var info = new GUITHREADINFO { cbSize = Marshal.SizeOf<GUITHREADINFO>() };
+            return GetGUIThreadInfo(tid, ref info) ? info.hwndFocus : IntPtr.Zero;
+        }
+        catch { return IntPtr.Zero; }
+    }
+
+    private static string GetWindowClassName(IntPtr hwnd)
+    {
+        try
+        {
+            var sb = new StringBuilder(128);
+            int len = GetClassName(hwnd, sb, sb.Capacity);
+            return len > 0 ? sb.ToString(0, len) : string.Empty;
+        }
+        catch { return string.Empty; }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RECT_NATIVE { public int Left, Top, Right, Bottom; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct GUITHREADINFO
+    {
+        public int cbSize;
+        public int flags;
+        public IntPtr hwndActive;
+        public IntPtr hwndFocus;
+        public IntPtr hwndCapture;
+        public IntPtr hwndMenuOwner;
+        public IntPtr hwndMoveSize;
+        public IntPtr hwndCaret;
+        public RECT_NATIVE rcCaret;
+    }
+
+    [DllImport("user32.dll")] private static extern bool GetGUIThreadInfo(uint idThread, ref GUITHREADINFO lpgui);
     [DllImport("user32.dll", SetLastError = true)] private static extern bool OpenClipboard(IntPtr hWndNewOwner);
     [DllImport("user32.dll", SetLastError = true)] private static extern bool CloseClipboard();
     [DllImport("user32.dll", SetLastError = true)] private static extern IntPtr GetClipboardData(uint uFormat);

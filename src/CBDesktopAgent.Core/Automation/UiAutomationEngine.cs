@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Windows.Automation;
@@ -38,6 +39,208 @@ public sealed record BrowserTabInfo(
 /// </summary>
 public sealed class UiAutomationEngine
 {
+    // Persistent MTA Bounded UIA Pool + Adaptive COM IPC Circuit Breaker (prevents 15-96s freezes on Steam/CEF/DirectX/Vulkan/hung windows
+    // AND eliminates per-call 1MB OS thread creation while surviving total worker pool starvation safely with strictly bounded threads!).
+    private static readonly ConcurrentDictionary<IntPtr, long> UiaCooldownUntilTick = new();
+    private static readonly ConcurrentDictionary<IntPtr, byte> UiaInFlightHwnds = new();
+    private static readonly BoundedUiaExecutor UiaPool = new(workerCount: 3, maxOverflowWorkers: 2);
+    private static int _zeroHwndInFlight;
+    private const int MaxZeroHwndConcurrent = 2;
+    private const int DefaultTreeTimeoutMs = 420;
+    private const int DefaultControlAtTimeoutMs = 220;
+    private const int DefaultActionTimeoutMs = 850;
+    private const long UiaCooldownDurationMs = 15_000;
+
+    private sealed class BoundedUiaExecutor
+    {
+        private readonly BlockingCollection<Action> _queue = new(boundedCapacity: 24);
+        private readonly int _workerCount;
+        private readonly int _maxOverflowWorkers;
+        private readonly object _initLock = new();
+        private bool _started;
+        private int _totalThreadsCreated;
+        private int _busyWorkers;
+        private int _activeOverflowWorkers;
+
+        public BoundedUiaExecutor(int workerCount, int maxOverflowWorkers)
+        {
+            _workerCount = Math.Clamp(workerCount, 1, 6);
+            _maxOverflowWorkers = Math.Clamp(maxOverflowWorkers, 0, 4);
+        }
+
+        private void EnsureStarted()
+        {
+            if (Volatile.Read(ref _started)) return;
+            lock (_initLock)
+            {
+                if (_started) return;
+                for (int i = 0; i < _workerCount; i++)
+                {
+                    int idx = i + 1;
+                    var t = new Thread(WorkerLoop)
+                    {
+                        IsBackground = true,
+                        Name = $"CB-UIA-MTA-{idx}"
+                    };
+                    try { t.SetApartmentState(ApartmentState.MTA); } catch { }
+                    Interlocked.Increment(ref _totalThreadsCreated);
+                    t.Start();
+                }
+                Volatile.Write(ref _started, true);
+            }
+        }
+
+        private void WorkerLoop()
+        {
+            foreach (var job in _queue.GetConsumingEnumerable())
+            {
+                Interlocked.Increment(ref _busyWorkers);
+                try { job(); }
+                catch { }
+                finally { Interlocked.Decrement(ref _busyWorkers); }
+            }
+        }
+
+        public bool TryEnqueueOrOverflow(Action job)
+        {
+            EnsureStarted();
+            // Fast path: if at least one persistent worker is free, queue directly (0 new OS threads!).
+            if (Volatile.Read(ref _busyWorkers) < _workerCount && _queue.TryAdd(job))
+                return true;
+
+            // Total pool saturation / starvation protection: allow strictly bounded overflow MTA recovery threads
+            // so stalled COM calls on 3 hung windows cannot starve responsive windows, while NEVER leaking unbounded threads!
+            int ov = Interlocked.Increment(ref _activeOverflowWorkers);
+            if (ov <= _maxOverflowWorkers)
+            {
+                var t = new Thread(() =>
+                {
+                    try { job(); }
+                    catch { }
+                    finally { Interlocked.Decrement(ref _activeOverflowWorkers); }
+                })
+                {
+                    IsBackground = true,
+                    Name = "CB-UIA-MTA-Overflow"
+                };
+                try { t.SetApartmentState(ApartmentState.MTA); } catch { }
+                Interlocked.Increment(ref _totalThreadsCreated);
+                t.Start();
+                return true;
+            }
+            Interlocked.Decrement(ref _activeOverflowWorkers);
+
+            // Last-chance non-blocking queue attempt if a persistent slot just freed up
+            if (Volatile.Read(ref _busyWorkers) < _workerCount && _queue.TryAdd(job))
+                return true;
+
+            return false; // Pool + overflow completely saturated -> fail-fast <1ms!
+        }
+
+        public (int TotalThreadsCreated, int BusyWorkers, int ActiveOverflowWorkers) GetStats()
+            => (Volatile.Read(ref _totalThreadsCreated), Volatile.Read(ref _busyWorkers), Volatile.Read(ref _activeOverflowWorkers));
+    }
+
+    internal static (int TotalThreadsCreated, int BusyWorkers, int ActiveOverflowWorkers, int CooldownCount) GetBoundedPoolStatsForTest()
+    {
+        var (created, busy, overflow) = UiaPool.GetStats();
+        return (created, busy, overflow, UiaCooldownUntilTick.Count);
+    }
+
+    private static void PruneExpiredCooldownsIfNeeded()
+    {
+        if (UiaCooldownUntilTick.Count <= 64) return;
+        long now = Environment.TickCount64;
+        foreach (var kv in UiaCooldownUntilTick)
+        {
+            if (now >= kv.Value)
+                UiaCooldownUntilTick.TryRemove(kv.Key, out _);
+        }
+    }
+
+    internal static bool IsUiaCoolingDown(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero) return false;
+        if (!UiaCooldownUntilTick.TryGetValue(hwnd, out long until)) return false;
+        if (Environment.TickCount64 < until) return true;
+        UiaCooldownUntilTick.TryRemove(hwnd, out _);
+        return false;
+    }
+
+    internal static void RecordUiaTimeout(IntPtr hwnd, long cooldownMs = UiaCooldownDurationMs)
+    {
+        if (hwnd == IntPtr.Zero) return;
+        PruneExpiredCooldownsIfNeeded();
+        UiaCooldownUntilTick[hwnd] = Environment.TickCount64 + Math.Clamp(cooldownMs, 1000, 60_000);
+    }
+
+    internal static void ClearUiaCircuitBreakerForTest()
+    {
+        UiaCooldownUntilTick.Clear();
+        UiaInFlightHwnds.Clear();
+    }
+
+    internal static bool TryRunBoundedUia<T>(IntPtr hwnd, int timeoutMs, Func<T> work, out T result)
+    {
+        result = default!;
+        if (hwnd != IntPtr.Zero)
+        {
+            if (IsUiaCoolingDown(hwnd))
+                return false;
+            if (!UiaInFlightHwnds.TryAdd(hwnd, 0))
+                return false; // A previous stalled COM call for this HWND hasn't exited yet — never pile up hung threads!
+        }
+        else
+        {
+            if (Interlocked.Increment(ref _zeroHwndInFlight) > MaxZeroHwndConcurrent)
+            {
+                Interlocked.Decrement(ref _zeroHwndInFlight);
+                return false;
+            }
+        }
+
+        var tcs = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool enqueued = UiaPool.TryEnqueueOrOverflow(() =>
+        {
+            T res = default!;
+            try
+            {
+                res = work();
+            }
+            catch
+            {
+                res = default!;
+            }
+            finally
+            {
+                if (hwnd != IntPtr.Zero)
+                    UiaInFlightHwnds.TryRemove(hwnd, out _);
+                else
+                    Interlocked.Decrement(ref _zeroHwndInFlight);
+            }
+            tcs.TrySetResult(res);
+        });
+
+        if (!enqueued)
+        {
+            if (hwnd != IntPtr.Zero)
+                UiaInFlightHwnds.TryRemove(hwnd, out _);
+            else
+                Interlocked.Decrement(ref _zeroHwndInFlight);
+            return false;
+        }
+
+        if (tcs.Task.Wait(Math.Clamp(timeoutMs, 50, 5000)))
+        {
+            result = tcs.Task.Result;
+            return true;
+        }
+
+        if (hwnd != IntPtr.Zero)
+            RecordUiaTimeout(hwnd);
+        return false;
+    }
+
     internal static int GetControlTypePriority(string ctrlType) => ctrlType switch
     {
         "TabItem" => 0,
@@ -105,11 +308,23 @@ public sealed class UiAutomationEngine
 
     public List<UiElementSummary> InspectForegroundWindowControls(int maxItems = 48, IntPtr? targetWindowOverride = null)
     {
+        var hwnd = targetWindowOverride is { } ov && ov != IntPtr.Zero ? ov : GetForegroundWindow();
+        if (hwnd == IntPtr.Zero || IsOwnProcessWindow(hwnd) || IsHungAppWindow(hwnd) || IsUiaCoolingDown(hwnd))
+            return new List<UiElementSummary>();
+
+        if (TryRunBoundedUia(hwnd, DefaultTreeTimeoutMs, () => InspectForegroundWindowControlsCore(hwnd, maxItems), out var bounded) &&
+            bounded != null)
+            return bounded;
+
+        return new List<UiElementSummary>();
+    }
+
+    private List<UiElementSummary> InspectForegroundWindowControlsCore(IntPtr hwnd, int maxItems)
+    {
         var rawResults = new List<UiElementSummary>();
         int scanCap = Math.Max(maxItems * 2, 80);
         try
         {
-            var hwnd = targetWindowOverride is { } ov && ov != IntPtr.Zero ? ov : GetForegroundWindow();
             if (hwnd == IntPtr.Zero || IsOwnProcessWindow(hwnd) || IsHungAppWindow(hwnd)) return rawResults;
 
             var sw = System.Diagnostics.Stopwatch.StartNew();
@@ -232,7 +447,18 @@ public sealed class UiAutomationEngine
 
     public (bool Success, string Message) TryInvokeControl(string? targetName, string? automationId, string? controlType = null)
     {
-        var el = FindControlInForeground(targetName, automationId, controlType);
+        var hwnd = GetForegroundWindow();
+        if (hwnd == IntPtr.Zero || IsOwnProcessWindow(hwnd) || IsHungAppWindow(hwnd) || IsUiaCoolingDown(hwnd))
+            return (false, $"UIA unavailable or cooling down for foreground window.");
+
+        if (TryRunBoundedUia(hwnd, DefaultActionTimeoutMs, () => TryInvokeControlCore(hwnd, targetName, automationId, controlType), out var res))
+            return res;
+        return (false, $"UIA invoke timed out after {DefaultActionTimeoutMs}ms (fallback to visual click).");
+    }
+
+    private (bool Success, string Message) TryInvokeControlCore(IntPtr hwnd, string? targetName, string? automationId, string? controlType)
+    {
+        var el = FindControlInWindow(hwnd, targetName, automationId, controlType);
         if (el == null)
             return (false, $"UIA control not found: name='{targetName}', id='{automationId}'");
 
@@ -269,7 +495,18 @@ public sealed class UiAutomationEngine
 
     public (bool Success, string Message) TrySetValue(string? targetName, string? automationId, string value)
     {
-        var el = FindControlInForeground(targetName, automationId, null);
+        var hwnd = GetForegroundWindow();
+        if (hwnd == IntPtr.Zero || IsOwnProcessWindow(hwnd) || IsHungAppWindow(hwnd) || IsUiaCoolingDown(hwnd))
+            return (false, "UIA unavailable or cooling down for foreground window.");
+
+        if (TryRunBoundedUia(hwnd, DefaultActionTimeoutMs, () => TrySetValueCore(hwnd, targetName, automationId, value), out var res))
+            return res;
+        return (false, $"UIA SetValue timed out after {DefaultActionTimeoutMs}ms (fallback to SendInput typing).");
+    }
+
+    private (bool Success, string Message) TrySetValueCore(IntPtr hwnd, string? targetName, string? automationId, string value)
+    {
+        var el = FindControlInWindow(hwnd, targetName, automationId, null);
         if (el == null)
             return (false, $"UIA input control not found: name='{targetName}', id='{automationId}'");
 
@@ -291,7 +528,7 @@ public sealed class UiAutomationEngine
     }
 
     /// <summary>
-    /// Single-pass UIA lookup: invokes the control if it supports an action pattern, OR returns its exact
+    /// Single-pass bounded UIA lookup: invokes the control if it supports an action pattern, OR returns its exact
     /// physical center pixel for zero-error visual fallback without scanning the UIA tree twice.
     /// </summary>
     public (bool Invoked, bool FoundBounds, int CenterX, int CenterY, string Message) TryInvokeOrLocate(
@@ -300,7 +537,23 @@ public sealed class UiAutomationEngine
         string? controlType = null,
         bool allowInvoke = true)
     {
-        var el = FindControlInForeground(targetName, automationId, controlType);
+        var hwnd = GetForegroundWindow();
+        if (hwnd == IntPtr.Zero || IsOwnProcessWindow(hwnd) || IsHungAppWindow(hwnd) || IsUiaCoolingDown(hwnd))
+            return (false, false, 0, 0, "UIA unavailable or cooling down for foreground window.");
+
+        if (TryRunBoundedUia(hwnd, DefaultActionTimeoutMs, () => TryInvokeOrLocateCore(hwnd, targetName, automationId, controlType, allowInvoke), out var res))
+            return res;
+        return (false, false, 0, 0, $"UIA lookup timed out after {DefaultActionTimeoutMs}ms.");
+    }
+
+    private (bool Invoked, bool FoundBounds, int CenterX, int CenterY, string Message) TryInvokeOrLocateCore(
+        IntPtr hwnd,
+        string? targetName,
+        string? automationId,
+        string? controlType,
+        bool allowInvoke)
+    {
+        var el = FindControlInWindow(hwnd, targetName, automationId, controlType);
         if (el == null)
             return (false, false, 0, 0, $"UIA control not found: name='{targetName}', id='{automationId}'");
 
@@ -344,18 +597,27 @@ public sealed class UiAutomationEngine
 
     public (bool Found, int CenterX, int CenterY) TryGetElementCenter(string? targetName, string? automationId)
     {
-        var el = FindControlInForeground(targetName, automationId, null);
-        if (el == null) return (false, 0, 0);
-        try
-        {
-            var r = el.Current.BoundingRectangle;
-            if (r.IsEmpty || r.Width <= 0 || r.Height <= 0) return (false, 0, 0);
-            return (true, (int)(r.Left + r.Width / 2), (int)(r.Top + r.Height / 2));
-        }
-        catch
-        {
+        var hwnd = GetForegroundWindow();
+        if (hwnd == IntPtr.Zero || IsOwnProcessWindow(hwnd) || IsHungAppWindow(hwnd) || IsUiaCoolingDown(hwnd))
             return (false, 0, 0);
-        }
+
+        if (TryRunBoundedUia(hwnd, DefaultActionTimeoutMs, () =>
+        {
+            var el = FindControlInWindow(hwnd, targetName, automationId, null);
+            if (el == null) return (false, 0, 0);
+            try
+            {
+                var r = el.Current.BoundingRectangle;
+                if (r.IsEmpty || r.Width <= 0 || r.Height <= 0) return (false, 0, 0);
+                return (true, (int)(r.Left + r.Width / 2), (int)(r.Top + r.Height / 2));
+            }
+            catch
+            {
+                return (false, 0, 0);
+            }
+        }, out var res))
+            return res;
+        return (false, 0, 0);
     }
 
     public (bool Success, string Message) FocusWindowByTitle(string titleContains)
@@ -407,7 +669,11 @@ public sealed class UiAutomationEngine
         return (ok, ok ? $"Window moved/resized to ({nx},{ny},{nw}x{nh})." : "MoveWindow failed.");
     }
 
-    public static bool TryFocus(IntPtr hwnd)
+    /// <summary>
+    /// Non-blocking UI-thread-safe foreground focus handoff: uses fast Win32 SetForegroundWindow +
+    /// AttachThreadInput ONLY (zero Thread.Sleep, zero synchronous UIA COM IPC).
+    /// </summary>
+    public static bool TryFocusFastNoBlock(IntPtr hwnd)
     {
         if (hwnd == IntPtr.Zero || IsOwnProcessWindow(hwnd) || !IsWindowVisible(hwnd) || IsHungAppWindow(hwnd)) return false;
         if (GetForegroundWindow() == hwnd) return true;
@@ -415,8 +681,6 @@ public sealed class UiAutomationEngine
         if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
         if (!SetForegroundWindow(hwnd))
         {
-            // Reliable Win32 foreground handoff when returning focus from our own OverlayWindow (e.g. right after user clicks "Onayla"):
-            // Attach to both the current foreground thread and target thread briefly so Windows permits SetForegroundWindow cleanly!
             IntPtr fg = GetForegroundWindow();
             uint fgThread = fg != IntPtr.Zero ? GetWindowThreadProcessId(fg, out _) : 0;
             uint targetThread = GetWindowThreadProcessId(hwnd, out _);
@@ -440,16 +704,30 @@ public sealed class UiAutomationEngine
                 if (attachedFg) AttachThreadInput(curThread, fgThread, false);
             }
         }
+        return GetForegroundWindow() == hwnd;
+    }
 
-        if (GetForegroundWindow() != hwnd)
+    public static bool TryFocus(IntPtr hwnd)
+    {
+        if (TryFocusFastNoBlock(hwnd)) return true;
+        if (hwnd == IntPtr.Zero || IsOwnProcessWindow(hwnd) || !IsWindowVisible(hwnd) || IsHungAppWindow(hwnd)) return false;
+
+        if (!IsUiaCoolingDown(hwnd))
         {
-            try
+            TryRunBoundedUia(hwnd, 250, () =>
             {
-                var window = AutomationElement.FromHandle(hwnd);
-                if (window != null && window.Current.IsEnabled)
-                    window.SetFocus();
-            }
-            catch { }
+                try
+                {
+                    var window = AutomationElement.FromHandle(hwnd);
+                    if (window != null && window.Current.IsEnabled)
+                    {
+                        window.SetFocus();
+                        return true;
+                    }
+                }
+                catch { }
+                return false;
+            }, out _);
         }
 
         for (int i = 0; i < 6 && GetForegroundWindow() != hwnd; i++)
@@ -460,8 +738,17 @@ public sealed class UiAutomationEngine
 
     public string? ResolveControlName(DesktopAction action)
     {
-        try { return FindControlInForeground(action.TargetName, action.TargetAutomationId, action.TargetControlType)?.Current.Name; }
-        catch { return null; }
+        var hwnd = GetForegroundWindow();
+        if (hwnd == IntPtr.Zero || IsOwnProcessWindow(hwnd) || IsHungAppWindow(hwnd) || IsUiaCoolingDown(hwnd))
+            return null;
+
+        if (TryRunBoundedUia(hwnd, DefaultActionTimeoutMs, () =>
+        {
+            try { return FindControlInWindow(hwnd, action.TargetName, action.TargetAutomationId, action.TargetControlType)?.Current.Name; }
+            catch { return null; }
+        }, out var resolved))
+            return resolved;
+        return null;
     }
 
     public static string? ControlAt(int x, int y)
@@ -469,15 +756,20 @@ public sealed class UiAutomationEngine
         try
         {
             var ptWnd = WindowFromPoint(new POINT { X = x, Y = y });
-            if (ptWnd != IntPtr.Zero)
+            var rootWnd = ptWnd != IntPtr.Zero ? GetAncestor(ptWnd, GA_ROOT) : IntPtr.Zero;
+            if (rootWnd != IntPtr.Zero && (IsHungAppWindow(rootWnd) || IsUiaCoolingDown(rootWnd)))
+                return null;
+
+            if (TryRunBoundedUia(rootWnd, DefaultControlAtTimeoutMs, () =>
             {
-                var rootWnd = GetAncestor(ptWnd, GA_ROOT);
-                if (rootWnd != IntPtr.Zero && IsHungAppWindow(rootWnd))
-                    return null;
+                var el = AutomationElement.FromPoint(new System.Windows.Point(x, y));
+                if (el == null || el.Current.ProcessId == Environment.ProcessId) return null;
+                return el.Current.Name;
+            }, out var name))
+            {
+                return name;
             }
-            var el = AutomationElement.FromPoint(new System.Windows.Point(x, y));
-            if (el == null || el.Current.ProcessId == Environment.ProcessId) return null;
-            return el.Current.Name;
+            return null;
         }
         catch { return null; }
     }
@@ -487,12 +779,17 @@ public sealed class UiAutomationEngine
         try
         {
             var fg = GetForegroundWindow();
-            if (fg == IntPtr.Zero || IsHungAppWindow(fg)) return false;
-            var el = AutomationElement.FocusedElement;
-            return el != null && el.Current.IsEnabled && !el.Current.IsPassword &&
-                el.Current.ProcessId != Environment.ProcessId &&
-                (!string.IsNullOrWhiteSpace(id) ? el.Current.AutomationId == id :
-                    !string.IsNullOrWhiteSpace(name) && el.Current.Name == name);
+            if (fg == IntPtr.Zero || IsHungAppWindow(fg) || IsUiaCoolingDown(fg)) return false;
+            if (TryRunBoundedUia(fg, DefaultControlAtTimeoutMs, () =>
+            {
+                var el = AutomationElement.FocusedElement;
+                return el != null && el.Current.IsEnabled && !el.Current.IsPassword &&
+                    el.Current.ProcessId != Environment.ProcessId &&
+                    (!string.IsNullOrWhiteSpace(id) ? el.Current.AutomationId == id :
+                        !string.IsNullOrWhiteSpace(name) && el.Current.Name == name);
+            }, out bool focused))
+                return focused;
+            return false;
         }
         catch { return false; }
     }
@@ -625,11 +922,10 @@ public sealed class UiAutomationEngine
         return list;
     }
 
-    private AutomationElement? FindControlInForeground(string? targetName, string? automationId, string? controlType)
+    private AutomationElement? FindControlInWindow(IntPtr hwnd, string? targetName, string? automationId, string? controlType)
     {
         try
         {
-            var hwnd = GetForegroundWindow();
             if (hwnd == IntPtr.Zero || IsOwnProcessWindow(hwnd) || IsHungAppWindow(hwnd)) return null;
 
             bool byId = !string.IsNullOrWhiteSpace(automationId);
@@ -897,6 +1193,17 @@ public sealed class UiAutomationEngine
     /// </summary>
     public List<BrowserTabInfo> EnumerateBrowserTabs(IntPtr hwnd)
     {
+        if (hwnd == IntPtr.Zero || IsOwnProcessWindow(hwnd) || IsHungAppWindow(hwnd) || IsUiaCoolingDown(hwnd))
+            return new List<BrowserTabInfo>();
+
+        if (TryRunBoundedUia(hwnd, DefaultActionTimeoutMs, () => EnumerateBrowserTabsCore(hwnd), out var bounded) &&
+            bounded != null)
+            return bounded;
+        return new List<BrowserTabInfo>();
+    }
+
+    private List<BrowserTabInfo> EnumerateBrowserTabsCore(IntPtr hwnd)
+    {
         var tabs = new List<BrowserTabInfo>();
         if (hwnd == IntPtr.Zero || IsOwnProcessWindow(hwnd) || IsHungAppWindow(hwnd)) return tabs;
         try
@@ -966,6 +1273,24 @@ public sealed class UiAutomationEngine
     }
 
     public bool TrySelectBrowserTabByTitle(IntPtr hwnd, string query, out string matchedTitle)
+    {
+        matchedTitle = string.Empty;
+        if (hwnd == IntPtr.Zero || IsOwnProcessWindow(hwnd) || IsHungAppWindow(hwnd) || IsUiaCoolingDown(hwnd) || string.IsNullOrWhiteSpace(query))
+            return false;
+
+        if (TryRunBoundedUia(hwnd, DefaultActionTimeoutMs, () =>
+        {
+            bool ok = TrySelectBrowserTabByTitleCore(hwnd, query, out var title);
+            return (ok, title);
+        }, out var res) && res.ok)
+        {
+            matchedTitle = res.title;
+            return true;
+        }
+        return false;
+    }
+
+    private bool TrySelectBrowserTabByTitleCore(IntPtr hwnd, string query, out string matchedTitle)
     {
         matchedTitle = string.Empty;
         if (hwnd == IntPtr.Zero || IsOwnProcessWindow(hwnd) || IsHungAppWindow(hwnd) || string.IsNullOrWhiteSpace(query)) return false;

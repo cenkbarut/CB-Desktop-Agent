@@ -3,13 +3,29 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.WindowsRuntime;
 using System.Text;
 using CBDesktopAgent.Core.Models;
 using Windows.Graphics.Imaging;
 using Windows.Media.Ocr;
-using Windows.Storage.Streams;
 
 namespace CBDesktopAgent.Core.Vision;
+
+public enum PerceptionDemandLevel
+{
+    Idle = 0,          // 1-2 Hz background awareness
+    Active = 1,        // 10-15 Hz active task/wait monitoring (0 JPEG)
+    HighFrequency = 2  // 20-30 Hz game/modal/interactive burst monitoring (0 JPEG)
+}
+
+public sealed record ScreenStateSnapshot(
+    long Epoch,
+    IntPtr ActiveHwnd,
+    string ActiveTitle,
+    string ActiveProcess,
+    double MotionRatio,
+    bool IsStable,
+    long CapturedTickMs);
 
 /// <summary>
 /// Adaptive Windows screen capture and local vision pre-processor.
@@ -36,14 +52,22 @@ public sealed class ScreenCaptureEngine : IDisposable
     private DateTimeOffset _fpsWindowStart = DateTimeOffset.UtcNow;
     private double _measuredFps;
     private long _screenEpoch;
+    private long _fullJpegEncodeCount;
+    private int _perceptionDemand = (int)PerceptionDemandLevel.Idle;
+    private ScreenStateSnapshot _screenState = new(0, IntPtr.Zero, string.Empty, string.Empty, 0.0, true, 0);
+    private int _probeStableStreak;
     private IntPtr _watcherLastHwnd;
     private string _watcherLastTitle = string.Empty;
-    private byte[]? _watcherLastProbeRgb;
+    private readonly byte[] _probeBufA = new byte[AdaptiveProbeByteCount];
+    private readonly byte[] _probeBufB = new byte[AdaptiveProbeByteCount];
+    private bool _hasLastProbe;
+    private bool _useBufAAsPrev;
     private ExternalWindowIdentity _lastExternal = new(IntPtr.Zero, string.Empty, string.Empty);
     private OcrEngine? _ocrEngine;
 
     public event Action<ScreenSnapshot>? FrameCaptured;
     public event Action<ScreenSnapshot>? SignificantScreenChange;
+    public event Action<ScreenStateSnapshot>? ScreenStateChanged;
 
     /// <summary>
     /// HWND of the floating agent overlay window so ComputerUseEngine can make it temporarily
@@ -54,10 +78,27 @@ public sealed class ScreenCaptureEngine : IDisposable
 
     public double CurrentMeasuredFps { get { lock (_lock) return _measuredFps; } }
     public long ScreenEpoch => Interlocked.Read(ref _screenEpoch);
+    public long FullJpegEncodeCount => Interlocked.Read(ref _fullJpegEncodeCount);
+    public ScreenStateSnapshot CurrentScreenState => Volatile.Read(ref _screenState);
     public ScreenSnapshot? LatestSnapshot { get { lock (_lock) return _latestSnapshot; } }
     public IntPtr LastExternalWindowHandle => Volatile.Read(ref _lastExternal).Hwnd;
     public string LastExternalWindowTitle => Volatile.Read(ref _lastExternal).Title;
     public string LastExternalProcessName => Volatile.Read(ref _lastExternal).ProcessName;
+
+    public void SetPerceptionDemand(PerceptionDemandLevel level)
+        => Volatile.Write(ref _perceptionDemand, (int)level);
+
+    public PerceptionDemandLevel CurrentPerceptionDemand
+        => (PerceptionDemandLevel)Volatile.Read(ref _perceptionDemand);
+
+    internal static int ComputeProbeIntervalMs(AgentVisualState mode, PerceptionDemandLevel demand)
+    {
+        if (demand == PerceptionDemandLevel.HighFrequency)
+            return 38; // ~26 Hz (within 20-30 Hz target, 0 JPEG)
+        if (demand == PerceptionDemandLevel.Active || mode is AgentVisualState.Acting or AgentVisualState.Thinking)
+            return 85; // ~12 Hz (within 10-15 Hz target, 0 JPEG)
+        return 500;    // 2 Hz idle
+    }
 
     private void RecordExternalWindow(IntPtr hwnd, string title, string procName)
         => Volatile.Write(ref _lastExternal, new ExternalWindowIdentity(hwnd, title, procName));
@@ -138,12 +179,13 @@ public sealed class ScreenCaptureEngine : IDisposable
 
             try
             {
-                if (ShouldUseLightweightWatcher(_currentMode))
+                var demand = CurrentPerceptionDemand;
+                if (ShouldUseLightweightWatcher(_currentMode) || demand != PerceptionDemandLevel.Idle)
                 {
-                    // Event-driven lightweight watcher during Acting/Thinking: avoids 15 FPS wasted full JPEG/OCR captures
-                    // (cuts background CPU 60-80%) while still tracking window/title/dHash shifts via ScreenEpoch!
+                    // ACCU ScreenStateBus: zero-JPEG 6.9KB HALFTONE probe at dynamic 10-30 Hz
+                    // publishes lock-free ScreenStateSnapshot (Epoch, Hwnd, Title, MotionRatio, IsStable)!
                     CaptureLightweightProbe(ct);
-                    await Task.Delay(240, ct).ConfigureAwait(false);
+                    await Task.Delay(ComputeProbeIntervalMs(_currentMode, demand), ct).ConfigureAwait(false);
                     continue;
                 }
 
@@ -187,30 +229,85 @@ public sealed class ScreenCaptureEngine : IDisposable
         if (hwnd != IntPtr.Zero && !IsSystemShellWindow(hwnd, title, procName))
             RecordExternalWindow(hwnd, title, procName);
 
-        bool changed = hwnd != _watcherLastHwnd || !string.Equals(title, _watcherLastTitle, StringComparison.Ordinal);
-        if (!changed)
+        bool windowChanged = hwnd != _watcherLastHwnd || !string.Equals(title, _watcherLastTitle, StringComparison.Ordinal);
+        bool visualChanged = false;
+        double motionRatio = windowChanged ? 1.0 : 0.0;
+
+        byte[] prevBuf = _useBufAAsPrev ? _probeBufA : _probeBufB;
+        byte[] curBuf = _useBufAAsPrev ? _probeBufB : _probeBufA;
+        var bounds = ResolveCaptureBounds();
+        if (bounds.Width > 0 && bounds.Height > 0 && TryCaptureAdaptiveProbeRgb(bounds, curBuf))
         {
-            var bounds = ResolveCaptureBounds();
-            if (bounds.Width > 0 && bounds.Height > 0 && TryCaptureAdaptiveProbeRgb(bounds, out var curRgb))
+            if (!windowChanged && _hasLastProbe)
             {
-                bool highSensitivity = _currentMode is AgentVisualState.Acting or AgentVisualState.Thinking;
-                if (_watcherLastProbeRgb != null &&
-                    EvaluateAdaptiveProbeChange(_watcherLastProbeRgb, curRgb, highSensitivity).Changed)
-                {
-                    changed = true;
-                }
-                _watcherLastProbeRgb = curRgb;
+                bool highSensitivity = _currentMode is AgentVisualState.Acting or AgentVisualState.Thinking ||
+                                       CurrentPerceptionDemand != PerceptionDemandLevel.Idle;
+                var diff = EvaluateAdaptiveProbeChange(prevBuf, curBuf, highSensitivity);
+                motionRatio = (double)diff.ChangedCells / (AdaptiveProbeWidth * AdaptiveProbeHeight);
+                visualChanged = diff.Changed;
             }
+            _useBufAAsPrev = !_useBufAAsPrev;
+            _hasLastProbe = true;
         }
-        else
+        else if (windowChanged)
+        {
+            _hasLastProbe = false;
+        }
+
+        if (windowChanged)
         {
             _watcherLastHwnd = hwnd;
             _watcherLastTitle = title;
-            _watcherLastProbeRgb = null;
         }
 
+        bool changed = windowChanged || visualChanged;
+        long epoch = changed ? Interlocked.Increment(ref _screenEpoch) : Interlocked.Read(ref _screenEpoch);
+        _probeStableStreak = changed ? 0 : Math.Min(_probeStableStreak + 1, 100);
+        bool isStable = !changed && _probeStableStreak >= 2;
+
+        var state = new ScreenStateSnapshot(epoch, hwnd, title, procName, motionRatio, isStable, Environment.TickCount64);
+        Volatile.Write(ref _screenState, state);
+
         if (changed)
-            Interlocked.Increment(ref _screenEpoch);
+            ScreenStateChanged?.Invoke(state);
+    }
+
+    /// <summary>
+    /// Samples the active window identity + reusable 6.9KB HALFTONE probe buffer with ZERO JPEG encoding
+    /// and ZERO full-screen Bitmap allocation (used by wait, wait_for_screen_change, and sudden modal detection).
+    /// </summary>
+    public bool TrySampleAdaptiveProbe(byte[] destinationRgb, out IntPtr hwnd, out string title, out string procName)
+    {
+        hwnd = IntPtr.Zero;
+        title = string.Empty;
+        procName = string.Empty;
+        if (!_settings.ScreenTrackingEnabled || _elevation.IsSecureDesktopActive() ||
+            destinationRgb == null || destinationRgb.Length != AdaptiveProbeByteCount)
+            return false;
+
+        (hwnd, title, procName) = GetActiveWindowInfo();
+        if (hwnd != IntPtr.Zero && !IsSystemShellWindow(hwnd, title, procName))
+            RecordExternalWindow(hwnd, title, procName);
+        else if (string.Equals(procName, "CBDesktopAgent", StringComparison.OrdinalIgnoreCase))
+        {
+            var ext = ReadExternalWindow();
+            if (ext.Hwnd != IntPtr.Zero)
+                (hwnd, title, procName) = (ext.Hwnd, ext.Title, ext.ProcessName);
+        }
+
+        var bounds = ResolveCaptureBounds();
+        return bounds.Width > 0 && bounds.Height > 0 && TryCaptureAdaptiveProbeRgb(bounds, destinationRgb);
+    }
+
+    /// <summary>
+    /// Test/synthetic helper to publish a ScreenStateBus event (for deterministic Dynamic Replanning tests).
+    /// </summary>
+    internal void PublishSyntheticScreenStateForTest(IntPtr hwnd, string title, string procName, double motionRatio, bool isStable = false)
+    {
+        long epoch = Interlocked.Increment(ref _screenEpoch);
+        var state = new ScreenStateSnapshot(epoch, hwnd, title, procName, motionRatio, isStable, Environment.TickCount64);
+        Volatile.Write(ref _screenState, state);
+        ScreenStateChanged?.Invoke(state);
     }
 
     private int GetTargetFps()
@@ -242,7 +339,7 @@ public sealed class ScreenCaptureEngine : IDisposable
 
     public async Task<ScreenSnapshot?> CaptureNowAsync(bool includeOcr = true, CancellationToken ct = default, bool highQuality = false, int? maxLongEdgeOverride = null)
     {
-        if (!_settings.ScreenTrackingEnabled || new Security.ElevationService().IsSecureDesktopActive()) return null;
+        if (!_settings.ScreenTrackingEnabled || _elevation.IsSecureDesktopActive()) return null;
         var sw = Stopwatch.StartNew();
         var bounds = ResolveCaptureBounds();
         if (bounds.Width <= 0 || bounds.Height <= 0)
@@ -252,6 +349,16 @@ public sealed class ScreenCaptureEngine : IDisposable
         using (var g = Graphics.FromImage(rawBmp))
         {
             g.CopyFromScreen(bounds.Left, bounds.Top, 0, 0, bounds.Size, CopyPixelOperation.SourceCopy);
+        }
+
+        var (hwnd, title, procName) = GetActiveWindowInfo();
+        // Hardware-accelerated DirectX/Vulkan/CEF/MPO windows (e.g. Steam, Brotato, modern games) can render
+        // completely black under standard GDI SourceCopy — detect in <0.5ms and recover via CAPTUREBLT + PrintWindow!
+        bool captureStillBlack = false;
+        if (IsNearlyBlackBitmap(rawBmp))
+        {
+            TryRecoverBlackFrame(rawBmp, bounds, hwnd);
+            captureStillBlack = IsNearlyBlackBitmap(rawBmp);
         }
 
         var (hash, diffRatio, thumb) = ComputeHashAndDiff(rawBmp);
@@ -286,8 +393,8 @@ public sealed class ScreenCaptureEngine : IDisposable
         {
             jpegBytes = EncodeJpeg(rawBmp, jpegQuality);
         }
+        Interlocked.Increment(ref _fullJpegEncodeCount);
 
-        var (hwnd, title, procName) = GetActiveWindowInfo();
         // Never treat our own CBDesktopAgent overlay or Windows taskbar/Start shell chrome as the user's target application!
         if (hwnd != IntPtr.Zero && !IsSystemShellWindow(hwnd, title, procName))
         {
@@ -330,6 +437,9 @@ public sealed class ScreenCaptureEngine : IDisposable
             Thumbnail = thumb,
             ChangeRatioFromPrevious = diffRatio,
             IsRegionalCrop = false,
+            ReferenceFullWidth = outW,
+            ReferenceFullHeight = outH,
+            IsCaptureNearlyBlack = captureStillBlack,
             CapturedAt = DateTimeOffset.UtcNow,
             CaptureDurationMs = sw.ElapsedMilliseconds
         };
@@ -373,7 +483,7 @@ public sealed class ScreenCaptureEngine : IDisposable
     /// Captures a high-resolution crop around a target region for reading tiny UI controls or text.
     /// Optionally overlays an in-memory coordinate ruler grid (showGrid=true) for +-2px target precision.
     /// </summary>
-    public ScreenSnapshot? CaptureRegionalCrop(int screenX, int screenY, int cropWidth = 640, int cropHeight = 400, bool showGrid = false)
+    public ScreenSnapshot? CaptureRegionalCrop(int screenX, int screenY, int cropWidth = 640, int cropHeight = 400, bool showGrid = false, int referenceFullWidth = 0, int referenceFullHeight = 0)
     {
         if (!_settings.ScreenTrackingEnabled || _elevation.IsSecureDesktopActive()) return null;
         var sw = Stopwatch.StartNew();
@@ -391,11 +501,17 @@ public sealed class ScreenCaptureEngine : IDisposable
         {
             g.CopyFromScreen(left, top, 0, 0, new Size(w, h), CopyPixelOperation.SourceCopy);
         }
+        var (hwnd, title, procName) = GetActiveWindowInfo();
+        bool captureStillBlack = false;
+        if (IsNearlyBlackBitmap(bmp))
+        {
+            TryRecoverBlackFrame(bmp, new Rectangle(left, top, w, h), hwnd);
+            captureStillBlack = IsNearlyBlackBitmap(bmp);
+        }
         if (showGrid)
             DrawCoordinateRulerOverlay(bmp, stepPx: 100);
 
         var jpegBytes = EncodeJpeg(bmp, Math.Min(92, _settings.ImageJpegQuality + 8));
-        var (hwnd, title, procName) = GetActiveWindowInfo();
         // Never treat our own CBDesktopAgent overlay or Windows shell chrome as the user's target application!
         if (hwnd != IntPtr.Zero && !IsSystemShellWindow(hwnd, title, procName))
         {
@@ -429,6 +545,9 @@ public sealed class ScreenCaptureEngine : IDisposable
             IsRegionalCrop = true,
             CropOffsetX = left,
             CropOffsetY = top,
+            ReferenceFullWidth = referenceFullWidth,
+            ReferenceFullHeight = referenceFullHeight,
+            IsCaptureNearlyBlack = captureStillBlack,
             CapturedAt = DateTimeOffset.UtcNow,
             CaptureDurationMs = sw.ElapsedMilliseconds
         };
@@ -444,7 +563,8 @@ public sealed class ScreenCaptureEngine : IDisposable
         int BoxWidth,
         int BoxHeight,
         double DiffRatio,
-        IReadOnlyList<(int ImageX, int ImageY)>? AllImageTargets = null);
+        IReadOnlyList<(int ImageX, int ImageY)>? AllImageTargets = null,
+        IReadOnlyList<(int LocalX, int LocalY)>? RoiLocalTargets = null);
 
     /// <summary>
     /// Detects whether an ROI bitmap is ALREADY predominantly bright reaction-green (e.g. Human Benchmark "Click!")
@@ -492,8 +612,8 @@ public sealed class ScreenCaptureEngine : IDisposable
         int pixelDeltaThreshold = 28,
         int sampleStep = 4,
         int maxClusters = 9,
-        int minClusterSamples = 10,
-        int minSeparationPx = 36)
+        int minClusterSamples = 8,
+        int minSeparationPx = 26)
     {
         var output = new List<(int CenterX, int CenterY, int BoxW, int BoxH, int Samples)>();
         if (baseline.Width != current.Width || baseline.Height != current.Height || baseline.Width <= 0 || baseline.Height <= 0)
@@ -501,7 +621,7 @@ public sealed class ScreenCaptureEngine : IDisposable
 
         int w = baseline.Width, h = baseline.Height;
         int step = Math.Clamp(sampleStep, 2, 12);
-        const int cellSize = 16;
+        const int cellSize = 8;
         int cols = (w + cellSize - 1) / cellSize;
         int rows = (h + cellSize - 1) / cellSize;
         var gridCounts = new int[cols * rows];
@@ -1100,7 +1220,25 @@ public sealed class ScreenCaptureEngine : IDisposable
             g.DrawImage(frame, destX, destY, tileWidth, tileHeight);
             g.DrawRectangle(Pens.DimGray, destX, destY, tileWidth - 1, tileHeight - 1);
 
-            string badge = $"#{meta.Index} @{meta.ElapsedMs / 1000.0:F2}s click=({meta.ImageCenterX},{meta.ImageCenterY})";
+            // Draw crisp numbered markers for multi-target simultaneous flashes so the vision model can verify every tile!
+            if (meta.AllImageTargets is { Count: >= 2 } && meta.RoiLocalTargets is { Count: >= 2 } localPts &&
+                frame.Width > 0 && frame.Height > 0)
+            {
+                double sx = (double)tileWidth / frame.Width;
+                double sy = (double)tileHeight / frame.Height;
+                for (int ti = 0; ti < localPts.Count; ti++)
+                {
+                    int mx = destX + Math.Clamp((int)Math.Round(localPts[ti].LocalX * sx), 8, tileWidth - 8);
+                    int my = destY + Math.Clamp((int)Math.Round(localPts[ti].LocalY * sy), 8, tileHeight - 8);
+                    g.DrawEllipse(markerPen, mx - 9, my - 9, 18, 18);
+                    g.FillEllipse(badgeBrush, mx - 7, my - 7, 14, 14);
+                    g.DrawString((ti + 1).ToString(), labelFont, textBrush, mx - 5, my - 8);
+                }
+            }
+
+            string badge = meta.AllImageTargets is { Count: >= 2 }
+                ? $"#{meta.Index} @{meta.ElapsedMs / 1000.0:F2}s [{meta.AllImageTargets.Count} targets]"
+                : $"#{meta.Index} @{meta.ElapsedMs / 1000.0:F2}s click=({meta.ImageCenterX},{meta.ImageCenterY})";
             var sz = g.MeasureString(badge, labelFont);
             g.FillRectangle(badgeBrush, destX + 4, destY + 4, Math.Min(tileWidth - 8, sz.Width + 8), sz.Height + 4);
             g.DrawString(badge, labelFont, textBrush, destX + 8, destY + 6);
@@ -1111,7 +1249,7 @@ public sealed class ScreenCaptureEngine : IDisposable
 
     public Bitmap? CaptureRoiBitmap(Rectangle roiScreenBounds)
     {
-        if (!_settings.ScreenTrackingEnabled || new Security.ElevationService().IsSecureDesktopActive()) return null;
+        if (!_settings.ScreenTrackingEnabled || _elevation.IsSecureDesktopActive()) return null;
         if (roiScreenBounds.Width <= 0 || roiScreenBounds.Height <= 0) return null;
         var bmp = new Bitmap(roiScreenBounds.Width, roiScreenBounds.Height, PixelFormat.Format24bppRgb);
         try
@@ -1161,8 +1299,10 @@ public sealed class ScreenCaptureEngine : IDisposable
         Func<Task>? triggerActionBeforeWatch,
         CancellationToken ct)
     {
-        if (!_settings.ScreenTrackingEnabled || new Security.ElevationService().IsSecureDesktopActive())
+        if (!_settings.ScreenTrackingEnabled || _elevation.IsSecureDesktopActive())
             return null;
+
+        using var hiResTimer = new HighResolutionTimerScope(1);
 
         int clampedDuration = Math.Clamp(durationMs, 600, 8000);
         int clampedMaxFrames = Math.Clamp(maxKeyFrames, 2, 9);
@@ -1182,9 +1322,9 @@ public sealed class ScreenCaptureEngine : IDisposable
             if (triggerActionBeforeWatch != null)
             {
                 await triggerActionBeforeWatch().ConfigureAwait(false);
-                // Wait 240ms so Start->grid fade-in OR Level N completion flash settles cleanly before anchoring baseline
-                // (still well ahead of Level N+1's ~450ms first tile flash!)
-                await Task.Delay(240, ct).ConfigureAwait(false);
+                // Dynamic visual settle after Start or Level N completion: wait until grid-transition animations
+                // quiet down (2 consecutive stable frames <0.8% diff, min 180ms, max 780ms) before anchoring baseline!
+                await Task.Delay(180, ct).ConfigureAwait(false);
 
                 var (postHwnd, postTitle, _) = GetActiveWindowInfo();
                 if ((initialHwnd != IntPtr.Zero && postHwnd != initialHwnd) ||
@@ -1195,12 +1335,45 @@ public sealed class ScreenCaptureEngine : IDisposable
                 }
                 else
                 {
-                    // Re-anchor baseline right after trigger/sequence settles to the clean empty grid!
-                    using var postTrigger = CaptureRoiBitmap(roiScreenBounds);
-                    if (postTrigger != null)
+                    var settleSw = Stopwatch.StartNew();
+                    using var firstPost = CaptureRoiBitmap(roiScreenBounds);
+                    Bitmap? prevSettle = firstPost != null ? (Bitmap)firstPost.Clone() : null;
+                    int quietStreak = 0;
+                    try
                     {
-                        baseline.Dispose();
-                        baseline = (Bitmap)postTrigger.Clone();
+                        while (!ct.IsCancellationRequested && prevSettle != null && settleSw.ElapsedMilliseconds < 600)
+                        {
+                            await Task.Delay(45, ct).ConfigureAwait(false);
+                            using var nextSettle = CaptureRoiBitmap(roiScreenBounds);
+                            if (nextSettle == null) break;
+                            var d = AnalyzeBitmapPixelDiff(prevSettle, nextSettle, pixelDeltaThreshold: 24, sampleStep: 6);
+                            if (!d.Changed || d.DiffRatio < 0.008)
+                            {
+                                quietStreak++;
+                                if (quietStreak >= 2)
+                                {
+                                    prevSettle.Dispose();
+                                    prevSettle = (Bitmap)nextSettle.Clone();
+                                    break;
+                                }
+                            }
+                            else
+                            {
+                                quietStreak = 0;
+                                prevSettle.Dispose();
+                                prevSettle = (Bitmap)nextSettle.Clone();
+                            }
+                        }
+
+                        if (prevSettle != null)
+                        {
+                            baseline.Dispose();
+                            baseline = (Bitmap)prevSettle.Clone();
+                        }
+                    }
+                    finally
+                    {
+                        prevSettle?.Dispose();
                     }
                 }
             }
@@ -1241,15 +1414,32 @@ public sealed class ScreenCaptureEngine : IDisposable
                         lastReturnedToBaselineMs = -1;
                         if (ShouldRecordTemporalFlashEvent(inActiveFlash, diffBase.CenterX, diffBase.CenterY, lastEventLocalX, lastEventLocalY, sw.ElapsedMilliseconds, lastEventMs))
                         {
-                            // Wait one crisp 35ms peak-settle tick so animations/flashes are captured at peak brightness!
-                            await Task.Delay(35, ct).ConfigureAwait(false);
-                            using var peakProbe = CaptureRoiBitmap(roiScreenBounds);
-                            var useFrame = peakProbe ?? probe;
-                            var peakDiff = peakProbe != null
-                                ? AnalyzeDominantDiffCluster(baseline, peakProbe, pixelDeltaThreshold: 28, sampleStep: 4)
+                            // Sample 2 peak-settle frames (40ms apart) and keep whichever shows HIGHER total flash area
+                            // so CSS 3D tile flips (Visual Memory) are captured at full peak white brightness, not half-flipped!
+                            await Task.Delay(40, ct).ConfigureAwait(false);
+                            using var peakProbe1 = CaptureRoiBitmap(roiScreenBounds);
+                            await Task.Delay(45, ct).ConfigureAwait(false);
+                            using var peakProbe2 = CaptureRoiBitmap(roiScreenBounds);
+
+                            var pDiff1 = peakProbe1 != null
+                                ? AnalyzeDominantDiffCluster(baseline, peakProbe1, pixelDeltaThreshold: 28, sampleStep: 4)
                                 : diffBase;
-                            if (!peakDiff.Changed || peakDiff.ClusterChangedSamples < 6)
-                                peakDiff = diffBase;
+                            var pDiff2 = peakProbe2 != null
+                                ? AnalyzeDominantDiffCluster(baseline, peakProbe2, pixelDeltaThreshold: 28, sampleStep: 4)
+                                : diffBase;
+
+                            Bitmap useFrame = probe;
+                            DominantDiffCluster peakDiff = diffBase;
+                            if (peakProbe1 != null && pDiff1.Changed && pDiff1.GlobalDiffRatio >= peakDiff.GlobalDiffRatio)
+                            {
+                                useFrame = peakProbe1;
+                                peakDiff = pDiff1;
+                            }
+                            if (peakProbe2 != null && pDiff2.Changed && pDiff2.GlobalDiffRatio > peakDiff.GlobalDiffRatio)
+                            {
+                                useFrame = peakProbe2;
+                                peakDiff = pDiff2;
+                            }
 
                             int MapScreenX(int sx)
                             {
@@ -1273,10 +1463,13 @@ public sealed class ScreenCaptureEngine : IDisposable
                             int imgCx = MapScreenX(screenCx);
                             int imgCy = MapScreenY(screenCy);
 
-                            // Multi-target simultaneous flash extraction (e.g. Visual Memory 3-9 lit squares in one frame!)
-                            var multi = ExtractDistinctDiffClusters(baseline, useFrame, pixelDeltaThreshold: 28, sampleStep: 4, maxClusters: 9);
+                            // Multi-target simultaneous flash extraction (e.g. Visual Memory 3-12 lit squares in one frame!)
+                            var multi = ExtractDistinctDiffClusters(baseline, useFrame, pixelDeltaThreshold: 26, sampleStep: 4, maxClusters: 12);
                             IReadOnlyList<(int ImageX, int ImageY)>? allImgTargets = multi.Count >= 2
                                 ? multi.Select(c => (MapScreenX(roiScreenBounds.Left + c.CenterX), MapScreenY(roiScreenBounds.Top + c.CenterY))).ToList()
+                                : null;
+                            IReadOnlyList<(int LocalX, int LocalY)>? localTargets = multi.Count >= 2
+                                ? multi.Select(c => (c.CenterX, c.CenterY)).ToList()
                                 : null;
 
                             var meta = new TemporalFrameEvent(
@@ -1286,7 +1479,8 @@ public sealed class ScreenCaptureEngine : IDisposable
                                 imgCx, imgCy,
                                 peakDiff.BoxW, peakDiff.BoxH,
                                 peakDiff.GlobalDiffRatio,
-                                allImgTargets);
+                                allImgTargets,
+                                localTargets);
                             var cloned = (Bitmap)useFrame.Clone();
                             keyFrames.Add((cloned, meta));
                             lastCaptured = cloned;
@@ -1306,9 +1500,9 @@ public sealed class ScreenCaptureEngine : IDisposable
                         lastEventLocalX = -1;
                         lastEventLocalY = -1;
 
-                        // Early-exit once >=1 flash finished and ROI stays completely quiet for 1150ms (saves 2-4s/level!)
+                        // Early-exit once >=1 flash finished and ROI stays completely quiet for 850ms (saves ~300ms/level!)
                         if (keyFrames.Count > 0 && lastReturnedToBaselineMs > 0 &&
-                            (sw.ElapsedMilliseconds - lastReturnedToBaselineMs) >= 1150)
+                            (sw.ElapsedMilliseconds - lastReturnedToBaselineMs) >= 850)
                             break;
                     }
                 }
@@ -1515,11 +1709,10 @@ public sealed class ScreenCaptureEngine : IDisposable
         return CopyBitmap24ToTightRgb(scaled);
     }
 
-    private static unsafe byte[] CopyBitmap24ToTightRgb(Bitmap bmp)
+    private static unsafe void CopyBitmap24ToTightRgb(Bitmap bmp, byte[] destination)
     {
         int w = bmp.Width;
         int h = bmp.Height;
-        var rgb = new byte[w * h * 3];
         var rect = new Rectangle(0, 0, w, h);
         var data = bmp.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
         try
@@ -1533,9 +1726,9 @@ public sealed class ScreenCaptureEngine : IDisposable
                 for (int x = 0; x < w; x++)
                 {
                     int off = x * 3;
-                    rgb[dst++] = row[off + 2]; // R
-                    rgb[dst++] = row[off + 1]; // G
-                    rgb[dst++] = row[off];     // B
+                    destination[dst++] = row[off + 2]; // R
+                    destination[dst++] = row[off + 1]; // G
+                    destination[dst++] = row[off];     // B
                 }
             }
         }
@@ -1543,17 +1736,23 @@ public sealed class ScreenCaptureEngine : IDisposable
         {
             bmp.UnlockBits(data);
         }
+    }
+
+    private static byte[] CopyBitmap24ToTightRgb(Bitmap bmp)
+    {
+        var rgb = new byte[bmp.Width * bmp.Height * 3];
+        CopyBitmap24ToTightRgb(bmp, rgb);
         return rgb;
     }
 
     /// <summary>
-    /// Captures a compact 64x36 HALFTONE-averaged RGB probe directly from the desktop GDI DC (~6.9 KB vs 25 MB 4K bitmap)
-    /// without allocating a full-resolution bitmap. Area-averaging HALFTONE prevents nearest-neighbor aliasing holes!
+    /// Captures a compact 64x36 HALFTONE-averaged RGB probe directly into a caller-owned reusable buffer
+    /// (~6.9 KB vs 25 MB 4K bitmap, ZERO per-tick heap allocations during continuous 10-30 Hz perception!).
     /// </summary>
-    internal static bool TryCaptureAdaptiveProbeRgb(Rectangle bounds, out byte[] rgb)
+    internal static bool TryCaptureAdaptiveProbeRgb(Rectangle bounds, byte[] destination)
     {
-        rgb = Array.Empty<byte>();
-        if (bounds.Width <= 0 || bounds.Height <= 0) return false;
+        if (bounds.Width <= 0 || bounds.Height <= 0 || destination == null || destination.Length != AdaptiveProbeByteCount)
+            return false;
         IntPtr srcDc = IntPtr.Zero;
         try
         {
@@ -1579,7 +1778,7 @@ public sealed class ScreenCaptureEngine : IDisposable
             }
             if (!blitted) return false;
 
-            rgb = CopyBitmap24ToTightRgb(probe);
+            CopyBitmap24ToTightRgb(probe, destination);
             return true;
         }
         catch { }
@@ -1587,6 +1786,18 @@ public sealed class ScreenCaptureEngine : IDisposable
         {
             if (srcDc != IntPtr.Zero) ReleaseDC(IntPtr.Zero, srcDc);
         }
+        return false;
+    }
+
+    internal static bool TryCaptureAdaptiveProbeRgb(Rectangle bounds, out byte[] rgb)
+    {
+        var buf = new byte[AdaptiveProbeByteCount];
+        if (TryCaptureAdaptiveProbeRgb(bounds, buf))
+        {
+            rgb = buf;
+            return true;
+        }
+        rgb = Array.Empty<byte>();
         return false;
     }
 
@@ -1752,7 +1963,7 @@ public sealed class ScreenCaptureEngine : IDisposable
         }
     }
 
-    internal static (ulong Hash, double DiffRatio, byte[] Thumb) ComputeHashAndDiffFromBitmap(Bitmap bmp, byte[]? previousThumb)
+    internal static unsafe (ulong Hash, double DiffRatio, byte[] Thumb) ComputeHashAndDiffFromBitmap(Bitmap bmp, byte[]? previousThumb)
     {
         const int gw = 16;
         const int gh = 9;
@@ -1764,14 +1975,26 @@ public sealed class ScreenCaptureEngine : IDisposable
                 g.InterpolationMode = InterpolationMode.Bilinear;
                 g.DrawImage(bmp, 0, 0, gw, gh);
             }
-            int idx = 0;
-            for (int y = 0; y < gh; y++)
+            var data = small.LockBits(new Rectangle(0, 0, gw, gh), ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+            try
             {
-                for (int x = 0; x < gw; x++)
+                byte* ptr = (byte*)data.Scan0;
+                int stride = data.Stride;
+                int idx = 0;
+                for (int y = 0; y < gh; y++)
                 {
-                    var c = small.GetPixel(x, y);
-                    thumb[idx++] = (byte)((c.R * 30 + c.G * 59 + c.B * 11) / 100);
+                    byte* row = ptr + y * stride;
+                    for (int x = 0; x < gw; x++)
+                    {
+                        int off = x * 3;
+                        int b = row[off], gr = row[off + 1], r = row[off + 2];
+                        thumb[idx++] = (byte)((r * 30 + gr * 59 + b * 11) / 100);
+                    }
                 }
+            }
+            finally
+            {
+                small.UnlockBits(data);
             }
         }
 
@@ -1818,33 +2041,60 @@ public sealed class ScreenCaptureEngine : IDisposable
         return result;
     }
 
+    /// <summary>
+    /// Zero-PNG direct LockBits -> WinRT SoftwareBitmap OCR path (eliminates PNG encode + InMemoryRandomAccessStream + BitmapDecoder overhead!).
+    /// </summary>
+    internal static unsafe SoftwareBitmap CreateBgraSoftwareBitmapDirect(Bitmap source)
+    {
+        int w = source.Width;
+        int h = source.Height;
+        byte[] bgra = new byte[w * h * 4];
+        var rect = new Rectangle(0, 0, w, h);
+        var data = source.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        try
+        {
+            int rowBytes = w * 4;
+            int stride = data.Stride;
+            byte* srcBase = (byte*)data.Scan0;
+            if (stride == rowBytes)
+            {
+                Marshal.Copy(data.Scan0, bgra, 0, bgra.Length);
+            }
+            else
+            {
+                for (int y = 0; y < h; y++)
+                    Marshal.Copy((IntPtr)(srcBase + y * stride), bgra, y * rowBytes, rowBytes);
+            }
+        }
+        finally
+        {
+            source.UnlockBits(data);
+        }
+
+        return SoftwareBitmap.CreateCopyFromBuffer(
+            bgra.AsBuffer(),
+            BitmapPixelFormat.Bgra8,
+            w,
+            h,
+            BitmapAlphaMode.Premultiplied);
+    }
+
     private async Task<string> RunLightweightOcrAsync(Bitmap bmp)
     {
         if (_ocrEngine == null) return string.Empty;
         try
         {
-            // Downscale for fast local OCR (<40ms)
+            // Downscale for fast local OCR and convert directly via LockBits -> SoftwareBitmap (ZERO PNG encode/decode!)
             int w = Math.Min(bmp.Width, 1280);
-            int h = (int)Math.Round(bmp.Height * ((double)w / bmp.Width));
+            int h = Math.Max(1, (int)Math.Round(bmp.Height * ((double)w / bmp.Width)));
             using var scaled = new Bitmap(w, h, PixelFormat.Format32bppArgb);
             using (var g = Graphics.FromImage(scaled))
-                g.DrawImage(bmp, 0, 0, w, h);
-
-            using var ms = new MemoryStream();
-            scaled.Save(ms, ImageFormat.Png);
-            ms.Position = 0;
-
-            using var ras = new InMemoryRandomAccessStream();
-            using (var writer = new DataWriter(ras.GetOutputStreamAt(0)))
             {
-                writer.WriteBytes(ms.ToArray());
-                await writer.StoreAsync().AsTask().ConfigureAwait(false);
-                writer.DetachStream();
+                g.InterpolationMode = InterpolationMode.Bilinear;
+                g.DrawImage(bmp, 0, 0, w, h);
             }
-            ras.Seek(0);
 
-            var decoder = await BitmapDecoder.CreateAsync(ras).AsTask().ConfigureAwait(false);
-            using var softwareBitmap = await decoder.GetSoftwareBitmapAsync().AsTask().ConfigureAwait(false);
+            using var softwareBitmap = CreateBgraSoftwareBitmapDirect(scaled);
             var result = await _ocrEngine.RecognizeAsync(softwareBitmap).AsTask().ConfigureAwait(false);
             var text = result?.Text ?? string.Empty;
             return text.Length > 1200 ? text[..1200] : text;
@@ -1942,8 +2192,105 @@ public sealed class ScreenCaptureEngine : IDisposable
         try { Task.Run(StopAsync).Wait(1500); } catch { }
     }
 
+    /// <summary>
+    /// Ultra-fast (<0.5ms via LockBits sparse stride sampling) detector for completely black captures
+    /// caused by DirectX/Vulkan/CEF/MPO hardware swapchains under GDI CopyFromScreen.
+    /// </summary>
+    internal static unsafe bool IsNearlyBlackBitmap(Bitmap bmp, int sampleStep = 16)
+    {
+        if (bmp == null || bmp.Width <= 0 || bmp.Height <= 0) return false;
+        int w = bmp.Width, h = bmp.Height;
+        int step = Math.Clamp(sampleStep, 4, 32);
+        var rect = new Rectangle(0, 0, w, h);
+        BitmapData? data = null;
+        try
+        {
+            data = bmp.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+            byte* ptr = (byte*)data.Scan0;
+            int stride = data.Stride;
+            int total = 0, dark = 0;
+            for (int y = 0; y < h; y += step)
+            {
+                byte* row = ptr + y * stride;
+                for (int x = 0; x < w; x += step)
+                {
+                    total++;
+                    int off = x * 3;
+                    if (row[off] + row[off + 1] + row[off + 2] < 18)
+                        dark++;
+                }
+            }
+            return total > 0 && (double)dark / total >= 0.96;
+        }
+        catch { return false; }
+        finally
+        {
+            if (data != null) bmp.UnlockBits(data);
+        }
+    }
+
+    private static void TryRecoverBlackFrame(Bitmap targetBmp, Rectangle captureBounds, IntPtr activeHwnd)
+    {
+        try
+        {
+            // 1. Retry desktop BitBlt including layered/composited surfaces (CAPTUREBLT)
+            using (var g = Graphics.FromImage(targetBmp))
+            {
+                g.CopyFromScreen(captureBounds.Left, captureBounds.Top, 0, 0, captureBounds.Size,
+                    CopyPixelOperation.SourceCopy | CopyPixelOperation.CaptureBlt);
+            }
+            if (!IsNearlyBlackBitmap(targetBmp)) return;
+
+            // 2. Fallback: ask DWM to render the foreground window directly via PrintWindow(PW_RENDERFULLCONTENT)
+            //    Strictly skip hung windows so PrintWindow can NEVER freeze the capture loop!
+            if (activeHwnd == IntPtr.Zero || IsIconic(activeHwnd) || IsHungAppWindow(activeHwnd)) return;
+            if (!GetWindowRect(activeHwnd, out var wr)) return;
+            int ww = wr.Right - wr.Left;
+            int wh = wr.Bottom - wr.Top;
+            if (ww <= 16 || wh <= 16 || ww > 8192 || wh > 8192) return;
+
+            using var winBmp = new Bitmap(ww, wh, PixelFormat.Format24bppRgb);
+            bool printed = false;
+            using (var wg = Graphics.FromImage(winBmp))
+            {
+                IntPtr hdc = wg.GetHdc();
+                try { printed = PrintWindow(activeHwnd, hdc, PW_RENDERFULLCONTENT); }
+                finally { wg.ReleaseHdc(hdc); }
+            }
+
+            if (printed && !IsNearlyBlackBitmap(winBmp))
+            {
+                using var tg = Graphics.FromImage(targetBmp);
+                int destX = wr.Left - captureBounds.Left;
+                int destY = wr.Top - captureBounds.Top;
+                tg.DrawImageUnscaled(winBmp, destX, destY);
+                return;
+            }
+
+            // 3. Hardware 3rd-Layer Recovery: Lightweight single-frame WinRT Windows.Graphics.Capture (WGC)
+            //    Captures DirectX/Vulkan/CEF/MPO surfaces when GDI + CAPTUREBLT + PrintWindow all returned black;
+            //    strictly bounded (350ms timeout) and silently falls back on unsupported/RDP/low-end hardware.
+            using var wgcBmp = WgcFrameCapture.TryCaptureWindowSingleFrame(activeHwnd, timeoutMs: 350);
+            if (wgcBmp != null && !IsNearlyBlackBitmap(wgcBmp))
+            {
+                using var tg = Graphics.FromImage(targetBmp);
+                int destX = wr.Left - captureBounds.Left;
+                int destY = wr.Top - captureBounds.Top;
+                tg.DrawImage(wgcBmp, destX, destY, Math.Min(wgcBmp.Width, ww), Math.Min(wgcBmp.Height, wh));
+            }
+        }
+        catch { }
+    }
+
+    [DllImport("user32.dll")]
+    private static extern bool IsHungAppWindow(IntPtr hwnd);
+
     private const int HALFTONE = 4;
     private const uint SRCCOPY = 0x00CC0020;
+    private const uint PW_RENDERFULLCONTENT = 0x00000002;
+
+    [DllImport("user32.dll")]
+    private static extern bool PrintWindow(IntPtr hwnd, IntPtr hdcBlt, uint nFlags);
 
     [DllImport("gdi32.dll")]
     private static extern bool SetBrushOrgEx(IntPtr hdc, int x, int y, IntPtr lppt);

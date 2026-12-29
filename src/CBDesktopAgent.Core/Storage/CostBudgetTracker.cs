@@ -12,10 +12,47 @@ namespace CBDesktopAgent.Core.Storage;
 public sealed class CostBudgetTracker : IDisposable
 {
     private readonly string _dbPath;
+    private readonly string _connectionString;
     private readonly AppSettings _settings;
     private readonly object _lock = new();
     private decimal _inFlightEstimatedUsd;
     private (DateTime DateUtc, long ReadAtTick, decimal Today, decimal Month)? _cachedSpend;
+    private readonly HashSet<string> _raisedWarningKeys = new(StringComparer.Ordinal);
+    private DateTime _warningDateUtc = DateTime.UtcNow.Date;
+    private static readonly AsyncLocal<ReservationTracker?> ActiveReservation = new();
+
+    private sealed class ReservationTracker(decimal reservedUsd, CostBudgetTracker owner) : IDisposable
+    {
+        private decimal _remaining = Math.Max(0m, reservedUsd);
+        private int _disposed;
+
+        public void Consume(decimal recordedUsd)
+        {
+            if (Volatile.Read(ref _disposed) != 0) return;
+            lock (owner._lock)
+            {
+                if (_remaining <= 0m) return;
+                decimal deduct = Math.Min(_remaining, Math.Max(0m, recordedUsd));
+                _remaining -= deduct;
+                owner._inFlightEstimatedUsd = Math.Max(0m, owner._inFlightEstimatedUsd - deduct);
+            }
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            lock (owner._lock)
+            {
+                if (_remaining > 0m)
+                {
+                    owner._inFlightEstimatedUsd = Math.Max(0m, owner._inFlightEstimatedUsd - _remaining);
+                    _remaining = 0m;
+                }
+            }
+            if (ReferenceEquals(ActiveReservation.Value, this))
+                ActiveReservation.Value = null;
+        }
+    }
 
     public event Action<BudgetSnapshot>? BudgetUpdated;
     public event Action<string>? BudgetWarningRaised;
@@ -26,6 +63,7 @@ public sealed class CostBudgetTracker : IDisposable
         var dir = rootDir ?? AppSettings.GetAppDataRoot();
         Directory.CreateDirectory(dir);
         _dbPath = Path.Combine(dir, "usage_budget.db");
+        _connectionString = new SqliteConnectionStringBuilder { DataSource = _dbPath, DefaultTimeout = 5 }.ToString();
         InitializeDatabase();
     }
 
@@ -35,6 +73,7 @@ public sealed class CostBudgetTracker : IDisposable
         using var cmd = conn.CreateCommand();
         cmd.CommandText = """
             PRAGMA journal_mode=WAL;
+            PRAGMA synchronous=NORMAL;
             CREATE TABLE IF NOT EXISTS api_usage (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 timestamp_utc TEXT NOT NULL,
@@ -104,12 +143,14 @@ public sealed class CostBudgetTracker : IDisposable
 
     private IDisposable ReserveInFlight(decimal estimatedUsd)
     {
-        lock (_lock) _inFlightEstimatedUsd += Math.Max(0m, estimatedUsd);
-        return new ReleaseScope(() =>
-        {
-            lock (_lock) _inFlightEstimatedUsd = Math.Max(0m, _inFlightEstimatedUsd - Math.Max(0m, estimatedUsd));
-        });
+        decimal clamped = Math.Max(0m, estimatedUsd);
+        lock (_lock) _inFlightEstimatedUsd += clamped;
+        var tracker = new ReservationTracker(clamped, this);
+        ActiveReservation.Value = tracker;
+        return tracker;
     }
+
+    internal decimal InFlightReservedUsdForTest { get { lock (_lock) return _inFlightEstimatedUsd; } }
 
     public UsageRecord RecordUsage(UsageRecord record)
     {
@@ -133,7 +174,7 @@ public sealed class CostBudgetTracker : IDisposable
                     $audCached, $imgIn, $cost, $lat);
                 SELECT last_insert_rowid();
                 """;
-            cmd.Parameters.AddWithValue("$ts", record.Timestamp.ToUniversalTime().ToString("O"));
+            cmd.Parameters.AddWithValue("$ts", record.Timestamp.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture));
             cmd.Parameters.AddWithValue("$model", record.ModelId);
             cmd.Parameters.AddWithValue("$ep", record.Endpoint);
             cmd.Parameters.AddWithValue("$task", record.TaskId);
@@ -151,26 +192,60 @@ public sealed class CostBudgetTracker : IDisposable
             _cachedSpend = null;
         }
 
+        // Prevent double-counting committed spend against the active in-flight reservation!
+        ActiveReservation.Value?.Consume(record.EstimatedCostUsd);
+
         var snap = GetBudgetSnapshot();
         BudgetUpdated?.Invoke(snap);
         bool overDaily = _settings.DailyBudgetUsd > 0 && snap.TodayCostUsd >= _settings.DailyBudgetUsd;
         bool overMonthly = _settings.MonthlyBudgetUsd > 0 && snap.MonthCostUsd >= _settings.MonthlyBudgetUsd;
         bool nearDaily = _settings.DailyBudgetUsd > 0 && snap.TodayCostUsd >= _settings.DailyBudgetUsd * (decimal)_settings.BudgetWarningRatio;
 
+        string? warningBand = null;
+        string? warningMessage = null;
         var inv = CultureInfo.InvariantCulture;
         if (snap.IsOverLimit)
         {
             if (overDaily && !overMonthly)
-                BudgetWarningRaised?.Invoke(string.Format(inv, "Daily API budget limit reached (${0:F3} / ${1:F2}).", snap.TodayCostUsd, _settings.DailyBudgetUsd));
+            {
+                warningBand = "over_daily";
+                warningMessage = string.Format(inv, "Daily API budget limit reached (${0:F3} / ${1:F2}).", snap.TodayCostUsd, _settings.DailyBudgetUsd);
+            }
             else
-                BudgetWarningRaised?.Invoke(string.Format(inv, "Monthly API budget limit reached (${0:F3} / ${1:F2}).", snap.MonthCostUsd, _settings.MonthlyBudgetUsd));
+            {
+                warningBand = "over_monthly";
+                warningMessage = string.Format(inv, "Monthly API budget limit reached (${0:F3} / ${1:F2}).", snap.MonthCostUsd, _settings.MonthlyBudgetUsd);
+            }
         }
         else if (snap.IsNearLimit)
         {
             if (nearDaily)
-                BudgetWarningRaised?.Invoke(string.Format(inv, "Approaching daily API budget limit (${0:F3} / ${1:F2}).", snap.TodayCostUsd, _settings.DailyBudgetUsd));
+            {
+                warningBand = "near_daily";
+                warningMessage = string.Format(inv, "Approaching daily API budget limit (${0:F3} / ${1:F2}).", snap.TodayCostUsd, _settings.DailyBudgetUsd);
+            }
             else
-                BudgetWarningRaised?.Invoke(string.Format(inv, "Approaching monthly API budget limit (${0:F3} / ${1:F2}).", snap.MonthCostUsd, _settings.MonthlyBudgetUsd));
+            {
+                warningBand = "near_monthly";
+                warningMessage = string.Format(inv, "Approaching monthly API budget limit (${0:F3} / ${1:F2}).", snap.MonthCostUsd, _settings.MonthlyBudgetUsd);
+            }
+        }
+
+        if (warningBand != null && warningMessage != null)
+        {
+            bool shouldEmit;
+            lock (_lock)
+            {
+                var today = DateTime.UtcNow.Date;
+                if (today != _warningDateUtc)
+                {
+                    _warningDateUtc = today;
+                    _raisedWarningKeys.Clear();
+                }
+                shouldEmit = _raisedWarningKeys.Add(warningBand);
+            }
+            if (shouldEmit)
+                BudgetWarningRaised?.Invoke(warningMessage);
         }
 
         return record;
@@ -179,8 +254,8 @@ public sealed class CostBudgetTracker : IDisposable
     public BudgetSnapshot GetBudgetSnapshot()
     {
         var nowUtc = DateTimeOffset.UtcNow;
-        string dayStart = new DateTimeOffset(nowUtc.Year, nowUtc.Month, nowUtc.Day, 0, 0, 0, TimeSpan.Zero).ToString("O");
-        string monthStart = new DateTimeOffset(nowUtc.Year, nowUtc.Month, 1, 0, 0, 0, TimeSpan.Zero).ToString("O");
+        string dayStart = new DateTimeOffset(nowUtc.Year, nowUtc.Month, nowUtc.Day, 0, 0, 0, TimeSpan.Zero).ToString("O", CultureInfo.InvariantCulture);
+        string monthStart = new DateTimeOffset(nowUtc.Year, nowUtc.Month, 1, 0, 0, 0, TimeSpan.Zero).ToString("O", CultureInfo.InvariantCulture);
 
         decimal todayCost = 0m;
         decimal monthCost = 0m;
@@ -259,7 +334,7 @@ public sealed class CostBudgetTracker : IDisposable
                 list.Add(new UsageRecord
                 {
                     Id = r.GetInt64(0),
-                    Timestamp = DateTimeOffset.Parse(r.GetString(1)),
+                    Timestamp = DateTimeOffset.Parse(r.GetString(1), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
                     ModelId = r.GetString(2),
                     Endpoint = r.GetString(3),
                     TaskId = r.GetString(4),
@@ -281,20 +356,21 @@ public sealed class CostBudgetTracker : IDisposable
 
     private SqliteConnection OpenConnection()
     {
-        var conn = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = _dbPath, DefaultTimeout = 5 }.ToString());
+        var conn = new SqliteConnection(_connectionString);
         conn.Open();
         return conn;
     }
 
-    public void Dispose() { }
-
-    private sealed class ReleaseScope(Action onDispose) : IDisposable
+    public void Dispose()
     {
-        private int _done;
-        public void Dispose()
+        lock (_lock)
         {
-            if (Interlocked.Exchange(ref _done, 1) == 0)
-                onDispose();
+            try
+            {
+                using var conn = new SqliteConnection(_connectionString);
+                SqliteConnection.ClearPool(conn);
+            }
+            catch { }
         }
     }
 }

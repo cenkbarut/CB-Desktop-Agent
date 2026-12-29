@@ -7,7 +7,6 @@ public sealed class AppSettings
 {
     private static readonly object SettingsFileLock = new();
     private static readonly JsonSerializerOptions SettingsJsonOptions = new() { WriteIndented = true };
-    private string _openAiBaseUrl = "https://api.openai.com/v1";
 
     public bool FirstRunCompleted { get; set; }
     public string UiLanguage { get; set; } = DetectDefaultLanguage();
@@ -30,14 +29,30 @@ public sealed class AppSettings
     public string AdvancedComputerUseModelId { get; set; } = "gpt-6.1-terra";
     public string ReasoningEffort { get; set; } = "medium"; // Luna & Terra stay at medium
     public bool PreferNativeComputerTool { get; set; } = true;
+    private const string OfficialOpenAiBaseUrl = "https://api.openai.com/v1";
+    private string _configuredOpenAiBaseUrl = OfficialOpenAiBaseUrl;
+
+    public bool AllowCustomOpenAiBaseUrl { get; set; } = false;
+
     public string OpenAiBaseUrl
     {
-        get => _openAiBaseUrl;
-        set => _openAiBaseUrl = Uri.TryCreate(value, UriKind.Absolute, out var uri) &&
+        get
+        {
+            if (Uri.TryCreate(_configuredOpenAiBaseUrl, UriKind.Absolute, out var uri) &&
+                uri.Scheme == Uri.UriSchemeHttps &&
+                uri.UserInfo.Length == 0 && uri.Query.Length == 0 && uri.Fragment.Length == 0 &&
+                (AllowCustomOpenAiBaseUrl ||
+                 (uri.Host.Equals("api.openai.com", StringComparison.OrdinalIgnoreCase) && uri.IsDefaultPort)))
+            {
+                return _configuredOpenAiBaseUrl;
+            }
+            return OfficialOpenAiBaseUrl;
+        }
+        set => _configuredOpenAiBaseUrl = Uri.TryCreate(value, UriKind.Absolute, out var uri) &&
             uri.Scheme == Uri.UriSchemeHttps && uri.Host.Length > 0 && uri.UserInfo.Length == 0 &&
             uri.Query.Length == 0 && uri.Fragment.Length == 0
             ? uri.AbsoluteUri.TrimEnd('/')
-            : "https://api.openai.com/v1";
+            : OfficialOpenAiBaseUrl;
     }
 
     // Strictly enforced: NO TTS / NO AI audio output

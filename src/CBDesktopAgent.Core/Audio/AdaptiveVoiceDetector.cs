@@ -95,20 +95,20 @@ public sealed class AdaptiveVoiceDetector
 
             if (instantGain < _acousticCouplingGain)
             {
-                // Fast downward adaptation: switching from laptop speakers to headset drops coupling to ~0 within <0.5s!
-                _acousticCouplingGain = _acousticCouplingGain * 0.85 + instantGain * 0.15;
+                // Smooth downward adaptation: switching from laptop speakers to headset drops coupling rapidly (<0.5s)!
+                _acousticCouplingGain = _acousticCouplingGain * 0.86 + instantGain * 0.14;
             }
-            else if (instantGain <= 0.22)
+            else if (instantGain <= 0.52)
             {
-                // Gentle upward adaptation ONLY within realistic physical speaker-bleed range (<=22% of digital loopback);
-                // close-mic human speech spikes exceed bleed and do NOT drag coupling upward!
+                // Gentle upward adaptation across full ultrabook speaker-to-mic coupling range (up to 0.48 cap)
+                // while rejecting close-mic human speech spikes so real voice always breaks through!
                 double expectedBleedNow = _acousticCouplingGain * activeSysEnv + _ambientNoiseFloor;
-                bool looksLikeSpeechSpike = currentlySpeaking && micRms > Math.Max(baseMin * 2.0, expectedBleedNow * 1.9);
+                bool looksLikeSpeechSpike = currentlySpeaking && micRms > Math.Max(baseMin * 2.0, expectedBleedNow * 1.85);
                 if (!looksLikeSpeechSpike)
-                    _acousticCouplingGain = _acousticCouplingGain * 0.94 + instantGain * 0.06;
+                    _acousticCouplingGain = _acousticCouplingGain * 0.92 + instantGain * 0.08;
             }
 
-            _acousticCouplingGain = Math.Clamp(_acousticCouplingGain, 0.0, 0.20);
+            _acousticCouplingGain = Math.Clamp(_acousticCouplingGain, 0.0, 0.48);
         }
         else if (!isSystemAudioRunning)
         {
@@ -118,12 +118,12 @@ public sealed class AdaptiveVoiceDetector
 
         // 3. Compute adaptive trigger threshold:
         //    - Headset (coupling ~0.00): stays right at baseMin (~0.0072) even at 100% video volume!
-        //    - Laptop speakers while idle watching loud video: tracks 1.50x bleed up to 0.055 so video dialogue doesn't wake agent!
-        //    - Laptop speakers during active live task/game coaching (fastLiveTaskMode): capped at 0.030 so live coaching voice breaks through!
+        //    - Laptop speakers while idle watching loud video: tracks 1.45x bleed up to 0.085 (smooth attenuation) so loud speaker bleed doesn't wake agent!
+        //    - Laptop speakers during active live task/game coaching (fastLiveTaskMode): capped at 0.036 so live coaching voice breaks through!
         double ambientTrigger = _ambientNoiseFloor * 2.15;
         double predictedBleed = (echoGateEnabled && isSystemAudioRunning) ? (_acousticCouplingGain * activeSysEnv) : 0.0;
-        double echoCap = fastLiveTaskMode ? 0.030 : 0.055;
-        double echoMult = fastLiveTaskMode ? 1.42 : 1.50;
+        double echoCap = fastLiveTaskMode ? 0.036 : 0.085;
+        double echoMult = fastLiveTaskMode ? 1.38 : 1.45;
         double echoTrigger = predictedBleed > 0.0025
             ? Math.Min(echoCap, predictedBleed * echoMult + _ambientNoiseFloor)
             : 0.0;

@@ -83,7 +83,7 @@ public partial class SettingsWindow : Window
     private static string GetAppVersionString()
     {
         var v = typeof(SettingsWindow).Assembly.GetName().Version;
-        return v != null ? $"{v.Major}.{v.Minor}.{Math.Max(0, v.Build)}" : "2.2.0";
+        return v != null ? $"{v.Major}.{v.Minor}.{Math.Max(0, v.Build)}" : "2.3.0";
     }
 
     private void ApplySettingsLocalization()
@@ -244,16 +244,27 @@ public partial class SettingsWindow : Window
         ChkNoiseGate.IsChecked = _settings.EnableNoiseGate;
         ChkEchoGate.IsChecked = _settings.EnableSpeakerEchoGate;
         SldVadThreshold.Value = Math.Clamp(_settings.VadEnergyThreshold, 0.005, 0.08);
-        _mics = WasapiAudioEngine.ListMicrophoneDevices();
         CmbSetMic.Items.Clear();
         CmbSetMic.Items.Add(_loc["set_opt_sys_default"]);
-        int selMic = 0;
-        for (int i = 0; i < _mics.Count; i++)
+        CmbSetMic.SelectedIndex = 0;
+        _ = Task.Run(WasapiAudioEngine.ListMicrophoneDevices).ContinueWith(t =>
         {
-            CmbSetMic.Items.Add(_mics[i].Name);
-            if (_mics[i].Id == _settings.SelectedMicrophoneDeviceId) selMic = i + 1;
-        }
-        CmbSetMic.SelectedIndex = selMic;
+            if (!t.IsCompletedSuccessfully || Dispatcher.HasShutdownStarted) return;
+            Dispatcher.BeginInvoke(() =>
+            {
+                if (!IsLoaded) return;
+                _mics = t.Result;
+                CmbSetMic.Items.Clear();
+                CmbSetMic.Items.Add(_loc["set_opt_sys_default"]);
+                int selMic = 0;
+                for (int i = 0; i < _mics.Count; i++)
+                {
+                    CmbSetMic.Items.Add(_mics[i].Name);
+                    if (_mics[i].Id == _settings.SelectedMicrophoneDeviceId) selMic = i + 1;
+                }
+                CmbSetMic.SelectedIndex = selMic;
+            });
+        }, TaskScheduler.Default);
 
         ChkSetScreen.IsChecked = _settings.ScreenTrackingEnabled;
         ChkLocalOcr.IsChecked = _settings.EnableLocalOcr;
@@ -293,35 +304,48 @@ public partial class SettingsWindow : Window
         ChkAutoShrink.IsChecked = _settings.AutoShrinkWhenIdle;
 
         RefreshMemoryGrid();
-        GridTasks.ItemsSource = _memory.GetRecentTasks(80);
+        _ = Task.Run(() => _memory.GetRecentTasks(80)).ContinueWith(t =>
+        {
+            if (t.IsCompletedSuccessfully && !Dispatcher.HasShutdownStarted)
+                Dispatcher.BeginInvoke(() => { if (IsLoaded) GridTasks.ItemsSource = t.Result; });
+        }, TaskScheduler.Default);
         RefreshBudgetView();
         RefreshDiagnostics();
     }
 
     private void RefreshMemoryGrid()
     {
-        GridMemories.ItemsSource = _memory.GetAllMemories(200);
         LblMemPath.Text = LocalizationService.FormatForLanguage(_loc.CurrentLanguageCode, "set_mem_folder_fmt", _memory.MemoryDirectory);
+        _ = Task.Run(() => _memory.GetAllMemories(200)).ContinueWith(t =>
+        {
+            if (t.IsCompletedSuccessfully && !Dispatcher.HasShutdownStarted)
+                Dispatcher.BeginInvoke(() => { if (IsLoaded) GridMemories.ItemsSource = t.Result; });
+        }, TaskScheduler.Default);
     }
 
     private void RefreshBudgetView()
     {
-        var snap = _budget.GetBudgetSnapshot();
-        var lang = _loc.CurrentLanguageCode;
-        var sb = new StringBuilder();
-        sb.AppendLine(LocalizationService.FormatForLanguage(lang, "set_budget_today_fmt", snap.TodayCostUsd, snap.DailyLimitUsd));
-        sb.AppendLine(LocalizationService.FormatForLanguage(lang, "set_budget_month_fmt", snap.MonthCostUsd, snap.MonthlyLimitUsd));
-        sb.AppendLine(LocalizationService.FormatForLanguage(lang, "set_budget_cache_fmt", snap.CacheHitRate * 100));
-        if (snap.CostByModelMonth.Count > 0)
-        {
-            sb.AppendLine(_loc["set_budget_breakdown"]);
-            foreach (var kv in snap.CostByModelMonth)
-                sb.AppendLine(LocalizationService.FormatForLanguage(lang, "set_budget_req_fmt", kv.Key, kv.Value, snap.RequestsByModelMonth.GetValueOrDefault(kv.Key)));
-        }
-        TxtBudgetStats.Text = sb.ToString().Trim();
         TxtSetDailyBudget.Text = _settings.DailyBudgetUsd.ToString("F2", CultureInfo.InvariantCulture);
         TxtSetMonthlyBudget.Text = _settings.MonthlyBudgetUsd.ToString("F2", CultureInfo.InvariantCulture);
         ChkSetPauseBudget.IsChecked = _settings.PausePaidTasksWhenBudgetExceeded;
+        var lang = _loc.CurrentLanguageCode;
+        _ = Task.Run(_budget.GetBudgetSnapshot).ContinueWith(t =>
+        {
+            if (!t.IsCompletedSuccessfully || Dispatcher.HasShutdownStarted) return;
+            var snap = t.Result;
+            var sb = new StringBuilder();
+            sb.AppendLine(LocalizationService.FormatForLanguage(lang, "set_budget_today_fmt", snap.TodayCostUsd, snap.DailyLimitUsd));
+            sb.AppendLine(LocalizationService.FormatForLanguage(lang, "set_budget_month_fmt", snap.MonthCostUsd, snap.MonthlyLimitUsd));
+            sb.AppendLine(LocalizationService.FormatForLanguage(lang, "set_budget_cache_fmt", snap.CacheHitRate * 100));
+            if (snap.CostByModelMonth.Count > 0)
+            {
+                sb.AppendLine(_loc["set_budget_breakdown"]);
+                foreach (var kv in snap.CostByModelMonth)
+                    sb.AppendLine(LocalizationService.FormatForLanguage(lang, "set_budget_req_fmt", kv.Key, kv.Value, snap.RequestsByModelMonth.GetValueOrDefault(kv.Key)));
+            }
+            string formatted = sb.ToString().Trim();
+            Dispatcher.BeginInvoke(() => { if (IsLoaded) TxtBudgetStats.Text = formatted; });
+        }, TaskScheduler.Default);
     }
 
     private void RefreshDiagnostics()

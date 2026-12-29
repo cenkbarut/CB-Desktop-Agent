@@ -9,6 +9,7 @@ public sealed class TrayIconService : IDisposable
     private readonly NotifyIcon _notifyIcon;
     private readonly Icon? _ownedIcon;
     private readonly ContextMenuStrip _menu;
+    private readonly System.Windows.Threading.Dispatcher? _uiDispatcher;
     private bool _disposed;
     private readonly LocalizationService _loc;
     private readonly ToolStripMenuItem _mShow;
@@ -26,6 +27,7 @@ public sealed class TrayIconService : IDisposable
         Action onExit)
     {
         _loc = loc;
+        _uiDispatcher = System.Windows.Application.Current?.Dispatcher;
         Icon? appIcon = null;
         try
         {
@@ -53,7 +55,7 @@ public sealed class TrayIconService : IDisposable
         _menu.Items.Add(_mExit);
 
         var v = typeof(TrayIconService).Assembly.GetName().Version;
-        var ver = v != null ? $"{v.Major}.{v.Minor}.{Math.Max(0, v.Build)}" : "2.2.0";
+        var ver = v != null ? $"{v.Major}.{v.Minor}.{Math.Max(0, v.Build)}" : "2.3.0";
         _notifyIcon = new NotifyIcon
         {
             Icon = appIcon ?? SystemIcons.Application,
@@ -67,7 +69,17 @@ public sealed class TrayIconService : IDisposable
         _loc.LanguageChanged += OnLanguageChanged;
     }
 
-    private void OnLanguageChanged(string _) => RefreshLabels();
+    private void OnLanguageChanged(string _)
+    {
+        if (_disposed) return;
+        if (_uiDispatcher != null && !_uiDispatcher.CheckAccess())
+        {
+            if (!_uiDispatcher.HasShutdownStarted)
+                _uiDispatcher.BeginInvoke(() => { if (!_disposed) RefreshLabels(); });
+            return;
+        }
+        RefreshLabels();
+    }
 
     private void RefreshLabels()
     {

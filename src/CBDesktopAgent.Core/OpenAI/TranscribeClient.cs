@@ -28,6 +28,8 @@ public sealed class TranscribeClient
     private readonly AppSettings _settings;
     private readonly DpapiSecretStore _secrets;
     private readonly CostBudgetTracker _budget;
+    private string? _sessionFallbackModelKey;
+    private string? _sessionFallbackModelId;
 
     // Language-neutral global app/brand hints (NEVER biases non-Turkish speech toward Turkish words when language == "auto"!)
     private const string NeutralDomainPromptHint =
@@ -90,12 +92,23 @@ public sealed class TranscribeClient
         string effectiveLang = !string.IsNullOrWhiteSpace(languageOverride) ? languageOverride : _settings.AiCommandLanguage;
         string combinedPrompt = BuildEffectivePrompt(dynamicContextHints, effectiveLang);
 
-        // Try primary gpt-transcribe; transparently fallback to gpt-4o-mini-transcribe if an account hasn't enabled gpt-transcribe yet
-        var primary = await SendTranscribeRequestAsync(apiKey, _settings.TranscribeModelId, wavBytes, durationSec, languageOverride, combinedPrompt, ct).ConfigureAwait(false);
+        // Session fallback cache: if primary model returned 400/404 earlier in this session, skip repeating the failed round-trip!
+        string modelKey = $"{_settings.OpenAiBaseUrl}|{_settings.TranscribeModelId}";
+        string initialModel = string.Equals(_sessionFallbackModelKey, modelKey, StringComparison.OrdinalIgnoreCase) &&
+                              !string.IsNullOrWhiteSpace(_sessionFallbackModelId)
+            ? _sessionFallbackModelId!
+            : _settings.TranscribeModelId;
+
+        var primary = await SendTranscribeRequestAsync(apiKey, initialModel, wavBytes, durationSec, languageOverride, combinedPrompt, ct).ConfigureAwait(false);
         if (!primary.Success && primary.HttpCode is 400 or 404 &&
-            !_settings.TranscribeModelId.Equals("gpt-4o-mini-transcribe", StringComparison.OrdinalIgnoreCase))
+            !initialModel.Equals("gpt-4o-mini-transcribe", StringComparison.OrdinalIgnoreCase))
         {
             primary = await SendTranscribeRequestAsync(apiKey, "gpt-4o-mini-transcribe", wavBytes, durationSec, languageOverride, combinedPrompt, ct).ConfigureAwait(false);
+            if (primary.Success)
+            {
+                _sessionFallbackModelKey = modelKey;
+                _sessionFallbackModelId = "gpt-4o-mini-transcribe";
+            }
         }
 
         sw.Stop();
@@ -121,7 +134,8 @@ public sealed class TranscribeClient
         string baseHint = GetLanguageMatchedPromptHint(languageCode);
         if (string.IsNullOrWhiteSpace(dynamicContextHints))
             return baseHint;
-        var merged = $"{baseHint} Visible UI: {dynamicContextHints.Trim()}";
+        var safeHints = DpapiSecretStore.RedactSecrets(dynamicContextHints.Trim());
+        var merged = $"{baseHint} Visible UI: {safeHints}";
         return merged.Length <= 580 ? merged : merged[..580];
     }
 
@@ -162,8 +176,14 @@ public sealed class TranscribeClient
                 {
                     if ((statusCode == 429 || statusCode >= 500) && attempt + 1 < maxAttempts)
                     {
-                        await Task.Delay(350, ct).ConfigureAwait(false);
-                        continue;
+                        var retryAfter = resp.Headers.RetryAfter;
+                        var delay = retryAfter?.Delta ??
+                            (retryAfter?.Date is { } date ? date - DateTimeOffset.UtcNow : TimeSpan.FromMilliseconds(350));
+                        if (delay <= TimeSpan.FromSeconds(5))
+                        {
+                            if (delay > TimeSpan.Zero) await Task.Delay(delay, ct).ConfigureAwait(false);
+                            continue;
+                        }
                     }
                     return (false, "", modelId, statusCode, $"STT HTTP {statusCode}: {DpapiSecretStore.RedactSecrets(body)}");
                 }

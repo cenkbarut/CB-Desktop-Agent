@@ -39,11 +39,16 @@ public partial class OverlayWindow : Window
     private readonly DispatcherTimer _idleShrinkTimer;
     private readonly Queue<char> _pendingChars = new();
     private readonly StringBuilder _displayedText = new();
+    private readonly StringBuilder _rawResponseText = new();
     private readonly List<(string Label, bool IsDone)> _stepChain = new();
     private ConfirmationRequest? _activeConfirmation;
     private bool _isTextExpanded;
     private bool _isShrunk;
     private bool _isStreaming;
+    private long _lastFormatTickMs;
+    private long _lastMicLevelUiTickMs;
+    private volatile bool _isOverlayVisiblyActive = true;
+    private string _lastDispatchedAppName = string.Empty;
     private DateTimeOffset _lastInteraction = DateTimeOffset.UtcNow;
     private DateTimeOffset _lastParallelChatAt = DateTimeOffset.MinValue;
 
@@ -101,8 +106,8 @@ public partial class OverlayWindow : Window
         Loaded += OnLoaded;
         LocationChanged += (_, _) => SyncOverlayBoundsForTakeover();
         SizeChanged += (_, _) => { ClampToCurrentWorkArea(); SyncOverlayBoundsForTakeover(); };
-        IsVisibleChanged += (_, _) => { SyncOverlayBoundsForTakeover(); UpdateOrbAnimation(); };
-        StateChanged += (_, _) => UpdateOrbAnimation();
+        IsVisibleChanged += (_, _) => { _isOverlayVisiblyActive = IsVisible && WindowState != WindowState.Minimized; SyncOverlayBoundsForTakeover(); UpdateOrbAnimation(); };
+        StateChanged += (_, _) => { _isOverlayVisiblyActive = IsVisible && WindowState != WindowState.Minimized; UpdateOrbAnimation(); };
 
         WireEvents();
         ApplyLocalization();
@@ -212,11 +217,13 @@ public partial class OverlayWindow : Window
                 }
                 _pendingChars.Clear();
                 _displayedText.Clear();
+                _rawResponseText.Clear();
                 TxtStreamResponse.Text = string.Empty;
             }
             if (!string.IsNullOrEmpty(chunk))
             {
                 _isStreaming = true;
+                _rawResponseText.Append(chunk);
                 foreach (var ch in chunk) _pendingChars.Enqueue(ch);
                 _typewriterTimer.Start();
             }
@@ -265,17 +272,27 @@ public partial class OverlayWindow : Window
             LblHeardTranscript.Text = $"🎙 \"{transcript}\"";
             LblHeardTranscript.Visibility = Visibility.Visible;
         });
-        _onFrameCaptured = snap => SafeUi(() =>
+        _onFrameCaptured = snap =>
         {
-            if (!string.IsNullOrWhiteSpace(snap.ActiveProcessName))
-                UpdateLiveTelemetryPill(null, snap.ActiveProcessName);
-        });
-        _onMicLevel = rms => SafeUi(() =>
+            if (string.IsNullOrWhiteSpace(snap.ActiveProcessName)) return;
+            if (string.Equals(_lastDispatchedAppName, snap.ActiveProcessName, StringComparison.Ordinal)) return;
+            _lastDispatchedAppName = snap.ActiveProcessName;
+            SafeUi(() => UpdateLiveTelemetryPill(null, snap.ActiveProcessName));
+        };
+        _onMicLevel = rms =>
         {
-            double s = 1.0 + Math.Min(0.32, rms * 5.0);
-            AuraScale.ScaleX = s;
-            AuraScale.ScaleY = s;
-        });
+            if (!_isOverlayVisiblyActive) return;
+            long now = Environment.TickCount64;
+            long prev = Volatile.Read(ref _lastMicLevelUiTickMs);
+            if (now - prev < 50) return;
+            if (Interlocked.CompareExchange(ref _lastMicLevelUiTickMs, now, prev) != prev) return;
+            SafeUi(() =>
+            {
+                double s = 1.0 + Math.Min(0.32, rms * 5.0);
+                AuraScale.ScaleX = s;
+                AuraScale.ScaleY = s;
+            });
+        };
         _onSilentCommandInput = () => SafeUi(() =>
         {
             _lastInteraction = DateTimeOffset.UtcNow;
@@ -437,8 +454,8 @@ public partial class OverlayWindow : Window
         if (state is AgentVisualState.Idle or AgentVisualState.Listening or AgentVisualState.ErrorOrStopped)
         {
             _isStreaming = false;
-            if (_pendingChars.Count == 0 && _displayedText.Length > 0)
-                TxtStreamResponse.Text = _displayedText.ToString();
+            if (_pendingChars.Count == 0 && _rawResponseText.Length > 0)
+                TxtStreamResponse.Text = ResponseTextFormatter.FormatForCompactDisplay(_rawResponseText.ToString());
         }
     }
 
@@ -531,19 +548,32 @@ public partial class OverlayWindow : Window
         if (_pendingChars.Count == 0)
         {
             _typewriterTimer.Stop();
-            if (!_isStreaming && TxtStreamResponse.Text.EndsWith(" ▌"))
-                TxtStreamResponse.Text = _displayedText.ToString();
+            if (!_isStreaming && _rawResponseText.Length > 0)
+                TxtStreamResponse.Text = ResponseTextFormatter.FormatForCompactDisplay(_rawResponseText.ToString());
+            else if (!_isStreaming && TxtStreamResponse.Text.EndsWith(" ▌"))
+                TxtStreamResponse.Text = ResponseTextFormatter.FormatForCompactDisplay(_displayedText.ToString());
             return;
         }
 
-        // Adaptive flush speed so real streaming never lags behind the model!
-        int batch = _pendingChars.Count > 80 ? 12 : (_pendingChars.Count > 25 ? 5 : 2);
+        // Adaptive flush speed so long reports never lag behind the model!
+        int batch = _pendingChars.Count > 240 ? 48 : (_pendingChars.Count > 80 ? 18 : (_pendingChars.Count > 25 ? 6 : 2));
         for (int i = 0; i < batch && _pendingChars.Count > 0; i++)
             _displayedText.Append(_pendingChars.Dequeue());
 
-        TxtStreamResponse.Text = _pendingChars.Count > 0 || _isStreaming
-            ? _displayedText + " ▌"
-            : _displayedText.ToString();
+        // Throttle full Markdown-to-card formatting to max once per 120ms during active streaming
+        // (eliminates O(N^2) UI-thread regex work on 5,000-char streams; final clean format runs on stream completion!).
+        long nowTick = Environment.TickCount64;
+        bool streamDone = _pendingChars.Count == 0 && !_isStreaming;
+        if (streamDone || nowTick - _lastFormatTickMs >= 120)
+        {
+            _lastFormatTickMs = nowTick;
+            var formatted = ResponseTextFormatter.FormatForCompactDisplay(_displayedText.ToString());
+            TxtStreamResponse.Text = streamDone ? formatted : formatted + " ▌";
+        }
+        else if (_displayedText.Length < 400)
+        {
+            TxtStreamResponse.Text = _displayedText.ToString() + " ▌";
+        }
 
         // Keep card strictly compact unless user explicitly clicks Expand (⤢) — never bloat across screen!
         if (!_isTextExpanded)
@@ -780,9 +810,12 @@ public partial class OverlayWindow : Window
         _lastInteraction = DateTimeOffset.UtcNow;
         try
         {
-            var text = _displayedText.Length > 0 ? _displayedText.ToString() : TxtStreamResponse.Text;
+            // Copy clean full raw Markdown response (never trailing typewriter cursor!)
+            var text = _rawResponseText.Length > 0
+                ? _rawResponseText.ToString()
+                : (_displayedText.Length > 0 ? _displayedText.ToString() : TxtStreamResponse.Text);
             if (!string.IsNullOrWhiteSpace(text))
-                System.Windows.Clipboard.SetText(text);
+                System.Windows.Clipboard.SetText(text.TrimEnd(' ', '▌'));
         }
         catch { }
     }
@@ -800,7 +833,7 @@ public partial class OverlayWindow : Window
         // Restore foreground focus directly from the UI thread back to the user's latest active external window
         // BEFORE resuming AgentOrchestrator so the first resumed action never sees CBDesktopAgent in focus!
         if (_screen.LastExternalWindowHandle != IntPtr.Zero)
-            CBDesktopAgent.Core.Automation.UiAutomationEngine.TryFocus(_screen.LastExternalWindowHandle);
+            CBDesktopAgent.Core.Automation.UiAutomationEngine.TryFocusFastNoBlock(_screen.LastExternalWindowHandle);
         _orchestrator.ResolveUserTakeover(handBackToAgent: true);
     }
 
@@ -815,7 +848,7 @@ public partial class OverlayWindow : Window
         ConfirmPanel.Visibility = Visibility.Collapsed;
         // Restore focus straight back to the external target window from the UI thread BEFORE waking ComputerUseEngine!
         if (_screen.LastExternalWindowHandle != IntPtr.Zero)
-            CBDesktopAgent.Core.Automation.UiAutomationEngine.TryFocus(_screen.LastExternalWindowHandle);
+            CBDesktopAgent.Core.Automation.UiAutomationEngine.TryFocusFastNoBlock(_screen.LastExternalWindowHandle);
         _activeConfirmation?.Decision.TrySetResult(true);
         _activeConfirmation = null;
     }
@@ -841,7 +874,7 @@ public partial class OverlayWindow : Window
             e.Handled = true;
             TextInputBar.Visibility = Visibility.Collapsed;
             if (_screen.LastExternalWindowHandle != IntPtr.Zero)
-                CBDesktopAgent.Core.Automation.UiAutomationEngine.TryFocus(_screen.LastExternalWindowHandle);
+                CBDesktopAgent.Core.Automation.UiAutomationEngine.TryFocusFastNoBlock(_screen.LastExternalWindowHandle);
         }
     }
 
@@ -856,7 +889,7 @@ public partial class OverlayWindow : Window
         LblHeardTranscript.Text = $"⌨ \"{cmd}\"";
         LblHeardTranscript.Visibility = Visibility.Visible;
         if (_screen.LastExternalWindowHandle != IntPtr.Zero)
-            CBDesktopAgent.Core.Automation.UiAutomationEngine.TryFocus(_screen.LastExternalWindowHandle);
+            CBDesktopAgent.Core.Automation.UiAutomationEngine.TryFocusFastNoBlock(_screen.LastExternalWindowHandle);
         _ = _orchestrator.SubmitCommandAsync(cmd, InputOrigin.Text);
     }
 

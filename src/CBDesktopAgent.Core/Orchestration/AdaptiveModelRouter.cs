@@ -176,6 +176,25 @@ public sealed class AdaptiveModelRouter
         };
     }
 
+    /// <summary>
+    /// Detects requests asking the assistant to display/repeat/summarize a report or answer directly HERE in the chat
+    /// overlay (e.g. "raporu bidaha yazsana buraya detaylıca", "söylesene buraya", "write it here") rather than
+    /// typing into an external desktop app or cursor position.
+    /// </summary>
+    internal static bool IsDirectChatDisplayRequest(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return false;
+        var t = text.Trim();
+        bool mentionsHereChat = Regex.IsMatch(t,
+            @"\b(buraya\s+(?:yaz\w*|söyle\w*|at\w*|ver\w*|göster\w*|çıkar\w*|listele\w*|tekrarla\w*)|(?:yaz\w*|söyle\w*|at\w*|ver\w*|göster\w*|çıkar\w*|listele\w*|tekrarla\w*)\s+buraya|(?:rapor\w*|özet\w*|sonuc\w*|sonuç\w*|cevap\w*|cevab\w*|metn\w*|karşılaştırm\w*)\s+.*\bburaya\b|(?:write|show|put|tell|paste|repeat)\s+(?:(?:it|that|the\s+report|the\s+summary)\s+)?here)\b",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        if (!mentionsHereChat) return false;
+        // If user explicitly names a desktop target/cursor/editor ("imlece", "not defterine", "chatgpt'ye", "dosyaya"), keep desktop routing!
+        bool mentionsExternalTarget = Regex.IsMatch(t,
+            @"(?i)\b(imle[cç]\w*|tuttuğum\s+yer\w*|not\s*defter\w*|notepad|word\w*|excel\w*|sheets|tablo\w*|chatgpt|claude|gemini|discord|whatsapp|telegram|dosya\w*|masaüstü\w*|tarayıcı\w*|ekran\w*|oraya|cursor|editor|file)\b");
+        return !mentionsExternalTarget;
+    }
+
     internal static bool IsReadOnlyScreenQuestion(string? text)
     {
         if (string.IsNullOrWhiteSpace(text)) return false;
@@ -418,10 +437,11 @@ public sealed class AdaptiveModelRouter
         bool isReadOnlyQuestion = !asksToInspectTarget &&
             (IsReadOnlyScreenQuestion(userCommand) || IsConversationalCommentary(userCommand));
         string commandForPositiveSignals = StripNegatedTurkishReportVerbs(userCommand);
-        bool hasComplexSignal = !isReadOnlyQuestion && ComplexIndicators.Matches(commandForPositiveSignals).Select(m => m.Value).Distinct().Count() >= 2;
+        bool isDirectChatDisplay = IsDirectChatDisplayRequest(userCommand);
+        bool hasComplexSignal = !isReadOnlyQuestion && !isDirectChatDisplay && ComplexIndicators.Matches(commandForPositiveSignals).Select(m => m.Value).Distinct().Count() >= 2;
         bool hasLiveLookupSignal = LiveWebLookupIndicators.IsMatch(userCommand);
-        bool hasRoutineSignal = !isReadOnlyQuestion && (asksToInspectTarget || RoutineDesktopIndicators.IsMatch(commandForPositiveSignals) || hasLiveLookupSignal);
-        bool hasChatSignal = isReadOnlyQuestion || (ChatOnlyIndicators.IsMatch(userCommand) && !hasRoutineSignal);
+        bool hasRoutineSignal = !isReadOnlyQuestion && !isDirectChatDisplay && (asksToInspectTarget || RoutineDesktopIndicators.IsMatch(commandForPositiveSignals) || hasLiveLookupSignal);
+        bool hasChatSignal = isReadOnlyQuestion || isDirectChatDisplay || (ChatOnlyIndicators.IsMatch(userCommand) && !hasRoutineSignal);
         if (Regex.IsMatch(userCommand, @"(?i)\b(şimdi buraya ne yazmak istersin|ne düşünüyorsun|ne görüyorsun|what do you see|ne yazmamı önerirsin)\b") &&
             !Regex.IsMatch(userCommand, @"(?i)\b(sonra|ardından|then|ve|and)\b"))
             hasChatSignal = true;

@@ -126,68 +126,103 @@ public sealed class DecisionsClient
             ["questions"] = qArray
         };
 
-        try
+        string payloadJson = payload.ToJsonString();
+        // Enforce a single crisp 2.5s total ceiling across all attempts so a transient Decisions stall NEVER freezes steering!
+        using var totalTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        totalTimeoutCts.CancelAfter(2500);
+
+        const int maxAttempts = 2;
+        for (int attempt = 0; attempt < maxAttempts; attempt++)
         {
-            // Enforce a crisp 2.5s per-request ceiling so a transient OpenAI Decisions stall NEVER freezes mid-task steering for 14+ seconds!
-            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeoutCts.CancelAfter(2500);
-
-            using var req = new HttpRequestMessage(HttpMethod.Post, $"{_settings.OpenAiBaseUrl.TrimEnd('/')}/decisions");
-            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
-            req.Content = new StringContent(payload.ToJsonString(), Encoding.UTF8, "application/json");
-
-            using var resp = await _http.SendAsync(req, timeoutCts.Token).ConfigureAwait(false);
-            var body = await resp.Content.ReadAsStringAsync(timeoutCts.Token).ConfigureAwait(false);
-            sw.Stop();
-
-            if (!resp.IsSuccessStatusCode)
+            ct.ThrowIfCancellationRequested();
+            try
             {
-                return new DecisionsApiResult(false, new(), sw.ElapsedMilliseconds,
-                    $"Decisions API HTTP {(int)resp.StatusCode}: {DpapiSecretStore.RedactSecrets(body)}");
-            }
+                using var req = new HttpRequestMessage(HttpMethod.Post, $"{_settings.OpenAiBaseUrl.TrimEnd('/')}/decisions");
+                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
+                req.Content = new StringContent(payloadJson, Encoding.UTF8, "application/json");
 
-            var doc = JsonNode.Parse(body);
-            var answers = new Dictionary<string, DecisionAnswer>(StringComparer.OrdinalIgnoreCase);
+                using var resp = await _http.SendAsync(req, totalTimeoutCts.Token).ConfigureAwait(false);
+                var body = await resp.Content.ReadAsStringAsync(totalTimeoutCts.Token).ConfigureAwait(false);
+                int statusCode = (int)resp.StatusCode;
 
-            if (doc?["answers"] is JsonArray arr)
-            {
-                foreach (var node in arr)
+                if (!resp.IsSuccessStatusCode)
                 {
-                    if (node == null) continue;
-                    string name = node["name"]?.GetValue<string>() ?? "";
-                    string type = node["type"]?.GetValue<string>() ?? "";
-                    answers[name] = new DecisionAnswer(
-                        Type: type,
-                        Name: name,
-                        Probability: node["probability"]?.GetValue<double>(),
-                        Choice: node["choice"]?.GetValue<string>(),
-                        Confidence: node["confidence"]?.GetValue<double>(),
-                        Score: node["score"]?.GetValue<double>());
+                    if ((statusCode == 429 || statusCode >= 500) && attempt + 1 < maxAttempts && !totalTimeoutCts.IsCancellationRequested)
+                    {
+                        var retryAfter = resp.Headers.RetryAfter;
+                        var delay = retryAfter?.Delta ??
+                            (retryAfter?.Date is { } date ? date - DateTimeOffset.UtcNow : TimeSpan.FromMilliseconds(200));
+                        if (delay <= TimeSpan.FromMilliseconds(1500))
+                        {
+                            if (delay > TimeSpan.Zero) await Task.Delay(delay, totalTimeoutCts.Token).ConfigureAwait(false);
+                            continue;
+                        }
+                    }
+                    sw.Stop();
+                    return new DecisionsApiResult(false, new(), sw.ElapsedMilliseconds,
+                        $"Decisions API HTTP {statusCode}: {DpapiSecretStore.RedactSecrets(body)}");
                 }
-            }
 
-            if (doc?["usage"] is JsonObject u)
-            {
-                _budget.RecordUsage(new UsageRecord
+                sw.Stop();
+                var doc = JsonNode.Parse(body);
+                var answers = new Dictionary<string, DecisionAnswer>(StringComparer.OrdinalIgnoreCase);
+
+                if (doc?["answers"] is JsonArray arr)
                 {
-                    ModelId = _settings.DecisionsModelId,
-                    Endpoint = "/v1/decisions",
-                    TaskId = taskId,
-                    InputTokens = u["input_tokens"]?.GetValue<long>() ?? 0,
-                    CachedInputTokens = u["input_tokens_details"]?["cached_tokens"]?.GetValue<long>() ?? 0,
-                    CacheWriteTokens = u["input_tokens_details"]?["cache_write_tokens"]?.GetValue<long>() ?? 0,
-                    OutputTokens = u["output_tokens"]?.GetValue<long>() ?? 0,
-                    ReasoningTokens = u["output_tokens_details"]?["reasoning_tokens"]?.GetValue<long>() ?? 0,
-                    LatencyMs = sw.ElapsedMilliseconds
-                });
-            }
+                    foreach (var node in arr)
+                    {
+                        if (node == null) continue;
+                        string name = node["name"]?.GetValue<string>() ?? "";
+                        string type = node["type"]?.GetValue<string>() ?? "";
+                        answers[name] = new DecisionAnswer(
+                            Type: type,
+                            Name: name,
+                            Probability: node["probability"]?.GetValue<double>(),
+                            Choice: node["choice"]?.GetValue<string>(),
+                            Confidence: node["confidence"]?.GetValue<double>(),
+                            Score: node["score"]?.GetValue<double>());
+                    }
+                }
 
-            return new DecisionsApiResult(true, answers, sw.ElapsedMilliseconds);
+                if (doc?["usage"] is JsonObject u)
+                {
+                    _budget.RecordUsage(new UsageRecord
+                    {
+                        ModelId = _settings.DecisionsModelId,
+                        Endpoint = "/v1/decisions",
+                        TaskId = taskId,
+                        InputTokens = u["input_tokens"]?.GetValue<long>() ?? 0,
+                        CachedInputTokens = u["input_tokens_details"]?["cached_tokens"]?.GetValue<long>() ?? 0,
+                        CacheWriteTokens = u["input_tokens_details"]?["cache_write_tokens"]?.GetValue<long>() ?? 0,
+                        OutputTokens = u["output_tokens"]?.GetValue<long>() ?? 0,
+                        ReasoningTokens = u["output_tokens_details"]?["reasoning_tokens"]?.GetValue<long>() ?? 0,
+                        LatencyMs = sw.ElapsedMilliseconds
+                    });
+                }
+
+                return new DecisionsApiResult(true, answers, sw.ElapsedMilliseconds);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw; // Always propagate caller cancellation cleanly!
+            }
+            catch (OperationCanceledException)
+            {
+                sw.Stop();
+                return new DecisionsApiResult(false, new(), sw.ElapsedMilliseconds, "Decisions API timed out after 2500ms.");
+            }
+            catch (Exception ex) when (attempt + 1 < maxAttempts && !totalTimeoutCts.IsCancellationRequested && (ex is HttpRequestException or IOException))
+            {
+                try { await Task.Delay(200, totalTimeoutCts.Token).ConfigureAwait(false); } catch (OperationCanceledException) when (!ct.IsCancellationRequested) { break; }
+            }
+            catch (Exception ex)
+            {
+                sw.Stop();
+                return new DecisionsApiResult(false, new(), sw.ElapsedMilliseconds, DpapiSecretStore.RedactSecrets(ex.Message));
+            }
         }
-        catch (Exception ex)
-        {
-            sw.Stop();
-            return new DecisionsApiResult(false, new(), sw.ElapsedMilliseconds, DpapiSecretStore.RedactSecrets(ex.Message));
-        }
+
+        sw.Stop();
+        return new DecisionsApiResult(false, new(), sw.ElapsedMilliseconds, "Decisions API failed after retries.");
     }
 }

@@ -1,3 +1,4 @@
+using System.Buffers;
 using CBDesktopAgent.Core.Models;
 using NAudio.CoreAudioApi;
 using NAudio.Wave;
@@ -38,6 +39,8 @@ public sealed class WasapiAudioEngine : IDisposable
     private volatile bool _micDesiredRunning;
     private volatile bool _sysDesiredRunning;
     private volatile bool _disposed;
+    private long _micDesiredEpoch;
+    private long _sysDesiredEpoch;
     public volatile bool FastLiveTaskMode;
 
     internal static int ComputeEffectiveVadSilenceEndMs(int configuredSilenceEndMs, bool isSttMode, bool fastLiveTaskMode)
@@ -54,13 +57,18 @@ public sealed class WasapiAudioEngine : IDisposable
     private DeviceNotificationCallback? _deviceWatcherCallback;
     private DateTimeOffset _lastVoiceDetectedAt = DateTimeOffset.MinValue;
     private DateTimeOffset _speechStartedAt = DateTimeOffset.MinValue;
-    private static readonly byte[] RealtimeSilenceTailBytes = new byte[TargetSampleRate * 2 * 240 / 1000]; // 240ms trailing silence for server_vad commit
+    // 600ms trailing silence strictly exceeds OpenAI Realtime server_vad max silence_duration_ms (500ms),
+    // permanently eliminating Dual-VAD deadlocks!
+    private static readonly byte[] RealtimeSilenceTailBytes = new byte[TargetSampleRate * 2 * 600 / 1000];
+    internal static int RealtimeSilenceTailMs => RealtimeSilenceTailBytes.Length * 1000 / (TargetSampleRate * 2);
 
-    // Stateful linear resampler state (persists smoothly across WASAPI callbacks)
+    // Stateful anti-aliased resampler state (persists smoothly across WASAPI callbacks)
     private double _micResamplePos;
     private float _micPrevSample;
+    private float[] _micMonoScratch = Array.Empty<float>();
     private double _sysResamplePos;
     private float _sysPrevSample;
+    private float[] _sysMonoScratch = Array.Empty<float>();
 
     public bool IsMicrophoneRunning { get; private set; }
     public bool IsSystemAudioRunning { get; private set; }
@@ -390,16 +398,39 @@ public sealed class WasapiAudioEngine : IDisposable
     }
 
     public void StartMicrophone(bool forceRestart = false)
+        => StartMicrophoneCore(forceRestart, isRecovery: false, expectedEpoch: 0);
+
+    /// <summary>
+    /// Atomic recovery entry point: validates _micDesiredRunning and epoch strictly INSIDE _micLock
+    /// so a concurrent StopMicrophone() privacy toggle can NEVER be raced or undone by recovery!
+    /// </summary>
+    internal bool TryStartMicrophoneFromRecovery(long expectedEpoch)
+        => StartMicrophoneCore(forceRestart: true, isRecovery: true, expectedEpoch: expectedEpoch);
+
+    internal long MicDesiredEpochForTest => Volatile.Read(ref _micDesiredEpoch);
+
+    private bool StartMicrophoneCore(bool forceRestart, bool isRecovery, long expectedEpoch)
     {
         bool? notifyRunning = null;
         string? errorToRaise = null;
+        bool started = false;
         lock (_micLock)
         {
-            if (_disposed) return;
-            _micDesiredRunning = true;
+            if (_disposed) return false;
+            if (isRecovery)
+            {
+                if (!_micDesiredRunning || _micDesiredEpoch != expectedEpoch)
+                    return false;
+            }
+            else
+            {
+                _micDesiredRunning = true;
+                _micDesiredEpoch++;
+            }
+
             if (IsMicrophoneRunning)
             {
-                if (!forceRestart) return;
+                if (!forceRestart) return true;
                 if (StopMicrophoneInternal()) notifyRunning = false;
             }
             try
@@ -437,6 +468,7 @@ public sealed class WasapiAudioEngine : IDisposable
                 _micCapture.StartRecording();
                 IsMicrophoneRunning = true;
                 notifyRunning = true;
+                started = true;
             }
             catch (Exception ex)
             {
@@ -446,6 +478,7 @@ public sealed class WasapiAudioEngine : IDisposable
         }
         if (errorToRaise != null) AudioError?.Invoke(errorToRaise);
         if (notifyRunning.HasValue) MicrophoneRunningChanged?.Invoke(notifyRunning.Value);
+        return started;
     }
 
     public void StopMicrophone()
@@ -454,6 +487,7 @@ public sealed class WasapiAudioEngine : IDisposable
         lock (_micLock)
         {
             _micDesiredRunning = false;
+            _micDesiredEpoch++;
             notifyStopped = StopMicrophoneInternal();
         }
         if (notifyStopped) MicrophoneRunningChanged?.Invoke(false);
@@ -487,14 +521,27 @@ public sealed class WasapiAudioEngine : IDisposable
         return wasRunning;
     }
 
-    public void StartSystemAudio()
+    public void StartSystemAudio() => StartSystemAudioCore(isRecovery: false, expectedEpoch: 0);
+
+    private bool StartSystemAudioCore(bool isRecovery, long expectedEpoch)
     {
         string? errorToRaise = null;
+        bool started = false;
         lock (_sysLock)
         {
-            if (_disposed) return;
-            _sysDesiredRunning = true;
-            if (IsSystemAudioRunning) return;
+            if (_disposed) return false;
+            if (isRecovery)
+            {
+                if (!_sysDesiredRunning || _sysDesiredEpoch != expectedEpoch)
+                    return false;
+                StopSystemAudioInternal();
+            }
+            else
+            {
+                _sysDesiredRunning = true;
+                _sysDesiredEpoch++;
+                if (IsSystemAudioRunning) return true;
+            }
             try
             {
                 _sysResamplePos = 0;
@@ -506,6 +553,7 @@ public sealed class WasapiAudioEngine : IDisposable
                 _loopbackCapture.RecordingStopped += OnSystemRecordingStopped;
                 _loopbackCapture.StartRecording();
                 IsSystemAudioRunning = true;
+                started = true;
             }
             catch (Exception ex)
             {
@@ -514,6 +562,7 @@ public sealed class WasapiAudioEngine : IDisposable
             }
         }
         if (errorToRaise != null) AudioError?.Invoke(errorToRaise);
+        return started;
     }
 
     public void StopSystemAudio()
@@ -521,6 +570,7 @@ public sealed class WasapiAudioEngine : IDisposable
         lock (_sysLock)
         {
             _sysDesiredRunning = false;
+            _sysDesiredEpoch++;
             StopSystemAudioInternal();
         }
     }
@@ -549,22 +599,29 @@ public sealed class WasapiAudioEngine : IDisposable
     private void OnMicDataAvailable(object? sender, WaveInEventArgs e)
     {
         if (e.BytesRecorded <= 0 || !Monitor.TryEnter(_micLock)) return;
+
+        // Collect all external event dispatches and invoke strictly OUTSIDE _micLock (eliminates re-entrant deadlock risk!)
+        double? emitLevel = null;
+        bool emitSpeechStarted = false;
+        long? emitSpeechEndedMs = null;
+        (byte[] Bytes, double DurationSec, long SilenceMs)? emitUtterance = null;
+        List<byte[]>? emitRealtimeChunks = null;
+        string? emitError = null;
+
         try
         {
             if (_micCapture == null || !ReferenceEquals(sender, _micCapture) || _disposed) return;
             var (pcm24k, rms) = ResampleToPcm24kMono(
                 e.Buffer, e.BytesRecorded, _micCapture.WaveFormat,
-                _settings.EnableNoiseGate, ref _micResamplePos, ref _micPrevSample);
+                _settings.EnableNoiseGate, ref _micResamplePos, ref _micPrevSample, ref _micMonoScratch);
 
             CurrentMicLevel = rms;
-            MicLevelChanged?.Invoke(rms);
+            emitLevel = rms;
 
             if (pcm24k.Length == 0) return;
 
             var now = DateTimeOffset.UtcNow;
 
-            // Self-calibrating adaptive VAD: automatically handles headsets (zero bleed -> stays sensitive during loud videos)
-            // AND laptop built-in speakers/mics (measures real acoustic coupling ratio so video bleed is ignored while speech triggers cleanly).
             bool isSpeech = _vad.ProcessMicFrame(
                 micRms: rms,
                 isSystemAudioRunning: IsSystemAudioRunning,
@@ -584,14 +641,14 @@ public sealed class WasapiAudioEngine : IDisposable
                     _utteranceBuffer.SetLength(0);
                     _voicedSpeechBytes = 0;
                     if (!isSttMode)
-                        Task.Run(() => UserSpeechStarted?.Invoke());
+                        emitSpeechStarted = true;
 
                     while (_preSpeechRing.Count > 0)
                     {
                         var buffered = _preSpeechRing.Dequeue();
                         _preSpeechBytes -= buffered.Length;
                         if (isSttMode) _utteranceBuffer.Write(buffered, 0, buffered.Length);
-                        else Pcm24kAudioChunkReady?.Invoke(buffered, AudioSourceKind.Microphone);
+                        else (emitRealtimeChunks ??= new List<byte[]>(8)).Add(buffered);
                     }
                 }
 
@@ -600,21 +657,21 @@ public sealed class WasapiAudioEngine : IDisposable
                     var previousVoicedBytes = _voicedSpeechBytes;
                     _voicedSpeechBytes += pcm24k.Length;
                     if (!HasEnoughVoicedAudio(previousVoicedBytes) && HasEnoughVoicedAudio(_voicedSpeechBytes))
-                        Task.Run(() => UserSpeechStarted?.Invoke());
+                        emitSpeechStarted = true;
                     _utteranceBuffer.Write(pcm24k, 0, pcm24k.Length);
                     // Cap single utterance at 25 seconds so runaway noise can never stall or waste money
                     if ((now - _speechStartedAt).TotalSeconds >= 25.0)
-                        FlushSttUtterance(now);
+                        emitUtterance = DequeueSttUtteranceLocked(now, out emitSpeechEndedMs);
                 }
                 else
                 {
-                    Pcm24kAudioChunkReady?.Invoke(pcm24k, AudioSourceKind.Microphone);
+                    (emitRealtimeChunks ??= new List<byte[]>(2)).Add(pcm24k);
                 }
             }
             else if (_micSpeaking)
             {
                 if (isSttMode) _utteranceBuffer.Write(pcm24k, 0, pcm24k.Length);
-                else Pcm24kAudioChunkReady?.Invoke(pcm24k, AudioSourceKind.Microphone);
+                else (emitRealtimeChunks ??= new List<byte[]>(2)).Add(pcm24k);
 
                 double silenceMs = (now - _lastVoiceDetectedAt).TotalMilliseconds;
                 int endWindowMs = ComputeEffectiveVadSilenceEndMs(_settings.VadSilenceEndMs, isSttMode, FastLiveTaskMode);
@@ -623,14 +680,14 @@ public sealed class WasapiAudioEngine : IDisposable
                 {
                     if (isSttMode)
                     {
-                        FlushSttUtterance(now);
+                        emitUtterance = DequeueSttUtteranceLocked(now, out emitSpeechEndedMs);
                     }
                     else
                     {
                         _micSpeaking = false;
-                        // Feed brief trailing silence so OpenAI Realtime server_vad closes the turn deterministically.
-                        Pcm24kAudioChunkReady?.Invoke(RealtimeSilenceTailBytes, AudioSourceKind.Microphone);
-                        Task.Run(() => UserSpeechEnded?.Invoke((long)silenceMs));
+                        // Feed 600ms trailing silence (> 500ms server_vad max) so Realtime server_vad closes deterministically!
+                        (emitRealtimeChunks ??= new List<byte[]>(2)).Add(RealtimeSilenceTailBytes);
+                        emitSpeechEndedMs = (long)silenceMs;
                     }
                 }
             }
@@ -645,15 +702,35 @@ public sealed class WasapiAudioEngine : IDisposable
         }
         catch (Exception ex)
         {
-            AudioError?.Invoke($"Mic processing error: {ex.Message}");
+            emitError = $"Mic processing error: {ex.Message}";
         }
         finally
         {
             Monitor.Exit(_micLock);
         }
+
+        // Dispatch all events cleanly OUTSIDE _micLock!
+        if (emitLevel.HasValue) MicLevelChanged?.Invoke(emitLevel.Value);
+        if (emitSpeechStarted) Task.Run(() => UserSpeechStarted?.Invoke());
+        if (emitRealtimeChunks != null)
+        {
+            foreach (var chunk in emitRealtimeChunks)
+                Pcm24kAudioChunkReady?.Invoke(chunk, AudioSourceKind.Microphone);
+        }
+        if (emitUtterance is { } utt)
+        {
+            if (emitSpeechEndedMs.HasValue) UserSpeechEnded?.Invoke(emitSpeechEndedMs.Value);
+            UserUtteranceCaptured?.Invoke(utt.Bytes, utt.DurationSec, utt.SilenceMs);
+        }
+        else if (emitSpeechEndedMs.HasValue)
+        {
+            long sMs = emitSpeechEndedMs.Value;
+            Task.Run(() => UserSpeechEnded?.Invoke(sMs));
+        }
+        if (emitError != null) AudioError?.Invoke(emitError);
     }
 
-    private void FlushSttUtterance(DateTimeOffset now)
+    private (byte[] Bytes, double DurationSec, long SilenceMs)? DequeueSttUtteranceLocked(DateTimeOffset now, out long? endedMs)
     {
         _micSpeaking = false;
         long silenceMs = (long)(now - _lastVoiceDetectedAt).TotalMilliseconds;
@@ -662,13 +739,13 @@ public sealed class WasapiAudioEngine : IDisposable
         var bytes = hasSpeech ? _utteranceBuffer.ToArray() : [];
         _utteranceBuffer.SetLength(0);
 
-        double durationSec = bytes.Length / (TargetSampleRate * 2.0);
-        if (hasSpeech)
+        if (!hasSpeech)
         {
-            // Preserve capture order. The orchestrator enqueues PCM without blocking the audio callback.
-            UserSpeechEnded?.Invoke(silenceMs);
-            UserUtteranceCaptured?.Invoke(bytes, durationSec, silenceMs);
+            endedMs = null;
+            return null;
         }
+        endedMs = silenceMs;
+        return (bytes, bytes.Length / (TargetSampleRate * 2.0), silenceMs);
     }
 
     internal static bool HasEnoughVoicedAudio(int pcmBytes)
@@ -677,16 +754,18 @@ public sealed class WasapiAudioEngine : IDisposable
     private void OnSystemDataAvailable(object? sender, WaveInEventArgs e)
     {
         if (e.BytesRecorded <= 0 || !Monitor.TryEnter(_sysLock)) return;
+        double? emitSysLevel = null;
+        byte[]? emitSysChunk = null;
         try
         {
             if (_loopbackCapture == null || !ReferenceEquals(sender, _loopbackCapture) || _disposed) return;
             var (pcm24k, rms) = ResampleToPcm24kMono(
                 e.Buffer, e.BytesRecorded, _loopbackCapture.WaveFormat,
-                applyNoiseGate: false, ref _sysResamplePos, ref _sysPrevSample);
+                applyNoiseGate: false, ref _sysResamplePos, ref _sysPrevSample, ref _sysMonoScratch);
 
             CurrentSystemAudioLevel = rms;
             _vad.OnSystemAudioFrame(rms);
-            SystemAudioLevelChanged?.Invoke(rms);
+            emitSysLevel = rms;
 
             if (rms >= 0.01 && pcm24k.Length > 0)
             {
@@ -697,11 +776,14 @@ public sealed class WasapiAudioEngine : IDisposable
                     var old = _systemAudioRing.Dequeue();
                     _systemAudioRingBytes -= old.Length;
                 }
-                Pcm24kAudioChunkReady?.Invoke(pcm24k, AudioSourceKind.SystemLoopback);
+                emitSysChunk = pcm24k;
             }
         }
         catch { }
         finally { Monitor.Exit(_sysLock); }
+
+        if (emitSysLevel.HasValue) SystemAudioLevelChanged?.Invoke(emitSysLevel.Value);
+        if (emitSysChunk != null) Pcm24kAudioChunkReady?.Invoke(emitSysChunk, AudioSourceKind.SystemLoopback);
     }
 
     private void OnMicRecordingStopped(object? sender, StoppedEventArgs e)
@@ -729,11 +811,21 @@ public sealed class WasapiAudioEngine : IDisposable
         if (Interlocked.CompareExchange(ref _micRecoveryActive, 1, 0) != 0)
             return;
 
+        long capturedEpoch;
+        lock (_micLock)
+        {
+            if (!_micDesiredRunning || _disposed)
+            {
+                Volatile.Write(ref _micRecoveryActive, 0);
+                return;
+            }
+            capturedEpoch = _micDesiredEpoch;
+        }
+
         _ = Task.Run(async () =>
         {
             try
             {
-                // Exponential backoff loop (1s -> 2s -> 4s -> 8s = 15s window) that survives failed restart attempts!
                 int[] delays = immediateRestart ? [350, 1200, 2500, 5000] : [1000, 2000, 4000, 8000];
                 foreach (int delayMs in delays)
                 {
@@ -741,8 +833,8 @@ public sealed class WasapiAudioEngine : IDisposable
                     if (!_micDesiredRunning || _disposed) return;
                     if (!immediateRestart && IsMicrophoneRunning) return;
 
-                    StartMicrophone(forceRestart: true);
-                    if (IsMicrophoneRunning) return;
+                    if (TryStartMicrophoneFromRecovery(capturedEpoch)) return;
+                    if (!_micDesiredRunning || _disposed || Volatile.Read(ref _micDesiredEpoch) != capturedEpoch) return;
                     immediateRestart = false;
                 }
             }
@@ -775,6 +867,17 @@ public sealed class WasapiAudioEngine : IDisposable
         if (Interlocked.CompareExchange(ref _sysRecoveryActive, 1, 0) != 0)
             return;
 
+        long capturedEpoch;
+        lock (_sysLock)
+        {
+            if (!_sysDesiredRunning || _disposed)
+            {
+                Volatile.Write(ref _sysRecoveryActive, 0);
+                return;
+            }
+            capturedEpoch = _sysDesiredEpoch;
+        }
+
         _ = Task.Run(async () =>
         {
             try
@@ -786,13 +889,8 @@ public sealed class WasapiAudioEngine : IDisposable
                     if (!_sysDesiredRunning || _disposed) return;
                     if (!immediateRestart && IsSystemAudioRunning) return;
 
-                    lock (_sysLock)
-                    {
-                        if (!_sysDesiredRunning || _disposed) return;
-                        StopSystemAudioInternal();
-                    }
-                    StartSystemAudio();
-                    if (IsSystemAudioRunning) return;
+                    if (StartSystemAudioCore(isRecovery: true, expectedEpoch: capturedEpoch)) return;
+                    if (!_sysDesiredRunning || _disposed || Volatile.Read(ref _sysDesiredEpoch) != capturedEpoch) return;
                     immediateRestart = false;
                 }
             }
@@ -808,6 +906,14 @@ public sealed class WasapiAudioEngine : IDisposable
         byte[] buffer, int bytesRecorded, WaveFormat fmt, bool applyNoiseGate,
         ref double resamplePos, ref float prevSample)
     {
+        float[] scratch = Array.Empty<float>();
+        return ResampleToPcm24kMono(buffer, bytesRecorded, fmt, applyNoiseGate, ref resamplePos, ref prevSample, ref scratch);
+    }
+
+    internal static (byte[] Pcm16Bytes, double Rms) ResampleToPcm24kMono(
+        byte[] buffer, int bytesRecorded, WaveFormat fmt, bool applyNoiseGate,
+        ref double resamplePos, ref float prevSample, ref float[] monoScratch)
+    {
         int channels = Math.Max(1, fmt.Channels);
         int bytesPerSample = fmt.BitsPerSample / 8;
         int frameBytes = channels * bytesPerSample;
@@ -816,7 +922,9 @@ public sealed class WasapiAudioEngine : IDisposable
         int frameCount = bytesRecorded / frameBytes;
         if (frameCount <= 0) return (Array.Empty<byte>(), 0.0);
 
-        var mono = new float[frameCount];
+        if (monoScratch.Length < frameCount)
+            monoScratch = new float[frameCount];
+        var mono = monoScratch;
         double sumSq = 0;
 
         var format = fmt is WaveFormatExtensible extended ? extended.ToStandardWaveFormat().Encoding : fmt.Encoding;
@@ -845,32 +953,58 @@ public sealed class WasapiAudioEngine : IDisposable
 
         double rms = Math.Sqrt(sumSq / frameCount);
         if (applyNoiseGate && rms < 0.0025)
-            Array.Clear(mono);
+            Array.Clear(mono, 0, frameCount);
+
         double ratio = (double)fmt.SampleRate / TargetSampleRate;
-        var outSamples = new List<short>((int)(frameCount / ratio) + 4);
+        int estOut = Math.Max(1, (int)Math.Ceiling((frameCount - resamplePos) / ratio) + 2);
+        var pcm = new byte[estOut * 2];
+        int outCount = 0;
 
         double pos = resamplePos;
+        bool useBoxcarAntiAlias = ratio >= 1.5; // Anti-aliasing boxcar pre-filter for 48kHz->24kHz / 44.1kHz->24kHz decimation!
+        int boxWidth = useBoxcarAntiAlias ? Math.Max(2, (int)Math.Round(ratio)) : 1;
+
         while (pos < frameCount)
         {
             int idx = (int)Math.Floor(pos);
-            double frac = pos - idx;
-            float s0 = idx <= 0 ? prevSample : mono[idx - 1];
-            float s1 = mono[Math.Min(idx, frameCount - 1)];
-            float interp = (float)(s0 + (s1 - s0) * frac);
-            outSamples.Add((short)Math.Clamp(interp * 32767f, short.MinValue, short.MaxValue));
+            float sampleOut;
+            if (useBoxcarAntiAlias)
+            {
+                int wStart = Math.Clamp(idx, 0, frameCount - 1);
+                int wEnd = Math.Min(frameCount - 1, wStart + boxWidth - 1);
+                float sum = 0f;
+                int cnt = 0;
+                for (int k = wStart; k <= wEnd; k++)
+                {
+                    sum += mono[k];
+                    cnt++;
+                }
+                sampleOut = cnt > 0 ? sum / cnt : mono[wStart];
+            }
+            else
+            {
+                double frac = pos - idx;
+                float s0 = idx <= 0 ? prevSample : mono[idx - 1];
+                float s1 = mono[Math.Min(idx, frameCount - 1)];
+                sampleOut = (float)(s0 + (s1 - s0) * frac);
+            }
+
+            short v = (short)Math.Clamp(sampleOut * 32767f, short.MinValue, short.MaxValue);
+            int dst = outCount * 2;
+            if (dst + 1 < pcm.Length)
+            {
+                pcm[dst] = (byte)(v & 0xFF);
+                pcm[dst + 1] = (byte)((v >> 8) & 0xFF);
+                outCount++;
+            }
             pos += ratio;
         }
 
         resamplePos = pos - frameCount;
         prevSample = mono[frameCount - 1];
 
-        var pcm = new byte[outSamples.Count * 2];
-        for (int i = 0; i < outSamples.Count; i++)
-        {
-            short v = outSamples[i];
-            pcm[i * 2] = (byte)(v & 0xFF);
-            pcm[i * 2 + 1] = (byte)((v >> 8) & 0xFF);
-        }
+        if (outCount * 2 != pcm.Length)
+            Array.Resize(ref pcm, outCount * 2);
         return (pcm, rms);
     }
 

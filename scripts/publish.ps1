@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "2.2.0"
+    [string]$Version = "2.3.0"
 )
 $ErrorActionPreference = "Stop"
 
@@ -16,7 +16,7 @@ New-Item -ItemType Directory -Force -Path $appOut | Out-Null
 $distDocsScript = Join-Path $PSScriptRoot "generate_dist_docs.py"
 if (Test-Path $distDocsScript) {
     $py = Get-Command python -ErrorAction SilentlyContinue
-    if ($py) { & python $distDocsScript }
+    if ($py) { & python $distDocsScript --version $Version }
 }
 
 Write-Host "=== Publishing Self-Contained win-x64 Release (CBDesktopAgent.exe v$Version) ===" -ForegroundColor Cyan
@@ -59,3 +59,19 @@ if ($iscc) {
 } else {
     Write-Warning "Inno Setup (ISCC.exe) not found; skipped CBDesktopAgent_Setup.exe compilation."
 }
+
+# Generate SHA256SUMS.txt for reproducible integrity verification
+$shaLines = @()
+$setupPath = Join-Path $distRoot "CBDesktopAgent_Setup.exe"
+if (Test-Path $setupPath) {
+    $h = (Get-FileHash -Path $setupPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $shaLines += "$h  CBDesktopAgent_Setup.exe"
+}
+if (Test-Path $exePath) {
+    $h = (Get-FileHash -Path $exePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $shaLines += "$h  App/CBDesktopAgent.exe"
+}
+$shaPath = Join-Path $distRoot "SHA256SUMS.txt"
+Set-Content -Path $shaPath -Value ($shaLines -join "`r`n") -Encoding UTF8
+Write-Host "SHA-256 manifest written: $shaPath" -ForegroundColor Green
+Get-Content $shaPath

@@ -16,9 +16,21 @@ namespace CBDesktopAgent.App.Views;
 /// </summary>
 public sealed class ClickRippleWindow : Window
 {
+    private static readonly SolidColorBrush LeftStrokeBrush = CreateFrozenBrush(Color.FromRgb(0, 212, 255));
+    private static readonly SolidColorBrush LeftFillBrush = CreateFrozenBrush(Color.FromArgb(44, 0, 212, 255));
+    private static readonly SolidColorBrush RightStrokeBrush = CreateFrozenBrush(Color.FromRgb(245, 158, 11));
+    private static readonly SolidColorBrush RightFillBrush = CreateFrozenBrush(Color.FromArgb(44, 245, 158, 11));
+
+    private static SolidColorBrush CreateFrozenBrush(Color c)
+    {
+        var b = new SolidColorBrush(c);
+        b.Freeze();
+        return b;
+    }
+
     private readonly Ellipse _ring;
     private readonly ScaleTransform _scale;
-    private readonly SolidColorBrush _strokeBrush;
+    private int _pulseSeq;
 
     public ClickRippleWindow()
     {
@@ -33,16 +45,15 @@ public sealed class ClickRippleWindow : Window
         IsHitTestVisible = false;
         Focusable = false;
 
-        _strokeBrush = new SolidColorBrush(Color.FromRgb(0, 212, 255));
         _scale = new ScaleTransform(0.35, 0.35);
 
         _ring = new Ellipse
         {
             Width = 38,
             Height = 38,
-            Stroke = _strokeBrush,
+            Stroke = LeftStrokeBrush,
             StrokeThickness = 2.6,
-            Fill = new SolidColorBrush(Color.FromArgb(40, 0, 212, 255)),
+            Fill = LeftFillBrush,
             RenderTransformOrigin = new System.Windows.Point(0.5, 0.5),
             RenderTransform = _scale
         };
@@ -64,21 +75,29 @@ public sealed class ClickRippleWindow : Window
     {
         try
         {
+            int seq = ++_pulseSeq;
             var hwnd = new WindowInteropHelper(this).EnsureHandle();
-            SetWindowPos(hwnd, HWND_TOPMOST, physicalX, physicalY, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+            _ring.Stroke = isRightClick ? RightStrokeBrush : LeftStrokeBrush;
+            _ring.Fill = isRightClick ? RightFillBrush : LeftFillBrush;
 
-            var color = isRightClick ? Color.FromRgb(245, 158, 11) : Color.FromRgb(0, 212, 255);
-            _strokeBrush.Color = color;
-            _ring.Fill = new SolidColorBrush(Color.FromArgb(44, color.R, color.G, color.B));
+            int halfW = 24, halfH = 24;
+            if (GetWindowRect(hwnd, out var rect) && rect.Right > rect.Left && rect.Bottom > rect.Top)
+            {
+                halfW = (rect.Right - rect.Left) / 2;
+                halfH = (rect.Bottom - rect.Top) / 2;
+            }
 
             if (!IsVisible) Show();
-            if (GetWindowRect(hwnd, out var rect))
-                SetWindowPos(hwnd, HWND_TOPMOST, physicalX - (rect.Right - rect.Left) / 2,
-                    physicalY - (rect.Bottom - rect.Top) / 2, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            SetWindowPos(hwnd, HWND_TOPMOST, physicalX - halfW, physicalY - halfH, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
 
             var dur = TimeSpan.FromMilliseconds(240);
             var scaleAnim = new DoubleAnimation(0.32, 1.18, dur) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } };
             var fadeAnim = new DoubleAnimation(0.95, 0.0, dur) { EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseIn } };
+            fadeAnim.Completed += (_, _) =>
+            {
+                if (_pulseSeq == seq && IsVisible)
+                    Hide();
+            };
 
             _scale.BeginAnimation(ScaleTransform.ScaleXProperty, scaleAnim);
             _scale.BeginAnimation(ScaleTransform.ScaleYProperty, scaleAnim);

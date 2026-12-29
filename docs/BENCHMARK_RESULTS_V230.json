@@ -1,0 +1,100 @@
+{
+  "version": "2.3.0",
+  "measuredAtUtc": "2026-12-29T21:31:16.4977957+00:00",
+  "os": "Microsoft Windows NT 10.0.26200.0",
+  "processorCount": 12,
+  "workingSetMb": 222.7,
+  "privateMemoryMb": 123.6,
+  "benchmarkCpuMs": 5343.8,
+  "uiaControlsFound": 0,
+  "uiaThreadsCreatedDuringBench": 0,
+  "gdiHandlesBeforeStress": 3,
+  "gdiHandlesAfterStress": 3,
+  "gdiDelta": 0,
+  "userHandlesBeforeStress": 17,
+  "userHandlesAfterStress": 17,
+  "userDelta": 0,
+  "wgcSupported": true,
+  "metrics": [
+    {
+      "MetricName": "adaptive_probe_6_9kb",
+      "SampleCount": 30,
+      "MeanMs": 33.3,
+      "MedianMs": 33.3,
+      "P95Ms": 34.8,
+      "P99Ms": 35.2,
+      "MinMs": 30.2,
+      "MaxMs": 35.2
+    },
+    {
+      "MetricName": "local_fast_path_match",
+      "SampleCount": 500,
+      "MeanMs": 0,
+      "MedianMs": 0,
+      "P95Ms": 0,
+      "P99Ms": 0,
+      "MinMs": 0,
+      "MaxMs": 0.1
+    },
+    {
+      "MetricName": "reflex_diff_1280x720",
+      "SampleCount": 40,
+      "MeanMs": 0.2,
+      "MedianMs": 0.1,
+      "P95Ms": 0.2,
+      "P99Ms": 3.4,
+      "MinMs": 0.1,
+      "MaxMs": 3.4
+    },
+    {
+      "MetricName": "screen_capture_no_ocr",
+      "SampleCount": 15,
+      "MeanMs": 49.8,
+      "MedianMs": 49,
+      "P95Ms": 57,
+      "P99Ms": 57,
+      "MinMs": 44,
+      "MaxMs": 57
+    },
+    {
+      "MetricName": "screen_capture_with_ocr",
+      "SampleCount": 10,
+      "MeanMs": 209.5,
+      "MedianMs": 209.5,
+      "P95Ms": 241,
+      "P99Ms": 241,
+      "MinMs": 194,
+      "MaxMs": 241
+    },
+    {
+      "MetricName": "sqlite_fts5_search",
+      "SampleCount": 25,
+      "MeanMs": 0.2,
+      "MedianMs": 0.2,
+      "P95Ms": 0.4,
+      "P99Ms": 0.4,
+      "MinMs": 0.2,
+      "MaxMs": 0.4
+    },
+    {
+      "MetricName": "uia_foreground_inspect",
+      "SampleCount": 15,
+      "MeanMs": 13.9,
+      "MedianMs": 13.8,
+      "P95Ms": 15.3,
+      "P99Ms": 15.3,
+      "MinMs": 12.8,
+      "MaxMs": 15.3
+    },
+    {
+      "MetricName": "user_takeover_abort_ms",
+      "SampleCount": 1,
+      "MeanMs": 0,
+      "MedianMs": 0,
+      "P95Ms": 0,
+      "P99Ms": 0,
+      "MinMs": 0,
+      "MaxMs": 0
+    }
+  ]
+}

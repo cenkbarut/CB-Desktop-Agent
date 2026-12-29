@@ -63,6 +63,11 @@ public sealed class ResponsesClient
     private readonly DpapiSecretStore _secrets;
     private readonly CostBudgetTracker _budget;
 
+    // Adaptive SSE Idle Watchdog: prevents indefinite hangs on half-open TCP sockets while allowing
+    // valid deep reasoning turns (medium/high) enough headroom before the first output delta arrives.
+    internal static int SseIdleTimeoutMs { get; set; } = 25_000;
+    private const int StaticToolSchemaMaxActions = 16;
+
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
         PropertyNameCaseInsensitive = true,
@@ -209,6 +214,10 @@ public sealed class ResponsesClient
 
         var inputArr = new JsonArray();
 
+        string? cachedScreenshotDataUrl = null;
+        string GetScreenshotDataUrl()
+            => cachedScreenshotDataUrl ??= $"data:image/jpeg;base64,{Convert.ToBase64String(screenshot!.JpegBytes)}";
+
         // CRITICAL: When chaining previous_response_id after function_call(s), MUST supply function_call_output for every call_id!
         if (!string.IsNullOrWhiteSpace(previousResponseId) && priorToolOutputs != null && priorToolOutputs.Count > 0)
         {
@@ -222,7 +231,7 @@ public sealed class ResponsesClient
                     {
                         ["type"] = "computer_call_output", ["call_id"] = to.CallId,
                         ["output"] = new JsonObject { ["type"] = "computer_screenshot",
-                            ["image_url"] = $"data:image/jpeg;base64,{Convert.ToBase64String(screenshot.JpegBytes)}" }
+                            ["image_url"] = GetScreenshotDataUrl() }
                     });
                 }
                 else inputArr.Add(new JsonObject
@@ -246,7 +255,7 @@ public sealed class ResponsesClient
             {
                 ["type"] = "input_image",
                 ["detail"] = detail,
-                ["image_url"] = $"data:image/jpeg;base64,{Convert.ToBase64String(screenshot.JpegBytes)}"
+                ["image_url"] = GetScreenshotDataUrl()
             });
         }
 
@@ -337,9 +346,24 @@ public sealed class ResponsesClient
                 await using var stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
                 using var reader = new StreamReader(stream, Encoding.UTF8);
 
+                // Adaptive per-line SSE idle watchdog:
+                // - Before first output delta on medium/high reasoning turns, allow extended headroom (45s unless lowered for tests)
+                //   so valid deep reasoning is never prematurely cut.
+                // - Once tokens/items flow (or on low effort), enforce crisp SseIdleTimeoutMs (25s default) per SSE line!
+                bool hasReceivedMeaningfulOutput = false;
+                int baseIdleMs = Math.Clamp(SseIdleTimeoutMs, 50, 120_000);
+                int preOutputIdleMs = (baseIdleMs >= 5_000 && !string.Equals(effort, "low", StringComparison.OrdinalIgnoreCase))
+                    ? Math.Max(baseIdleMs, 45_000)
+                    : baseIdleMs;
+
                 string? line;
-                while ((line = await reader.ReadLineAsync(ct).ConfigureAwait(false)) != null)
+                while (true)
                 {
+                    using var lineWatchdog = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    lineWatchdog.CancelAfter(hasReceivedMeaningfulOutput ? baseIdleMs : preOutputIdleMs);
+                    line = await reader.ReadLineAsync(lineWatchdog.Token).ConfigureAwait(false);
+                    if (line == null) break;
+
                     if (!line.StartsWith("data:", StringComparison.Ordinal))
                         continue;
 
@@ -355,6 +379,7 @@ public sealed class ResponsesClient
 
                     if (evtType == "response.output_text.delta")
                     {
+                        hasReceivedMeaningfulOutput = true;
                         var delta = evt["delta"]?.GetValue<string>();
                         if (!string.IsNullOrEmpty(delta))
                         {
@@ -365,6 +390,7 @@ public sealed class ResponsesClient
                     }
                     else if (evtType == "response.output_item.done")
                     {
+                        hasReceivedMeaningfulOutput = true;
                         var item = evt["item"];
                         if (item?["call_id"]?.GetValue<string>() is string id) items[id] = item;
                     }
@@ -423,11 +449,13 @@ public sealed class ResponsesClient
                                 "max_output_tokens" => "msg_response_token_limit",
                                 _ => "msg_response_interrupted"
                             };
+                            bool recoverableIncomplete = !string.Equals(reason, "content_filter", StringComparison.OrdinalIgnoreCase);
                             return new ResponsesTurnResult
                             {
                                 Success = false,
                                 TotalLatencyMs = sw.ElapsedMilliseconds,
                                 Usage = usageRecord,
+                                TransportInterrupted = recoverableIncomplete,
                                 ErrorMessage = Localization.LocalizationService.GetForLanguage(responseLanguage ?? _settings.UiLanguage, key)
                             };
                         }
@@ -1016,8 +1044,14 @@ public sealed class ResponsesClient
         "wait" or "wait_for_screen_change" or "watch_and_click_change" or "volume_up" or "volume_down" or "volume_mute" or "close_window" or "maximize_window" => true,
         _ => false
     };
+    internal static string BuildToolsSchemaJsonForTest(ScreenSnapshot? screenshot, bool includeNativeComputerTool, int maxActionsPerTurn = 6)
+        => BuildToolsSchema(screenshot, includeNativeComputerTool, maxActionsPerTurn).ToJsonString();
+
     private static JsonArray BuildToolsSchema(ScreenSnapshot? screenshot, bool includeNativeComputerTool, int maxActionsPerTurn = 6)
     {
+        // Keep tool schema strictly static (constant maxItems=16) regardless of normal vs turbo maxActionsPerTurn
+        // so switching gears NEVER invalidates OpenAI's prompt cache prefix! Runtime maxActionsPerTurn is still enforced in C#.
+        _ = maxActionsPerTurn;
         var tools = new JsonArray();
 
         if (includeNativeComputerTool && screenshot != null)
@@ -1036,7 +1070,7 @@ public sealed class ResponsesClient
             ["type"] = "function",
             ["name"] = "execute_desktop_actions",
             ["strict"] = false,
-            ["description"] = $"Execute 1-{maxActionsPerTurn} actions on a stable target. Omit unused fields. Provide target_name for UIA, keys for hotkey, app_or_path for launch/file ops, delta_y for volume percent or wheel magnitude. For multi-item tasks, pass a brief progress_note summarizing findings/progress so memory persists across turns.",
+            ["description"] = "Execute 1-16 actions on a stable target (follow turn budget instructions). Omit unused fields. Provide target_name for UIA, keys for hotkey, app_or_path for launch/file ops, delta_y for volume percent or wheel magnitude. For multi-item tasks, pass a brief progress_note summarizing findings/progress so memory persists across turns.",
             ["parameters"] = new JsonObject
             {
                 ["type"] = "object",
@@ -1045,7 +1079,7 @@ public sealed class ResponsesClient
                     ["progress_note"] = new JsonObject { ["type"] = "string", ["description"] = "Optional concise working-memory note of verified facts read so far, completed items, and next sub-steps (preserved across compaction)." },
                     ["actions"] = new JsonObject
                     {
-                        ["type"] = "array", ["minItems"] = 1, ["maxItems"] = maxActionsPerTurn,
+                        ["type"] = "array", ["minItems"] = 1, ["maxItems"] = StaticToolSchemaMaxActions,
                         ["items"] = new JsonObject
                         {
                             ["type"] = "object", ["additionalProperties"] = false,

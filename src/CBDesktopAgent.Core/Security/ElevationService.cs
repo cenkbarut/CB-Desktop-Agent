@@ -95,7 +95,8 @@ public sealed class ElevationService
                 int elevation = 0;
                 if (GetTokenInformation(hToken, TokenElevation, ref elevation, sizeof(int), out _))
                     return elevation != 0 && !SelfSecurityInfo.Value.IsElevated;
-                return false;
+                // Fail-closed when integrity/elevation metadata cannot be verified from a non-elevated process
+                return !SelfSecurityInfo.Value.IsElevated;
             }
             finally
             {
@@ -120,6 +121,38 @@ public sealed class ElevationService
         return false;
     }
 
+    private static readonly System.Text.RegularExpressions.Regex SafeLangFlagPattern = new(
+        @"^--lang=[a-z]{2}(?:-[a-z]{2})?$",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant | System.Text.RegularExpressions.RegexOptions.Compiled,
+        TimeSpan.FromMilliseconds(150));
+
+    internal static bool TrySanitizeElevationExtraArgs(string? extraArgs, out string sanitized)
+    {
+        sanitized = string.Empty;
+        if (string.IsNullOrWhiteSpace(extraArgs))
+            return true;
+
+        var tokens = extraArgs.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (tokens.Length > 4)
+            return false;
+
+        var allowed = new List<string>(tokens.Length);
+        foreach (var tok in tokens)
+        {
+            if (tok is "--minimized" or "--tray" or "--elevated-session" or "--standard-session" or "--compact" ||
+                SafeLangFlagPattern.IsMatch(tok))
+            {
+                allowed.Add(tok);
+            }
+            else
+            {
+                return false;
+            }
+        }
+        sanitized = string.Join(" ", allowed);
+        return true;
+    }
+
     /// <summary>
     /// Requests standard Windows UAC elevation by launching a new elevated instance via ShellExecute 'runas'.
     /// Returns true if the user accepted UAC and the new instance started.
@@ -133,14 +166,9 @@ public sealed class ElevationService
         if (string.IsNullOrEmpty(exePath) || !File.Exists(exePath))
             return false;
 
-        string safeExtra = string.Empty;
-        if (!string.IsNullOrWhiteSpace(extraArgs))
-        {
-            var trimmed = extraArgs.Trim();
-            if (trimmed.IndexOfAny(['\r', '\n', '"', '&', '|', ';', '<', '>']) >= 0)
-                return false;
-            safeExtra = " " + trimmed;
-        }
+        if (!TrySanitizeElevationExtraArgs(extraArgs, out var sanitizedExtra))
+            return false;
+        string safeExtra = sanitizedExtra.Length > 0 ? " " + sanitizedExtra : string.Empty;
 
         try
         {
@@ -185,8 +213,9 @@ public sealed class ElevationService
         _ = GetWindowThreadProcessId(shellWnd, out uint shellPid);
         if (shellPid == 0) return false;
 
-        // Enable SeIncreaseQuotaPrivilege on current elevated token if present (best-effort)
+        // Enable SeIncreaseQuotaPrivilege and SeImpersonatePrivilege on current elevated token if present (best-effort)
         TryEnablePrivilege("SeIncreaseQuotaPrivilege");
+        TryEnablePrivilege("SeImpersonatePrivilege");
 
         IntPtr hShellProc = OpenProcess(PROCESS_QUERY_INFORMATION, false, shellPid);
         if (hShellProc == IntPtr.Zero)
@@ -197,7 +226,11 @@ public sealed class ElevationService
         IntPtr hPrimaryToken = IntPtr.Zero;
         try
         {
-            if (!OpenProcessToken(hShellProc, TOKEN_DUPLICATE, out hShellToken))
+            if (!OpenProcessToken(hShellProc, TOKEN_DUPLICATE | TOKEN_QUERY, out hShellToken))
+                return false;
+
+            // Verify Explorer shell token is genuinely Medium IL (never accidentally relaunch with High/SYSTEM token!)
+            if (!TryGetTokenIntegrityRid(hShellToken, out uint shellRid) || shellRid != SECURITY_MANDATORY_MEDIUM_RID)
                 return false;
 
             if (!DuplicateTokenEx(

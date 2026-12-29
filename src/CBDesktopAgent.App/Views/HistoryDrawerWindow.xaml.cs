@@ -38,6 +38,13 @@ public partial class HistoryDrawerWindow : Window
         BtnRefreshHistory.Content = _loc["btn_refresh"];
     }
 
-    private void LoadData() => LstHistory.ItemsSource = _memory.GetRecentTasks(60);
+    private void LoadData()
+    {
+        _ = Task.Run(() => _memory.GetRecentTasks(60)).ContinueWith(t =>
+        {
+            if (t.IsCompletedSuccessfully && !Dispatcher.HasShutdownStarted)
+                Dispatcher.BeginInvoke(() => { if (IsLoaded || IsVisible) LstHistory.ItemsSource = t.Result; });
+        }, TaskScheduler.Default);
+    }
     private void BtnRefresh_Click(object sender, RoutedEventArgs e) => LoadData();
 }

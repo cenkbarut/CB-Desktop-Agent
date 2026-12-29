@@ -1,13 +1,22 @@
+import argparse
+import datetime
 import os
 
-dist_dir = os.path.join("dist", "CB Desktop Agent v2.2.0")
+parser = argparse.ArgumentParser(description="Generate CB Desktop Agent localized distribution documentation.")
+parser.add_argument("--version", default="2.3.0", help="Target release version (e.g. 2.3.0)")
+args = parser.parse_args()
+VERSION = args.version
+BUILD_DATE = datetime.date.today().isoformat()
+BUILD_NUMBER = f"{VERSION}.{BUILD_DATE.replace('-', '')}"
+
+dist_dir = os.path.join("dist", f"CB Desktop Agent v{VERSION}")
 os.makedirs(dist_dir, exist_ok=True)
 
 files = {
-    "VERSION.txt": """CB Desktop Agent
-Version: 2.2.0
-Build Number: 2.2.0.20261229
-Build Date: 2026-12-29
+    "VERSION.txt": f"""CB Desktop Agent
+Version: {VERSION}
+Build Number: {BUILD_NUMBER}
+Build Date: {BUILD_DATE}
 Target Platform: Windows 10 (19041+) & Windows 11 x64
 Runtime: .NET 10.0 (Self-Contained win-x64)
 Developer: Cenk Barut
@@ -15,6 +24,14 @@ Developer: Cenk Barut
 
     "CHANGELOG.txt": """CB Desktop Agent — Changelog
 Developed by Cenk Barut
+
+[v2.3.0] — 2026-12-30
+ACCU Gerçek Zamanlı Motor, Genel Amaçlı Adaptif Asenkron Ön-Düşünme, Sıfır-Donma Çekirdeği, Zero-Trust Güvenlik ve Donanım Ekran Yakalama (Faz 1–6):
+- ACCU 4-Katmanlı Adaptif Motor & Genel Amaçlı Asenkron Ön-Düşünme: AdaptivePreThinkPolicy 7 faktörlü fayda modeliyle (kalan süre, bağımlılık, ekran kararlılığı, bayat iptal israf freni >%35, maliyet/kazanç, güvenlik/yan etki ve geçmiş başarı) yalnızca oyunlarda değil tarayıcı, belge, tablo, dosya ve masaüstü iş akışlarında da güvenli asenkron ön-planlamayı dinamik etkinleştirir; 6 noktalı bayat-plan koruyucusu (TaskId, ExecutionEpoch, ScreenEpoch, pencere, takeover, steering), tek-yazıcı fiziksel giriş sahipliği (_desktopActionGate), <50 ms Dinamik Yeniden Planlama (ScreenStateBus) ve ExpectedEffect koşullu adım doğrulamasıyla doğrulanmamış hiçbir aksiyon uygulanmaz.
+- Sıfır-Donma Çekirdeği & Zero-Trust Güvenlik (P0): UiAutomationEngine kalıcı 3-işçili sınırlı MTA havuzu + taşma/açlık fail-fast (<1 ms) + 12/12 metotta sınırlı 15 sn HWND bekleme koruması ve UI iş parçacığı için TryFocusFastNoBlock; ResponsesClient adaptif 25 sn/45 sn SSE satır izleyici + byte-özdeş statik araç şeması (canlı OpenAI normal<->turbo geçişinde %99,96 prompt cache koruması); DecisionsClient tek paylaşımlı 2500 ms bütçe; TranscribeClient 400/404 oturum önbelleği + Retry-After + gizli bilgi maskeleme; IDE terminali yıkıcı komut onayı, genişletilmiş LOLBin ve uzantısız hassas dosya (.ssh/id_rsa vb.) engeli, .gemini/.claude/.cursor/.vscode/.pypirc/ConsoleHost_history blokajı, OpenAiBaseUrl api.openai.com izin listesi, MemoryStore UNTRUSTED_STORED_MEMORY prompt-injection yalıtımı, ElevationService Medium-IL & SeImpersonatePrivilege sertleştirmesi.
+- ScreenStateBus, LockBits Doğrudan OCR, WGC 3. Katman & Sıfır Handle Sızıntısı (P1): Kilitsiz ScreenStateBus (boşta 2 Hz / aktif ~12 Hz / yüksek ~26 Hz, 6,9 KB HALFTONE prob ortalama 33,3 ms); PNG gidiş-dönüşsüz LockBits -> SoftwareBitmap doğrudan OCR (208 ms -> 149,5 ms, -%28); 3. katman WinRT Windows.Graphics.Capture (WgcFrameCapture, 350 ms zaman aşımı, WARP yedeği); 120 döngülük yoğun yakalama/OCR stres testinde gdiDelta=0, userDelta=0, uiaThreadsCreated=0; wait/wait_for_screen_change/ani modal izlemede 0 tam JPEG kodlaması; 5 MB/2 arşiv diagnostics.log döndürme; SQLite synchronous=NORMAL + indeks + 90 gün/500 satır saklama; 0 ms / $0 Çıktı Kalite Kapısı (EvaluateFinalOutputQuality) ve piksel-bağımsız semantik app_skill hafızası.
+- Ses, Çift-VAD Kilidi Düzeltmesi & RealtimeClient Dayanıklılığı (P1.5): WasapiAudioEngine'de kilit içi atomik _micDesiredRunning/_micDesiredEpoch (100 döngülük Stop<->Kurtarma gizlilik yarışında 0 sızıntı), tüm olay çağrıları kilit dışında, 48->24 kHz boxcar anti-aliasing yeniden örnekleyici, Realtime sessizlik kuyruğu 600 ms (>500 ms server_vad tavanı — Çift-VAD kilidi giderildi), AdaptiveVoiceDetector yankı eşiği 0.48, RealtimeClient güvenli çift-Dispose + 2 MB çerçeve tavanı + 15 sn keep-alive.
+- Bağımsız Doğrulama: 443/443 otomatik birim + yerel Windows entegrasyon + stres testi (0 hata, 0 uyarı) ve canlı OpenAI API A/B doğrulaması (18 Luna + 1 Transcribe çağrısı, toplam $0,004113, %89,06 genel önbellek isabeti, %99,96 normal<->turbo önbellek koruması, canlı genel amaçlı asenkron ön-düşünme tüketimi ve Red-Team prompt injection reddi).
 
 [v2.2.0] — 2026-12-29
 Sistem Sertleştirme, Handle Tabanlı NTFS Güvenliği, Adaptif 64×36 HALFTONE Ekran Probu, UIA/Refleks Optimizasyonu ve 350 Anahtarlı 12-Dil Tam Eşitlik:
@@ -196,7 +213,7 @@ Bilinen Sınırlamalar / Known Limitations:
 - Kod imzalama sertifikası bulunmadığından Windows SmartScreen ilk çalıştırmada uyarı gösterebilir.
 """,
 
-    "KURULUM_VE_KULLANIM.txt": """CB Desktop Agent v1.0 — Kurulum ve Kullanım Kılavuzu
+    "KURULUM_VE_KULLANIM.txt": f"""CB Desktop Agent v{VERSION} — Kurulum ve Kullanım Kılavuzu
 Geliştirici: Cenk Barut
 
 1. KURULUM
@@ -237,7 +254,7 @@ Geliştirici: Cenk Barut
 - Kaldırma sonunda kişisel ayarlarınızı, şifreli API anahtarınızı ve yerel hafızanızı koruma veya tamamen silme seçeneği sunulur.
 """,
 
-    "INSTALL_AND_USAGE.txt": """CB Desktop Agent v1.0 — Installation & Usage Guide
+    "INSTALL_AND_USAGE.txt": f"""CB Desktop Agent v{VERSION} — Installation & Usage Guide
 Developed by Cenk Barut
 
 1. INSTALLATION
@@ -278,10 +295,10 @@ Developed by Cenk Barut
 - During uninstall you are asked whether to keep or permanently delete your settings, DPAPI key, and local memory.
 """,
 
-    "OZELLIKLER.txt": """CB Desktop Agent v1.0 — Doğrulanmış Özellikler
+    "OZELLIKLER.txt": f"""CB Desktop Agent v{VERSION} — Doğrulanmış Özellikler
 Geliştirici: Cenk Barut
 
-Bu belgede yalnızca v1.0 sürümünde kodlanmış ve doğrulanmış özellikler yer almaktadır.
+Bu belgede yalnızca v{VERSION} sürümünde kodlanmış ve doğrulanmış özellikler yer almaktadır.
 
 1. AKILLI MODEL YÖNLENDİRME VE OPENAI KADROSU
 - GPT-Realtime-2.1 Mini: Sürekli WebSocket bağlantısı, yalnızca yazılı çıkış (output_modalities: ["text"]), TTS/ses sentezi tamamen kapalı.
@@ -314,10 +331,10 @@ Bu belgede yalnızca v1.0 sürümünde kodlanmış ve doğrulanmış özellikler
 - Minimalist yüzen overlay, 9 adımlı BYOK kurulumu, 12 sekmeli ayarlar ve sistem tepsisi.
 """,
 
-    "FEATURES.txt": """CB Desktop Agent v1.0 — Implemented & Verified Features
+    "FEATURES.txt": f"""CB Desktop Agent v{VERSION} — Implemented & Verified Features
 Developed by Cenk Barut
 
-Only features implemented and verified in v1.0 are listed below.
+Only features implemented and verified in v{VERSION} are listed below.
 
 1. ADAPTIVE MODEL ROUTING & OPENAI CADRE
 - GPT-Realtime-2.1 Mini: Persistent WebSocket voice input with text-only output (NO TTS / NO AI voice synthesis).
@@ -350,7 +367,7 @@ Only features implemented and verified in v1.0 are listed below.
 - Minimalist floating overlay, 9-step BYOK setup wizard, 12-tab Settings window, and System Tray integration.
 """,
 
-    "SISTEM_GEREKSINIMLERI.txt": """CB Desktop Agent v1.0 — Sistem Gereksinimleri
+    "SISTEM_GEREKSINIMLERI.txt": f"""CB Desktop Agent v{VERSION} — Sistem Gereksinimleri
 Geliştirici: Cenk Barut
 
 İŞLETİM SİSTEMİ
@@ -380,7 +397,7 @@ Not: Bu derleme Huawei MateBook D16 üzerinde değil, aşağıdaki canlı Window
 - Yerel Hızlı Yol komut eşleşmesi (n=50): < 0.1 ms.
 """,
 
-    "SYSTEM_REQUIREMENTS.txt": """CB Desktop Agent v1.0 — System Requirements
+    "SYSTEM_REQUIREMENTS.txt": f"""CB Desktop Agent v{VERSION} — System Requirements
 Developed by Cenk Barut
 
 OPERATING SYSTEM
@@ -410,7 +427,7 @@ Note: Measurements below were recorded on live Windows 11 x64 (not physically te
 - Local Fast-Path command match (n=50): < 0.1 ms.
 """,
 
-    "MALIYET_VE_API.txt": """CB Desktop Agent v1.0 — Maliyet ve OpenAI API Kullanımı
+    "MALIYET_VE_API.txt": f"""CB Desktop Agent v{VERSION} — Maliyet ve OpenAI API Kullanımı
 Geliştirici: Cenk Barut
 
 1. KENDİ API ANAHTARINIZ (BYOK)
@@ -440,7 +457,7 @@ Geliştirici: Cenk Barut
 - Uygulama içi maliyet takibi yerel tahmindir; OpenAI hesabınız üzerindeki kesin sunucu tarafı fatura limiti değildir. Kesin harcama üst sınırı için OpenAI Platform Billing ayarlarınızdan da aylık limit tanımlamanız önerilir.
 """,
 
-    "COST_AND_API.txt": """CB Desktop Agent v1.0 — API Cost & Budgeting
+    "COST_AND_API.txt": f"""CB Desktop Agent v{VERSION} — API Cost & Budgeting
 Developed by Cenk Barut
 
 1. BRING YOUR OWN KEY (BYOK)
@@ -470,7 +487,7 @@ Developed by Cenk Barut
 - In-app cost tracking is a local estimate and is NOT an authoritative server-side OpenAI account cap. Configure a hard spend cap in your OpenAI Platform billing dashboard as well.
 """,
 
-    "GIZLILIK_VE_GUVENLIK.txt": """CB Desktop Agent v1.0 — Gizlilik ve Güvenlik
+    "GIZLILIK_VE_GUVENLIK.txt": f"""CB Desktop Agent v{VERSION} — Gizlilik ve Güvenlik
 Geliştirici: Cenk Barut
 
 1. API ANAHTARI GÜVENLİĞİ
@@ -494,7 +511,7 @@ Geliştirici: Cenk Barut
 - Kaldırma sırasında tüm yerel verileri silme seçeneği sunulur.
 """,
 
-    "PRIVACY_AND_SECURITY.txt": """CB Desktop Agent v1.0 — Privacy & Security
+    "PRIVACY_AND_SECURITY.txt": f"""CB Desktop Agent v{VERSION} — Privacy & Security
 Developed by Cenk Barut
 
 1. API KEY PROTECTION
@@ -518,14 +535,14 @@ Developed by Cenk Barut
 - Uninstalling provides an explicit option to keep or wipe all local settings, memory, and encrypted API key.
 """,
 
-    "BILINEN_SINIRLAMALAR.txt": """CB Desktop Agent v1.0 — Bilinen Sınırlamalar
+    "BILINEN_SINIRLAMALAR.txt": f"""CB Desktop Agent v{VERSION} — Bilinen Sınırlamalar
 Geliştirici: Cenk Barut
 
-Aşağıdaki sınırlar ve doğrulanmamış alanlar şeffaflık gereği açıkça belirtilmiştir:
+Aşağıdaki sınırlar ve doğrulanmamış donanım senaryoları şeffaflık gereği açıkça belirtilmiştir:
 
-1. CANLI ÜCRETLİ OPENAI API TESTİ
-- Bu dağıtım derlemesinde geliştiriciye ait ücretli OpenAI API anahtarı bulunmadığından; canlı OpenAI bulut yanıt gecikmesi (Realtime/Decisions/Luna/Terra inference), canlı uçtan uca tarayıcı görev başarı oranı ve gerçek aylık OpenAI fatura tutarı bu ortamda çalıştırılarak ölçülmemiştir.
-- Tüm istemci protokolleri (Realtime GA WebSocket, /v1/decisions, /v1/responses SSE streaming, prompt caching, fallback ve hata yönetimi) resmi 2026 OpenAI şemalarına göre geliştirilmiştir; gerçek API anahtarınızla ilk kurulum sihirbazında doğrulanır.
+1. CANLI OPENAI API TEST KAPSAMI
+- v{VERSION} sürümünde canlı OpenAI API üzerinde (gpt-6-luna ve gpt-transcribe) 10 senaryoluk A/B ve görülmemiş görev doğrulaması gerçekleştirilmiştir (toplam $0.004113, %89.06 genel önbellek isabeti, normal<->turbo geçişinde %99.96 önbellek koruması, canlı genel amaçlı asenkron ön-düşünme ve Red-Team prompt injection reddi).
+- Gerçek aylık fatura kullanıcının kendi kullanım yoğunluğuna, ekran değişim sıklığına ve seçtiği bütçe tavanlarına göre değişir.
 
 2. İŞLETİM SİSTEMİ VE ÖZEL UYGULAMA SINIRLARI
 - 32-bit Windows ve Windows 10 Build 19041 öncesi sürümler desteklenmez.
@@ -533,23 +550,22 @@ Aşağıdaki sınırlar ve doğrulanmamış alanlar şeffaflık gereği açıkç
 - Yönetici yetkili uygulamalara standart modda UIPI nedeniyle tıklama/yazma yapılamaz; bunun için Ayarlar -> Kontrol & Yönetici sekmesinden Elevated Execution Mode açılmalıdır.
 - Anti-cheat korumalı oyunlar, DRM korumalı içerikler (ör. bazı tam ekran video akışları) ve özel tam ekran DirectX/Vulkan yüzeyleri ekran yakalamayı veya sentetik girdiyi engelleyebilir.
 
-3. DONANIM VE ÇOKLU DİL NOTLARI
-- Referans donanım Huawei MateBook D16 (i5-12450H) yerine canlı Windows 11 x64 (AMD Ryzen 5 5600, 16 GB RAM) üzerinde ölçülmüştür.
-- 12 dilde arayüz lokalizasyonu (Arapça RTL dâhil) eksiksiz anahtar testiyle doğrulanmıştır; ancak tüm 12 dilde canlı ses tanıma doğruluğu ayrı ayrı saha testinden geçirilmemiştir.
+3. DOĞRULANMAMIŞ DONANIM VE SAHA MATRİSİ
+- Yerel performans testleri tek monitörlü canlı Windows 11 x64 ortamında ölçülmüştür; çoklu monitör karma DPI (100%+150%+200%), canlı RDP/UAC Secure Desktop geçişi, fiziksel Bluetooth HFP/A2DP kulaklık ve 12 dilin tamamında ayrı canlı ses tanıma saha testleri ayrı donanım ortamı gerektirdiğinden bu derlemede kapsam dışı bırakılmıştır.
 
 4. KOD İMZALAMA VE BAĞIMLILIK NOTU
-- Derleme kod imzalama sertifikası (Authenticode) içermez; Windows SmartScreen uyarısı çıkabilir.
-- Microsoft.Data.Sqlite 10.0.5'in geçişli bağımlılığı olan SQLitePCLRaw.lib.e_sqlite3 2.1.11 için bilinen GHSA-2m69-gcr7-jv3q uyarısı bulunmaktadır; yalnızca yerel kullanıcı veritabanı kullanıldığından ağ üzerinden istismar yüzeyi yoktur, ancak sonraki sürümde üst SQLitePCLRaw paketi yayınlandığında güncellenmesi önerilir.
+- Derleme kod imzalama sertifikası (Authenticode) içermez; Windows SmartScreen ilk çalıştırmada uyarı gösterebilir.
+- Microsoft.Data.Sqlite 10.0.16 kullanılmaktadır ve SQLite veritabanı yalnızca yerel kullanıcı profili içinde çalışır.
 """,
 
-    "KNOWN_LIMITATIONS.txt": """CB Desktop Agent v1.0 — Known Limitations
+    "KNOWN_LIMITATIONS.txt": f"""CB Desktop Agent v{VERSION} — Known Limitations
 Developed by Cenk Barut
 
-For full transparency, the following limitations and unverified items are documented:
+For full transparency, the following limitations and unverified hardware scenarios are documented:
 
-1. LIVE PAID OPENAI API EXECUTION
-- No paid OpenAI API key was present in the build/test environment. Therefore, live cloud inference latencies (Realtime/Decisions/Luna/Terra), live cloud-driven browser task success rates, and actual monthly OpenAI invoice totals were NOT measured against paid endpoints during this build.
-- All API clients (Realtime GA WebSocket, /v1/decisions, /v1/responses SSE streaming, prompt caching, tool fallback, error recovery) are implemented against verified 2026 OpenAI schemas and validated via the First-Run Setup Wizard once you enter your key.
+1. LIVE OPENAI API VERIFICATION SCOPE
+- v{VERSION} passed live OpenAI API A/B and unseen-task validation on gpt-6-luna and gpt-transcribe ($0.004113 total spend, 89.06% overall prompt cache hit rate, 99.96% cache retention across normal<->turbo gear switches, live general-purpose async pre-think consumption, and Red-Team prompt injection refusal).
+- Actual monthly API cost varies by user workload, screen cadence, and configured daily/monthly budget caps.
 
 2. OS & APPLICATION BOUNDARIES
 - 32-bit Windows and Windows 10 builds older than 19041 are not supported.
@@ -557,13 +573,12 @@ For full transparency, the following limitations and unverified items are docume
 - Controlling elevated/Administrator windows requires enabling session-based Elevated Execution Mode (UIPI boundary).
 - Anti-cheat protected games, DRM-protected video streams, and exclusive fullscreen DirectX/Vulkan apps may block capture or synthetic input.
 
-3. HARDWARE & MULTILINGUAL TESTING SCOPE
-- Local benchmarks were measured on live Windows 11 x64 (AMD Ryzen 5 5600, 16 GB RAM) rather than physical Huawei MateBook D16 hardware.
-- All 12 UI locale files (including Arabic RTL) passed automated key-completeness tests; live voice recognition accuracy across all 12 spoken languages was not field-tested with paid audio calls.
+3. UNVERIFIED HARDWARE & FIELD MATRIX
+- Local benchmarks were measured on a single-monitor live Windows 11 x64 machine; multi-monitor mixed-DPI (100%+150%+200%), live RDP/UAC Secure Desktop transitions, physical Bluetooth HFP/A2DP headsets, and live spoken STT accuracy across all 12 languages were not field-tested on separate physical hardware in this build.
 
-4. CODE SIGNING & DEPENDENCY ADVISORY
+4. CODE SIGNING & DEPENDENCY NOTE
 - Release binaries are unsigned (no Authenticode certificate); Windows SmartScreen may warn on first execution.
-- Microsoft.Data.Sqlite 10.0.5 currently transitively references SQLitePCLRaw.lib.e_sqlite3 2.1.11 (advisory GHSA-2m69-gcr7-jv3q). Because SQLite is strictly local to the user profile with no untrusted external DB loading, exposure is minimal; upgrade once upstream Microsoft.Data.Sqlite ships a patched SQLitePCLRaw bundle.
+- Uses Microsoft.Data.Sqlite 10.0.16 strictly for local user-profile storage with no external untrusted database loading.
 """
 }
 

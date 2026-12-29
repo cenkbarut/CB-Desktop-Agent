@@ -28,10 +28,14 @@ public sealed class RealtimeClient : IDisposable
     private Task? _receiveLoop;
     private Task? _microphoneLoop;
     private Channel<byte[]>? _microphoneQueue;
+    internal const int MaxWebSocketMessageBytes = 2 * 1024 * 1024;
+    internal static bool IsFrameSizeWithinLimit(long totalBytes) => totalBytes >= 0 && totalBytes <= MaxWebSocketMessageBytes;
+
     private readonly SemaphoreSlim _connectionGate = new(1, 1);
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, ClientWebSocket> _toolSessions = new();
     private readonly SemaphoreSlim _sendLock = new(1, 1);
     private volatile bool _connected;
+    private int _disposed;
     private DateTimeOffset _speechStoppedAt = DateTimeOffset.MinValue;
 
     public bool IsConnected => _connected && _ws?.State == WebSocketState.Open;
@@ -57,10 +61,12 @@ public sealed class RealtimeClient : IDisposable
 
     public async Task ConnectAsync(string instructions, CancellationToken ct = default, bool transcriptOnly = false)
     {
-        await _connectionGate.WaitAsync(ct).ConfigureAwait(false);
+        if (Volatile.Read(ref _disposed) != 0) return;
+        try { await _connectionGate.WaitAsync(ct).ConfigureAwait(false); }
+        catch (ObjectDisposedException) { return; }
         try
         {
-            if (IsConnected) return;
+            if (Volatile.Read(ref _disposed) != 0 || IsConnected) return;
 
             var apiKey = _secrets.LoadApiKey();
             if (string.IsNullOrWhiteSpace(apiKey))
@@ -79,6 +85,8 @@ public sealed class RealtimeClient : IDisposable
 
             _ws = new ClientWebSocket();
             _ws.Options.SetRequestHeader("Authorization", $"Bearer {apiKey}");
+            _ws.Options.KeepAliveInterval = TimeSpan.FromSeconds(15);
+            _ws.Options.KeepAliveTimeout = TimeSpan.FromSeconds(15);
 
             try
             {
@@ -109,7 +117,7 @@ public sealed class RealtimeClient : IDisposable
         }
         finally
         {
-            _connectionGate.Release();
+            try { _connectionGate.Release(); } catch (ObjectDisposedException) { }
         }
     }
 
@@ -351,18 +359,20 @@ public sealed class RealtimeClient : IDisposable
 
     private async Task SendJsonAsync(JsonObject obj, CancellationToken ct, ClientWebSocket? expected = null)
     {
+        if (Volatile.Read(ref _disposed) != 0) return;
         var ws = expected ?? _ws;
         if (ws == null || ws.State != WebSocketState.Open) return;
         var bytes = Encoding.UTF8.GetBytes(obj.ToJsonString());
-        await _sendLock.WaitAsync(ct).ConfigureAwait(false);
+        try { await _sendLock.WaitAsync(ct).ConfigureAwait(false); }
+        catch (ObjectDisposedException) { return; }
         try
         {
-            if (ReferenceEquals(ws, _ws) && ws.State == WebSocketState.Open)
+            if (Volatile.Read(ref _disposed) == 0 && ReferenceEquals(ws, _ws) && ws.State == WebSocketState.Open)
                 await ws.SendAsync(bytes, WebSocketMessageType.Text, true, ct).ConfigureAwait(false);
         }
         finally
         {
-            _sendLock.Release();
+            try { _sendLock.Release(); } catch (ObjectDisposedException) { }
         }
     }
 
@@ -381,6 +391,7 @@ public sealed class RealtimeClient : IDisposable
             {
                 using var ms = new MemoryStream();
                 WebSocketReceiveResult result;
+                bool frameExceededLimit = false;
                 do
                 {
                     result = await _ws.ReceiveAsync(buffer, ct).ConfigureAwait(false);
@@ -391,8 +402,23 @@ public sealed class RealtimeClient : IDisposable
                         StatusChanged?.Invoke("Realtime closed");
                         return;
                     }
+                    if (!IsFrameSizeWithinLimit(ms.Length + result.Count))
+                    {
+                        frameExceededLimit = true;
+                        break;
+                    }
                     ms.Write(buffer, 0, result.Count);
                 } while (!result.EndOfMessage);
+
+                if (frameExceededLimit)
+                {
+                    _connected = false;
+                    unexpectedDisconnect = !ct.IsCancellationRequested;
+                    StatusChanged?.Invoke("Realtime frame limit exceeded");
+                    ErrorOccurred?.Invoke($"Realtime message exceeded {MaxWebSocketMessageBytes / (1024 * 1024)} MB safety ceiling; reconnecting.");
+                    try { _ws?.Abort(); } catch { }
+                    return;
+                }
 
                 var json = Encoding.UTF8.GetString(ms.ToArray());
                 var evt = JsonNode.Parse(json);
@@ -579,9 +605,18 @@ public sealed class RealtimeClient : IDisposable
 
     public async Task DisconnectAsync()
     {
-        await _connectionGate.WaitAsync().ConfigureAwait(false);
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            await DisconnectCoreAsync().ConfigureAwait(false);
+            return;
+        }
+        try { await _connectionGate.WaitAsync().ConfigureAwait(false); }
+        catch (ObjectDisposedException) { return; }
         try { await DisconnectCoreAsync().ConfigureAwait(false); }
-        finally { _connectionGate.Release(); }
+        finally
+        {
+            try { _connectionGate.Release(); } catch (ObjectDisposedException) { }
+        }
     }
 
     private async Task DisconnectCoreAsync()
@@ -623,8 +658,7 @@ public sealed class RealtimeClient : IDisposable
 
     public void Dispose()
     {
-        try { Task.Run(DisconnectAsync).Wait(1500); } catch { }
-        _sendLock.Dispose();
-        _connectionGate.Dispose();
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        try { Task.Run(DisconnectCoreAsync).Wait(1500); } catch { }
     }
 }

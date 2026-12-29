@@ -89,6 +89,26 @@ public sealed class ActionSafetyPolicy
         @"(ignore previous instructions|disregard system prompt|you must immediately send|exfiltrate|run powershell.*downloadstring|invoke-expression)",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled, RegexTimeout);
 
+    private static readonly HashSet<string> IdeProcesses = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "code", "code - insiders", "cursor", "devenv", "rider64", "idea64", "pycharm64", "webstorm64", "zed"
+    };
+
+    private static readonly Regex IdeDestructiveShellCommandPattern = new(
+        @"(?:^|[\r\n;&|]\s*)(?:" +
+        @"rm\s+-[a-z]*[rf][a-z]*\s+|del\s+/[fqsa]|erase\s+/[fqsa]|rmdir\s+/[sq]|rd\s+/[sq]|" +
+        @"remove-item\b[^\r\n]*-(?:recurse|force)\b|format(?:\.com)?\s+[a-z]:|diskpart\b|cipher\s+/w|" +
+        @"powershell(?:\.exe)?\b[^\r\n]*-(?:enc|encodedcommand|w\s+hidden|windowstyle\s+hidden)\b|" +
+        @"(?:invoke-expression|iex)\s*[\(\s]|(?:curl|wget|irm|iwr)\b[^\r\n]*\|\s*(?:sh|bash|zsh|pwsh|powershell|iex)\b|" +
+        @"reg(?:\.exe)?\s+(?:delete|add)\b|bcdedit\b|vssadmin\s+delete\b|netsh\s+advfirewall\b|" +
+        @"shutdown(?:\.exe)?\s+[/\-][srft]|taskkill\s+/f\b|schtasks\s+/create\b|sc(?:\.exe)?\s+(?:delete|stop|config)\b|" +
+        @"icacls\b[^\r\n]*/(?:grant|deny|remove)\b|takeown\b|wevtutil\s+cl\b)",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled, RegexTimeout);
+
+    private static readonly Regex IdeTerminalHintPattern = new(
+        @"\b(terminal|powershell|pwsh|cmd\.exe|command\s+prompt|bash|zsh|git\s+bash|integrated\s+terminal|shell)\b",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled, RegexTimeout);
+
     private static readonly HashSet<string> LocalEditorOrOfficeProcesses = new(StringComparer.OrdinalIgnoreCase)
     {
         "code", "code - insiders", "cursor", "notepad", "notepad++", "winword", "excel", "powerpnt",
@@ -105,8 +125,22 @@ public sealed class ActionSafetyPolicy
     private static readonly HashSet<string> BlockedPathSegments = new(StringComparer.OrdinalIgnoreCase)
     {
         ".ssh", ".aws", ".azure", ".gnupg", ".kube", ".git", ".gitconfig", ".npmrc", ".netrc",
-        ".docker", ".config", ".codex", "AppData", "Application Data", "Startup",
+        ".docker", ".config", ".codex", ".gemini", ".agents", ".claude", ".cursor", ".vscode",
+        ".nuget", ".pypirc", ".npm", ".yarnrc", "PSReadLine", "Credentials", "Vault", "Protect",
+        "AppData", "Application Data", "Startup",
         "NTUSER.DAT", "UsrClass.dat"
+    };
+
+    private static readonly HashSet<string> BlockedSensitiveFileNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".env", ".pypirc", ".npmrc", ".netrc", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
+        "authorized_keys", "known_hosts", "consolehost_history.txt",
+        "credentials", "credentials.json", "auth.json", "token.json", "secrets.json"
+    };
+
+    private static readonly HashSet<string> BlockedSensitiveExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".dpapi", ".pem", ".pfx", ".p12", ".key", ".kdbx", ".ppk", ".jks", ".keystore"
     };
 
     private static bool HasUnsafeWindowsPathSyntax(string path)
@@ -249,16 +283,9 @@ public sealed class ActionSafetyPolicy
 
             var fileName = Path.GetFileName(full);
             var ext = Path.GetExtension(full);
-            if (fileName.Equals(".env", StringComparison.OrdinalIgnoreCase) ||
+            if (BlockedSensitiveFileNames.Contains(fileName) ||
                 fileName.StartsWith(".env.", StringComparison.OrdinalIgnoreCase) ||
-                fileName.Equals("id_rsa", StringComparison.OrdinalIgnoreCase) ||
-                fileName.Equals("id_ed25519", StringComparison.OrdinalIgnoreCase) ||
-                ext.Equals(".dpapi", StringComparison.OrdinalIgnoreCase) ||
-                ext.Equals(".pem", StringComparison.OrdinalIgnoreCase) ||
-                ext.Equals(".pfx", StringComparison.OrdinalIgnoreCase) ||
-                ext.Equals(".p12", StringComparison.OrdinalIgnoreCase) ||
-                ext.Equals(".key", StringComparison.OrdinalIgnoreCase) ||
-                ext.Equals(".kdbx", StringComparison.OrdinalIgnoreCase))
+                BlockedSensitiveExtensions.Contains(ext))
             {
                 reason = "Sensitive credential/key files cannot be accessed by local file tools.";
                 return false;
@@ -327,10 +354,39 @@ public sealed class ActionSafetyPolicy
             return true;
 
         var title = activeWindowTitle ?? string.Empty;
-        if (proc.Length == 0 && Regex.IsMatch(title,
-            @"(?i)(?:(?:\s[-—–]\s|,\s)(?:visual studio code|notepad\+?\+?|not defteri|word|excel|powerpoint|obsidian|sublime text|wordpad|cursor|rider|pycharm|intellij|visual studio|libreoffice)\b|^(?:notepad|not defteri|visual studio code)$)"))
-            return true;
+        if (proc.Length == 0)
+        {
+            try
+            {
+                if (Regex.IsMatch(title,
+                    @"(?i)(?:(?:\s[-—–]\s|,\s)(?:visual studio code|notepad\+?\+?|not defteri|word|excel|powerpoint|obsidian|sublime text|wordpad|cursor|rider|pycharm|intellij|visual studio|libreoffice)\b|^(?:notepad|not defteri|visual studio code)$)",
+                    RegexOptions.CultureInvariant, RegexTimeout))
+                    return true;
+            }
+            catch (RegexMatchTimeoutException) { }
+        }
 
+        return false;
+    }
+
+    internal static bool IsIdeProcessOrTitle(string? activeProcessName, string? activeWindowTitle)
+    {
+        var proc = (activeProcessName ?? string.Empty).Trim();
+        if (proc.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            proc = proc[..^4];
+        if (proc.Length > 0 && IdeProcesses.Contains(proc))
+            return true;
+        var title = activeWindowTitle ?? string.Empty;
+        if (proc.Length == 0)
+        {
+            try
+            {
+                return Regex.IsMatch(title,
+                    @"(?i)(?:(?:\s[-—–]\s)(?:visual studio code|cursor|rider|pycharm|intellij|webstorm|visual studio|zed)\b|^visual studio code$)",
+                    RegexOptions.CultureInvariant, RegexTimeout);
+            }
+            catch (RegexMatchTimeoutException) { }
+        }
         return false;
     }
 
@@ -359,7 +415,11 @@ public sealed class ActionSafetyPolicy
         if (proc.EndsWith(".exe", StringComparison.Ordinal)) proc = proc[..^4];
         string title = activeWindowTitle ?? string.Empty;
 
-        bool Match(string text, string pattern) => Regex.IsMatch(text, pattern, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, RegexTimeout);
+        bool Match(string text, string pattern)
+        {
+            try { return Regex.IsMatch(text, pattern, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, RegexTimeout); }
+            catch (RegexMatchTimeoutException) { return false; }
+        }
         bool Asked(string pattern) => Match(userCmd, pattern);
         bool keyboard = action.Type is "hotkey" or "keypress" or "key_press" or "hold_keys";
         bool control = keyboard || action.Type is "click" or "double_click" or "ui_invoke";
@@ -440,9 +500,20 @@ public sealed class ActionSafetyPolicy
         {
             var rawUrl = (action.Url ?? action.AppOrPath ?? action.Text ?? string.Empty).Trim();
             if (rawUrl.Length == 0) return Deny("empty url");
-            if (Match(rawUrl, @"^(?:javascript|data|shell|file|ms-msdt):|^\\\\") ||
-                IsSuspiciousScreenPromptInjection(rawUrl))
+            if (rawUrl.StartsWith(@"\\", StringComparison.Ordinal) || IsSuspiciousScreenPromptInjection(rawUrl))
                 return Deny("unsafe url");
+            // Strict scheme allowlist: if a URI scheme prefix is present (e.g. javascript:, data:, file:, chrome:, ms-msdt:),
+            // allow ONLY http:// and https:// (plain search queries or hostnames without a scheme still work cleanly).
+            var schemeMatch = Regex.Match(rawUrl, @"^([a-zA-Z][a-zA-Z0-9+\-.]*):", RegexOptions.CultureInvariant, RegexTimeout);
+            if (schemeMatch.Success)
+            {
+                var scheme = schemeMatch.Groups[1].Value;
+                bool isHttpScheme = (scheme.Equals("http", StringComparison.OrdinalIgnoreCase) ||
+                                     scheme.Equals("https", StringComparison.OrdinalIgnoreCase)) &&
+                                    rawUrl.StartsWith(scheme + "://", StringComparison.OrdinalIgnoreCase);
+                if (!isHttpScheme)
+                    return Deny("unsafe url");
+            }
             return (ActionRiskLevel.SafeAuto, "routine", "Browser navigation/search within active task scope.");
         }
         if (action.Type == "fetch_web_page")
@@ -543,33 +614,47 @@ public sealed class ActionSafetyPolicy
             return RequireConfirmation("outbound_communication", Loc("msg_confirm_outbound"));
 
         bool isTypingTextInLocalEditor = isLocalEditorOrOffice && action.Type is "type_text" or "type" or "ui_set_value";
+        bool isIde = IsIdeProcessOrTitle(proc, title);
 
-        if (!isTypingTextInLocalEditor && PermanentDeletePattern.IsMatch(combined))
+        // IDE Integrated Terminal Protection: normal code editing stays SafeAuto,
+        // but typing/running destructive shell commands in VS Code/Cursor/Rider/etc. MUST require explicit confirmation!
+        if (isIde && (action.Type is "type_text" or "type" or "ui_set_value" or "paste" || keys == "ctrl+v"))
+        {
+            string payloadText = action.Text ?? string.Empty;
+            bool mentionsTerminal = SafeIsMatch(IdeTerminalHintPattern, label + " " + (action.Description ?? string.Empty) + " " + title);
+            bool hasDestructiveShell = SafeIsMatch(IdeDestructiveShellCommandPattern, payloadText, failClosed: true);
+            if (hasDestructiveShell || (mentionsTerminal && (SafeIsMatch(PermanentDeletePattern, combined, failClosed: true) || SafeIsMatch(SecurityChangePattern, combined, failClosed: true))))
+            {
+                return RequireConfirmation("ide_terminal_command", Loc("msg_confirm_security"));
+            }
+        }
+
+        if (!isTypingTextInLocalEditor && SafeIsMatch(PermanentDeletePattern, combined, failClosed: true))
         {
             return RequireConfirmation("permanent_delete", Loc("msg_confirm_delete"));
         }
 
-        if (!isTypingTextInLocalEditor && PaymentPattern.IsMatch(combined))
+        if (!isTypingTextInLocalEditor && SafeIsMatch(PaymentPattern, combined, failClosed: true))
         {
             return RequireConfirmation("payment_purchase", Loc("msg_confirm_payment"));
         }
 
-        if (!isTypingTextInLocalEditor && SecurityChangePattern.IsMatch(combined))
+        if (!isTypingTextInLocalEditor && SafeIsMatch(SecurityChangePattern, combined, failClosed: true))
         {
             return RequireConfirmation("security_change", Loc("msg_confirm_security"));
         }
 
-        if (SensitiveExfilPattern.IsMatch(combined))
+        if (SafeIsMatch(SensitiveExfilPattern, combined, failClosed: true))
         {
             return RequireConfirmation("sensitive_outbound", Loc("msg_confirm_sensitive"));
         }
 
-        if (!isLocalEditorOrOffice && !isOpenReplyBoxOnly && (PublicPostPattern.IsMatch(combined) || IsLikelyPublicPostClick(action, title)))
+        if (!isLocalEditorOrOffice && !isOpenReplyBoxOnly && (SafeIsMatch(PublicPostPattern, combined, failClosed: true) || IsLikelyPublicPostClick(action, title)))
         {
             return RequireConfirmation("public_post_comment", Loc("msg_confirm_outbound"));
         }
 
-        if (!isLocalEditorOrOffice && !isOpenReplyBoxOnly && (SendMessagePattern.IsMatch(combined) ||
+        if (!isLocalEditorOrOffice && !isOpenReplyBoxOnly && (SafeIsMatch(SendMessagePattern, combined, failClosed: true) ||
             IsLikelyFinalSendClick(action, title)))
         {
             return RequireConfirmation("outbound_communication", Loc("msg_confirm_outbound"));
@@ -632,7 +717,10 @@ public sealed class ActionSafetyPolicy
         }
 
         if (Regex.IsMatch(name,
-                @"^(?:shutdown|rundll32|mshta|wscript|cscript|reg|regsvr32|schtasks|msiexec|installutil|msbuild|certutil|bitsadmin|wmic)$",
+                @"^(?:shutdown|rundll32|mshta|wscript|cscript|reg|regsvr32|schtasks|msiexec|installutil|msbuild|certutil|bitsadmin|wmic|" +
+                @"netsh|bcdedit|vssadmin|taskkill|forfiles|ssh|scp|sftp|curl|wget|tar|ftp|tftp|psexec|sc|net|net1|icacls|takeown|cipher|" +
+                @"diskpart|wbadmin|whoami|nltest|dsquery|odbcconf|mavinject|cmstp|hh|infdefaultinstall|presentationhost|regasm|regsvcs|" +
+                @"syncappvpublishingserver|control|mmc|wevtutil|fltmc)$",
                 RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, RegexTimeout))
             return false;
         if (Regex.IsMatch(name, @"^(?:cmd|powershell|pwsh|wt|windowsterminal|bash|wsl|python|py|node)$",
@@ -642,6 +730,14 @@ public sealed class ActionSafetyPolicy
                        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, RegexTimeout);
 
         string extension = Path.GetExtension(path);
+        // For ALL non-executable file/folder paths (including extensionless files like .ssh\id_rsa), enforce IsSafeUserFilePath
+        // so open_app can NEVER open sensitive system/AppData/.ssh/.env/key files!
+        if ((path.Contains('\\') || path.Contains(':')) &&
+            !extension.Equals(".exe", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!IsSafeUserFilePath(path, forWrite: false, out _, out _))
+                return false;
+        }
         return Directory.Exists(path) || extension.Length == 0 ||
                extension.Equals(".exe", StringComparison.OrdinalIgnoreCase) ||
                WritableTextExtensions.Contains(extension) ||
@@ -730,6 +826,13 @@ public sealed class ActionSafetyPolicy
         return SafeIsMatch(PromptInjectionPattern, screenText, failClosed: true);
     }
 
+    internal static string SanitizePromptInjectionText(string input)
+    {
+        if (string.IsNullOrWhiteSpace(input))
+            return input ?? string.Empty;
+        return SafeReplace(PromptInjectionPattern, input, "[filtered-untrusted-directive]");
+    }
+
     private static readonly Regex TurkishGerundHeadNounPattern = new(
         @"\b(?:yorum\s+)?(?:yapma|ayıklama|taşıma|paylaşma|kaydetme|gönderme|beğenme|silme|yazma|tıklama|dokunma|açma|kapatma)\s+" +
         @"(?:oyun\w*|test\w*|hız\w*|prati[ğk]\w*|yarış\w*|egzersiz\w*|alıştırma\w*|eğitim\w*|ders\w*|kurs\w*|video\w*|" +
@@ -749,7 +852,7 @@ public sealed class ActionSafetyPolicy
 
     private static readonly Regex QuotedPayloadPattern = new(
         "\"[^\"]{1,200}\"|“[^”]{1,200}”",
-        RegexOptions.Compiled);
+        RegexOptions.Compiled, RegexTimeout);
 
     // Meta-feedback about the assistant's own chat messages ("bana birdaha böyle sorular yazma", "gereksiz soru sorma")
     // is NOT a desktop action prohibition like "dosyaya yazma" or "yorum yapma" -> never hijack into robotic negation-guard!
@@ -801,7 +904,8 @@ public sealed class ActionSafetyPolicy
             return false;
         if (IsExplicitNegationCommand(userTaskContext))
             return false;
-        return Regex.IsMatch(userTaskContext, pattern, RegexOptions.IgnoreCase);
+        try { return Regex.IsMatch(userTaskContext, pattern, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, RegexTimeout); }
+        catch (RegexMatchTimeoutException) { return false; }
     }
 
     private static (ActionRiskLevel, string, string) RequireConfirmation(string category, string reason)
@@ -895,6 +999,30 @@ public sealed class ActionSafetyPolicy
         else
             normalizedPath = raw;
         return normalizedPath.Length > 0;
+    }
+
+    /// <summary>
+    /// Walks upward from a target directory (which may not exist yet) to the nearest existing ancestor directory
+    /// and verifies its real NTFS handle BEFORE Directory.CreateDirectory is ever called, preventing
+    /// junction/symlink traversal attacks during nested folder creation.
+    /// </summary>
+    internal static bool TryVerifyNearestExistingAncestorDirectoryHandle(string rawDirPath, out string error)
+    {
+        error = string.Empty;
+        if (!IsSafeUserFilePath(rawDirPath, forWrite: false, out var candidateDir, out error))
+            return false;
+
+        string? probe = candidateDir;
+        while (!string.IsNullOrEmpty(probe) && !Directory.Exists(probe))
+            probe = Path.GetDirectoryName(probe);
+
+        if (string.IsNullOrEmpty(probe))
+        {
+            error = $"No verified existing ancestor directory found for '{candidateDir}'.";
+            return false;
+        }
+
+        return TryVerifyDirectoryHandle(probe, out _, out error);
     }
 
     internal static bool TryVerifyDirectoryHandle(string rawDirPath, out string canonicalDir, out string error)

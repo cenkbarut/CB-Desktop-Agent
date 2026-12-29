@@ -19,7 +19,8 @@ public sealed class MetricsCollector
 
     public void RecordMs(string metricName, double valueMs)
     {
-        if (valueMs < 0) return;
+        if (string.IsNullOrWhiteSpace(metricName) || double.IsNaN(valueMs) || double.IsInfinity(valueMs) || valueMs < 0)
+            return;
         lock (_lock)
         {
             var list = _samples.GetOrAdd(metricName, _ => new List<double>());
@@ -59,6 +60,7 @@ public sealed class MetricsCollector
             ? arr[arr.Length / 2]
             : (arr[arr.Length / 2 - 1] + arr[arr.Length / 2]) / 2.0;
         int p95Idx = Math.Clamp((int)Math.Ceiling(arr.Length * 0.95) - 1, 0, arr.Length - 1);
+        int p99Idx = Math.Clamp((int)Math.Ceiling(arr.Length * 0.99) - 1, 0, arr.Length - 1);
 
         return new LatencyStats
         {
@@ -67,6 +69,7 @@ public sealed class MetricsCollector
             MeanMs = Math.Round(mean, 1),
             MedianMs = Math.Round(median, 1),
             P95Ms = Math.Round(arr[p95Idx], 1),
+            P99Ms = Math.Round(arr[p99Idx], 1),
             MinMs = Math.Round(arr[0], 1),
             MaxMs = Math.Round(arr[^1], 1)
         };

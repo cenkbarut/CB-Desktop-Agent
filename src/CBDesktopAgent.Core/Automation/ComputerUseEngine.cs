@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using CBDesktopAgent.Core.Audio;
@@ -35,6 +36,52 @@ public sealed class ComputerUseEngine
     private readonly ActionSafetyPolicy _safety;
     private readonly ElevationService _elevation;
     private readonly UserTakeoverMonitor _takeover;
+    // Single-Writer Physical Input Ownership (ACCU Layer 2): guarantees parallel reasoning can NEVER collide on mouse/keyboard!
+    private readonly SemaphoreSlim _desktopActionGate = new(1, 1);
+    private long _executionEpoch;
+
+    public long ExecutionEpoch => Interlocked.Read(ref _executionEpoch);
+    internal Func<DesktopAction, CancellationToken, Task<ActionExecutionResult?>>? TestActionInterceptor { get; set; }
+
+    internal long BumpExecutionEpoch() => Interlocked.Increment(ref _executionEpoch);
+
+    /// <summary>
+    /// Semantic + visual post-condition evaluator for DesktopAction.ExpectedEffect.
+    /// Prefers semantic confirmation (HWND/title/focus/value) and falls back to 6.9KB HALFTONE probe change
+    /// so dependent steps in a batch abort cleanly (&lt;100ms) instead of clicking blindly after a failed trigger!
+    /// </summary>
+    internal static (bool Verified, string Evidence) EvaluateExpectedEffectOutcome(
+        string? expectedEffect,
+        bool hwndChanged,
+        string beforeTitle,
+        string afterTitle,
+        bool probeChanged,
+        bool semanticConfirmed = false)
+    {
+        if (semanticConfirmed)
+            return (true, "semantic_confirmed");
+
+        var exp = (expectedEffect ?? string.Empty).Trim();
+        if (exp.Length == 0)
+            return (true, "no_expected_effect");
+
+        bool titleChanged = !string.Equals(beforeTitle ?? string.Empty, afterTitle ?? string.Empty, StringComparison.Ordinal);
+        if (hwndChanged || titleChanged)
+            return (true, hwndChanged ? "window_hwnd_changed" : "window_title_changed");
+
+        // Check if expectedEffect explicitly names a window/page/dialog transition that did NOT happen even if cursor hovered
+        bool expectsWindowTransition = System.Text.RegularExpressions.Regex.IsMatch(
+            exp,
+            @"(?i)\b(new\s+window|opens?\s+window|dialog\s+opens?|switch(?:es)?\s+to\s+window|pencere\s+açıl|yeni\s+pencere)\b",
+            System.Text.RegularExpressions.RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100));
+        if (expectsWindowTransition && !hwndChanged && !titleChanged && !probeChanged)
+            return (false, $"expected '{exp}' but window/title/screen did not change");
+
+        if (probeChanged)
+            return (true, "screen_probe_changed");
+
+        return (false, $"expected '{exp}' but neither semantic state nor screen changed");
+    }
 
     public ComputerUseEngine(
         AppSettings settings,
@@ -79,17 +126,25 @@ public sealed class ComputerUseEngine
         int maxBatch = turboMode ? 16 : 12;
         if (actions.Count < 1 || actions.Count > maxBatch)
             return [new() { Blocked = true, Message = $"Expected 1–{maxBatch} actions." }];
+
+        // Enforce exclusive single-writer physical input ownership across all concurrent loops
+        await _desktopActionGate.WaitAsync(ct).ConfigureAwait(false);
+        Interlocked.Increment(ref _executionEpoch);
         using var inputStop = CancellationTokenSource.CreateLinkedTokenSource(ct);
         bool userTookOver = false;
         void OnTakeover(string _)
         {
             userTookOver = true;
+            Interlocked.Increment(ref _executionEpoch);
             try { inputStop.Cancel(); } catch (ObjectDisposedException) { }
         }
         var expected = referenceSnapshot?.ActiveWindowHandle ?? ScreenCaptureEngine.GetActiveWindowInfo().Hwnd;
         bool batchAllowedWindowTransition = false;
         bool priorInputActionInBatch = false;
-        ScreenSnapshot? lastHoldMotionSnap = referenceSnapshot;
+        byte[]? lastHoldProbeRgb = null;
+        byte[]? curHoldProbeRgb = null;
+        byte[]? preEffectProbeRgb = null;
+        byte[]? postEffectProbeRgb = null;
         _takeover.UserTakeoverDetected += OnTakeover;
         _takeover.SetAgentExecuting(true, _settings.PauseOnUserInput);
 
@@ -240,9 +295,18 @@ public sealed class ComputerUseEngine
                         break;
                     }
                     bool useRawVirtualScreen = false;
+                    bool useFullImageRef = false;
                     if (x >= referenceSnapshot.Width || y >= referenceSnapshot.Height)
                     {
                         if (referenceSnapshot.IsRegionalCrop &&
+                            referenceSnapshot.ReferenceFullWidth > 0 && referenceSnapshot.ReferenceFullHeight > 0 &&
+                            x < referenceSnapshot.ReferenceFullWidth && y < referenceSnapshot.ReferenceFullHeight)
+                        {
+                            // Model passed full-screenshot image coordinates (e.g. 1280x800) right after a regional crop (e.g. 640x400)!
+                            // Map via ReferenceFullWidth x ReferenceFullHeight -> VirtualWidth x VirtualHeight (NEVER raw virtual pixels!).
+                            useFullImageRef = true;
+                        }
+                        else if (referenceSnapshot.IsRegionalCrop &&
                             referenceSnapshot.VirtualWidth > 0 && referenceSnapshot.VirtualHeight > 0 &&
                             x < referenceSnapshot.VirtualWidth && y < referenceSnapshot.VirtualHeight)
                         {
@@ -258,19 +322,23 @@ public sealed class ComputerUseEngine
                     }
                     if (action.EndX is int ex && action.EndY is int ey)
                     {
-                        int maxW = useRawVirtualScreen ? referenceSnapshot.VirtualWidth : referenceSnapshot.Width;
-                        int maxH = useRawVirtualScreen ? referenceSnapshot.VirtualHeight : referenceSnapshot.Height;
+                        int maxW = useFullImageRef
+                            ? referenceSnapshot.ReferenceFullWidth
+                            : (useRawVirtualScreen ? referenceSnapshot.VirtualWidth : referenceSnapshot.Width);
+                        int maxH = useFullImageRef
+                            ? referenceSnapshot.ReferenceFullHeight
+                            : (useRawVirtualScreen ? referenceSnapshot.VirtualHeight : referenceSnapshot.Height);
                         action.EndX = Math.Clamp(ex, 0, Math.Max(0, maxW - 1));
                         action.EndY = Math.Clamp(ey, 0, Math.Max(0, maxH - 1));
                     }
                     // NOTE: Do NOT abort merely because live tab titles tick (e.g. TradingView/GoCharting BTC price or YouTube timer)!
                     // Window-switch safety is already enforced strictly via fgHwnd != expected above.
-                    if (useRawVirtualScreen)
+                    if (useFullImageRef || useRawVirtualScreen)
                     {
                         actionSnap = new ScreenSnapshot
                         {
-                            Width = referenceSnapshot.VirtualWidth,
-                            Height = referenceSnapshot.VirtualHeight,
+                            Width = useFullImageRef ? referenceSnapshot.ReferenceFullWidth : referenceSnapshot.VirtualWidth,
+                            Height = useFullImageRef ? referenceSnapshot.ReferenceFullHeight : referenceSnapshot.VirtualHeight,
                             VirtualLeft = referenceSnapshot.VirtualLeft,
                             VirtualTop = referenceSnapshot.VirtualTop,
                             VirtualWidth = referenceSnapshot.VirtualWidth,
@@ -284,7 +352,7 @@ public sealed class ComputerUseEngine
                         action.SourceImageWidth = actionSnap.Width;
                         action.SourceImageHeight = actionSnap.Height;
                     }
-                    var (px, py) = _input.MapImageToScreen(x, y, actionSnap);
+                    var (px, py) = _input.MapImageToScreen(x, y, actionSnap, clampToBounds: true);
                     double guardDpi = actionSnap?.DpiScale ?? 1.0;
                     if (action.Type is "click" or "double_click" or "right_click" &&
                         UiAutomationEngine.TryGetWindowBounds(fgHwnd, out int wLeft, out int wTop, out int wWidth, out _))
@@ -405,7 +473,51 @@ public sealed class ComputerUseEngine
                     results.Add(new() { AbortedByUserTakeover = userTookOver, Message = "Input target no longer valid." });
                     break;
                 }
-                var singleResult = await ExecuteSingleActionAsync(action, actionSnap, inputStop.Token, turboMode, userTaskContext, priorInputActionInBatch, effectiveLang, launchTarget).ConfigureAwait(false);
+                // Capture pre-step 6.9KB probe when ExpectedEffect verification is requested for a multi-step guarded chain
+                bool shouldVerifyExpectedEffect = i + 1 < actions.Count &&
+                                                  !string.IsNullOrWhiteSpace(action.ExpectedEffect) &&
+                                                  action.Type is "click" or "double_click" or "right_click" or "ui_invoke" or "hotkey" or "navigate_url" or "open_app" or "focus_window";
+                bool hasPreEffectProbe = false;
+                if (shouldVerifyExpectedEffect && _settings.ScreenTrackingEnabled)
+                {
+                    preEffectProbeRgb ??= new byte[ScreenCaptureEngine.AdaptiveProbeByteCount];
+                    hasPreEffectProbe = _screen.TrySampleAdaptiveProbe(preEffectProbeRgb, out _, out _, out _);
+                }
+
+                ActionExecutionResult singleResult;
+                if (TestActionInterceptor != null)
+                {
+                    singleResult = await TestActionInterceptor(action, inputStop.Token).ConfigureAwait(false)
+                        ?? await ExecuteSingleActionAsync(action, actionSnap, inputStop.Token, turboMode, userTaskContext, priorInputActionInBatch, effectiveLang, launchTarget).ConfigureAwait(false);
+                }
+                else
+                {
+                    singleResult = await ExecuteSingleActionAsync(action, actionSnap, inputStop.Token, turboMode, userTaskContext, priorInputActionInBatch, effectiveLang, launchTarget).ConfigureAwait(false);
+                }
+                bool expectedEffectFailed = false;
+                string expectedEffectNote = string.Empty;
+                if (singleResult.Success && shouldVerifyExpectedEffect && !userTookOver && !inputStop.IsCancellationRequested)
+                {
+                    await Task.Delay(turboMode ? 28 : 55, inputStop.Token).ConfigureAwait(false);
+                    var (postHwnd, postTitle, _) = ScreenCaptureEngine.GetActiveWindowInfo();
+                    bool probeChanged = false;
+                    if (hasPreEffectProbe && _settings.ScreenTrackingEnabled)
+                    {
+                        postEffectProbeRgb ??= new byte[ScreenCaptureEngine.AdaptiveProbeByteCount];
+                        if (_screen.TrySampleAdaptiveProbe(postEffectProbeRgb, out _, out _, out _))
+                            probeChanged = ScreenCaptureEngine.EvaluateAdaptiveProbeChange(preEffectProbeRgb!, postEffectProbeRgb, highSensitivity: true).Changed;
+                    }
+                    bool semanticOk = singleResult.LayerUsed == ActionExecutionLayer.UiAutomation &&
+                                      (action.Type is "focus_window" or "browser_tabs" ||
+                                       (!string.IsNullOrWhiteSpace(action.TargetName) && UiAutomationEngine.HasKeyboardFocus(action.TargetName, action.TargetAutomationId)));
+                    var (verified, evidence) = EvaluateExpectedEffectOutcome(
+                        action.ExpectedEffect, postHwnd != fgHwnd, fgTitle, postTitle, probeChanged, semanticOk);
+                    if (!verified)
+                    {
+                        expectedEffectFailed = true;
+                        expectedEffectNote = $"ExpectedEffect not observed ({evidence}); stopped remaining {actions.Count - i - 1} dependent step(s) for replanning.";
+                    }
+                }
                 if (singleResult.Success)
                 {
                     if (action.Type is "click" or "double_click" or "right_click" or "drag" or "hotkey" or "keypress" or "key_press" or "type_text" or "type" or "ui_invoke" or "ui_set_value" or "paste" or "hold_keys" or "mouse_hold")
@@ -438,40 +550,52 @@ public sealed class ComputerUseEngine
                 sw.Stop();
                 results.Add(new ActionExecutionResult
                 {
-                    Success = singleResult.Success && !userTookOver,
+                    Success = singleResult.Success && !userTookOver && !expectedEffectFailed,
                     AbortedByUserTakeover = userTookOver,
+                    AbortedByScreenChange = expectedEffectFailed,
                     LayerUsed = singleResult.LayerUsed,
-                    Message = userTookOver ? "Aborted remaining batch because user took over mouse/keyboard." : singleResult.Message,
+                    Message = userTookOver
+                        ? "Aborted remaining batch because user took over mouse/keyboard."
+                        : (expectedEffectFailed ? $"{singleResult.Message} | {expectedEffectNote}" : singleResult.Message),
                     DurationMs = sw.ElapsedMilliseconds
                 });
 
-                if (userTookOver || !singleResult.Success)
+                if (userTookOver || !singleResult.Success || expectedEffectFailed)
                     break;
 
-                // Sudden Modal / Level-Up / Game Over Aborter (v1.9.1):
-                // Between consecutive real-time movement actions (hold_keys / mouse_delta / mouse_hold), check if a sudden
-                // >=35% screen transition occurred (Level-Up modal, Perk picker, Chest, Dialog, Game Over). If so, stop
-                // remaining movement immediately (<50ms) so the agent responds to the modal instead of holding old keys!
+                // Sudden Modal / Level-Up / Game Over Aborter (ACCU Zero-JPEG 6.9KB Probe):
+                // Between consecutive real-time movement actions (hold_keys / mouse_delta / mouse_hold), check via 6.9KB
+                // HALFTONE probe (0 JPEG encode/decode, <12ms!) if a sudden >=35% screen transition or window change occurred.
                 if (i + 1 < actions.Count &&
                     _settings.ScreenTrackingEnabled &&
                     action.Type is "hold_keys" or "mouse_delta" or "mouse_hold" &&
                     actions[i + 1].Type is "hold_keys" or "mouse_delta" or "mouse_hold")
                 {
-                    var probeModal = await _screen.CaptureNowAsync(includeOcr: false, ct: inputStop.Token).ConfigureAwait(false);
-                    if (probeModal != null)
+                    curHoldProbeRgb ??= new byte[ScreenCaptureEngine.AdaptiveProbeByteCount];
+                    if (_screen.TrySampleAdaptiveProbe(curHoldProbeRgb, out var modalHwnd, out var modalTitle, out _))
                     {
-                        double modalDiff = ComputeThumbnailDiffRatio(lastHoldMotionSnap, probeModal);
-                        lastHoldMotionSnap = probeModal;
-                        if (ShouldAbortMovementOnSuddenModal(modalDiff, probeModal.ActiveWindowTitle, actions))
+                        if (lastHoldProbeRgb == null)
                         {
-                            results.Add(new ActionExecutionResult
+                            lastHoldProbeRgb = new byte[ScreenCaptureEngine.AdaptiveProbeByteCount];
+                            Buffer.BlockCopy(curHoldProbeRgb, 0, lastHoldProbeRgb, 0, curHoldProbeRgb.Length);
+                        }
+                        else
+                        {
+                            var probeDiff = ScreenCaptureEngine.EvaluateAdaptiveProbeChange(lastHoldProbeRgb, curHoldProbeRgb, highSensitivity: true);
+                            double modalDiff = (double)probeDiff.ChangedCells / (ScreenCaptureEngine.AdaptiveProbeWidth * ScreenCaptureEngine.AdaptiveProbeHeight);
+                            Buffer.BlockCopy(curHoldProbeRgb, 0, lastHoldProbeRgb, 0, curHoldProbeRgb.Length);
+                            if ((expected != IntPtr.Zero && modalHwnd != IntPtr.Zero && modalHwnd != expected) ||
+                                ShouldAbortMovementOnSuddenModal(modalDiff, modalTitle, actions))
                             {
-                                Success = true,
-                                AbortedByScreenChange = true,
-                                LayerUsed = ActionExecutionLayer.LocalSystemCommand,
-                                Message = $"Sudden modal/menu/game-over transition detected (diff={modalDiff:P0}); stopped remaining movement to inspect immediately."
-                            });
-                            break;
+                                results.Add(new ActionExecutionResult
+                                {
+                                    Success = true,
+                                    AbortedByScreenChange = true,
+                                    LayerUsed = ActionExecutionLayer.LocalSystemCommand,
+                                    Message = $"Sudden modal/menu/game-over transition detected (diff={modalDiff:P0}); stopped remaining movement to inspect immediately."
+                                });
+                                break;
+                            }
                         }
                     }
                 }
@@ -489,6 +613,7 @@ public sealed class ComputerUseEngine
             _takeover.UserTakeoverDetected -= OnTakeover;
             _takeover.SetAgentExecuting(false);
             _input.ReleaseAllKeysAndButtons();
+            _desktopActionGate.Release();
         }
 
         return results;
@@ -820,6 +945,11 @@ public sealed class ComputerUseEngine
         return (160, 120, 70, false);
     }
 
+    internal static bool IsWaitingForOpponentWindowTitle(string? title)
+        => !string.IsNullOrWhiteSpace(title) && System.Text.RegularExpressions.Regex.IsMatch(
+            title,
+            @"(?i)\b(rakip\s+bekleniyor|waiting\s+for\s+opponent|opponent'?s\s+turn|s[ıi]ra\s+rakipte|warten\s+auf\s+gegner|en\s+attente\s+de\s+l'?adversaire|esperando\s+al\s+oponente)\b");
+
     internal static bool ShouldRecapturePostActionBaseline(bool priorInputActionInBatch) => priorInputActionInBatch;
 
     internal static (int InitialDelayMs, int QuietStableMs, int MaxSettleMs, int PollMs) ComputePostMoveStabilityParams()
@@ -1087,54 +1217,62 @@ public sealed class ComputerUseEngine
                     int transitionProbeHits = 0;
                     bool stoppedOnTransition = false;
                     var swBurst = Stopwatch.StartNew();
+                    using var hiResTimer = new HighResolutionTimerScope(1);
 
-                    using (EnterOverlayClickThrough())
+                    // NEVER hold WS_EX_TRANSPARENT across the entire continuous rapid_click loop — doing so would lock out
+                    // the Overlay Stop button! Apply single-click click-through ONLY when the target overlaps overlay bounds.
+                    while (!ct.IsCancellationRequested && clicksDone < maxClicks && swBurst.ElapsedMilliseconds < durationMs)
                     {
-                        while (!ct.IsCancellationRequested && clicksDone < maxClicks && swBurst.ElapsedMilliseconds < durationMs)
+                        if (!_settings.ComputerControlEnabled || _elevation.IsSecureDesktopActive())
+                            break;
+                        var (curHwnd, curTitle, _) = ScreenCaptureEngine.GetActiveWindowInfo();
+                        if (expectedHwnd != IntPtr.Zero && curHwnd != expectedHwnd)
+                            break;
+                        if (clicksDone >= 5 && IsSignificantTitleChange(initialTitle, curTitle))
                         {
-                            if (!_settings.ComputerControlEnabled || _elevation.IsSecureDesktopActive())
-                                break;
-                            var (curHwnd, curTitle, _) = ScreenCaptureEngine.GetActiveWindowInfo();
-                            if (expectedHwnd != IntPtr.Zero && curHwnd != expectedHwnd)
-                                break;
-                            if (clicksDone >= 5 && IsSignificantTitleChange(initialTitle, curTitle))
-                            {
-                                stoppedOnTransition = true;
-                                break;
-                            }
+                            stoppedOnTransition = true;
+                            break;
+                        }
 
-                            long tickStart = swBurst.ElapsedMilliseconds;
+                        long tickStart = swBurst.ElapsedMilliseconds;
+                        if (UserTakeoverMonitor.IsPointInsideOverlayBounds(sx, sy))
+                        {
+                            using (EnterOverlayClickThrough())
+                                await _input.ClickAsync(sx, sy, MouseSpeedMode.Instant, ct: ct, expectedWindow: expectedHwnd, turbo: true).ConfigureAwait(false);
+                        }
+                        else
+                        {
                             await _input.ClickAsync(sx, sy, MouseSpeedMode.Instant, ct: ct, expectedWindow: expectedHwnd, turbo: true).ConfigureAwait(false);
-                            clicksDone++;
+                        }
+                        clicksDone++;
 
-                            // Periodically check if bounded timed click pad transitioned to a completely different Results panel
-                            if (!isContinuous && basePad != null && clicksDone >= 20 && clicksDone % 20 == 0)
+                        // Periodically check if bounded timed click pad transitioned to a completely different Results panel
+                        if (!isContinuous && basePad != null && clicksDone >= 20 && clicksDone % 20 == 0)
+                        {
+                            using var probePad = _screen.CaptureRoiBitmap(padRect);
+                            if (probePad != null)
                             {
-                                using var probePad = _screen.CaptureRoiBitmap(padRect);
-                                if (probePad != null)
+                                var d = ScreenCaptureEngine.AnalyzeBitmapPixelDiff(basePad, probePad, pixelDeltaThreshold: 36, sampleStep: 6);
+                                if (d.Changed && d.DiffRatio >= 0.65)
                                 {
-                                    var d = ScreenCaptureEngine.AnalyzeBitmapPixelDiff(basePad, probePad, pixelDeltaThreshold: 36, sampleStep: 6);
-                                    if (d.Changed && d.DiffRatio >= 0.65)
+                                    transitionProbeHits++;
+                                    if (transitionProbeHits >= 2)
                                     {
-                                        transitionProbeHits++;
-                                        if (transitionProbeHits >= 2)
-                                        {
-                                            stoppedOnTransition = true;
-                                            break;
-                                        }
-                                    }
-                                    else
-                                    {
-                                        transitionProbeHits = 0;
+                                        stoppedOnTransition = true;
+                                        break;
                                     }
                                 }
+                                else
+                                {
+                                    transitionProbeHits = 0;
+                                }
                             }
-
-                            long spent = swBurst.ElapsedMilliseconds - tickStart;
-                            int sleepMs = (int)Math.Max(1, intervalMs - spent);
-                            if (swBurst.ElapsedMilliseconds + sleepMs < durationMs)
-                                await Task.Delay(sleepMs, ct).ConfigureAwait(false);
                         }
+
+                        long spent = swBurst.ElapsedMilliseconds - tickStart;
+                        int sleepMs = (int)Math.Max(1, intervalMs - spent);
+                        if (swBurst.ElapsedMilliseconds + sleepMs < durationMs)
+                            await Task.Delay(sleepMs, ct).ConfigureAwait(false);
                     }
 
                     swBurst.Stop();
@@ -1272,13 +1410,16 @@ public sealed class ComputerUseEngine
                     var textToType = action.Text ?? string.Empty;
                     bool forceKeys = string.Equals(action.Mode, "keystrokes", StringComparison.OrdinalIgnoreCase);
                     await _input.TypeUnicodeTextAsync(textToType, ct, forceKeystrokes: forceKeys).ConfigureAwait(false);
+                    int wordCount = string.IsNullOrWhiteSpace(textToType)
+                        ? 0
+                        : textToType.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Length;
                     return new ActionExecutionResult
                     {
                         Success = true,
                         LayerUsed = ActionExecutionLayer.NativeSendInput,
                         Message = forceKeys
-                            ? $"Typed {textToType.Length} chars (physical keystrokes)."
-                            : $"Typed {textToType.Length} chars."
+                            ? $"Typed {textToType.Length} chars ({wordCount} words, physical keystrokes)."
+                            : $"Typed {textToType.Length} chars ({wordCount} words)."
                     };
                 }
 
@@ -1548,7 +1689,7 @@ public sealed class ComputerUseEngine
 
                     if (!inBrowser)
                     {
-                        Process.Start(new ProcessStartInfo { FileName = finalUrl, UseShellExecute = true });
+                        using var navProc = Process.Start(new ProcessStartInfo { FileName = finalUrl, UseShellExecute = true });
                         var swLaunch = Stopwatch.StartNew();
                         while (swLaunch.ElapsedMilliseconds < 2200 && !ct.IsCancellationRequested)
                         {
@@ -1807,34 +1948,40 @@ public sealed class ComputerUseEngine
                 case "wait":
                 {
                     int ms = Math.Clamp(action.WaitMs ?? 500, 50, 10000);
-                    // Stream-aware early-wake wait:
-                    // - Short waits (350..899ms): probe early (~160ms) so UI updates wake immediately instead of sleeping the full budget!
-                    // - Medium waits (900..2999ms): wake on first screen/window change with brief settle (140ms).
-                    // - Long waits (>=3000ms, e.g. AI reply streaming / download / render): wait until change STARTS and then STABILIZES (~850ms quiet)
-                    //   so we wake in 1 clean turn the instant generation finishes instead of premature wakes!
+                    // ACCU Zero-JPEG early-wake wait: uses 6.9KB HALFTONE AdaptiveProbe (0 JPEG encode/decode!)
                     if (ms >= 350 && _settings.ScreenTrackingEnabled && snapshot != null)
                     {
                         var (initialDelayMs, pollIntervalMs, postChangeSettleMs, waitForSettle) = ComputeWaitSchedule(ms);
                         var waitSw = Stopwatch.StartNew();
+                        var prevRgb = new byte[ScreenCaptureEngine.AdaptiveProbeByteCount];
+                        var curRgb = new byte[ScreenCaptureEngine.AdaptiveProbeByteCount];
+                        bool hasPrevProbe = _screen.TrySampleAdaptiveProbe(prevRgb, out var prevHwnd, out var prevTitle, out _);
+                        if (!hasPrevProbe)
+                        {
+                            prevHwnd = snapshot.ActiveWindowHandle;
+                            prevTitle = snapshot.ActiveWindowTitle;
+                        }
+
                         await Task.Delay(Math.Min(initialDelayMs, ms), ct).ConfigureAwait(false);
-                        var prevProbe = snapshot;
                         bool sawAnyChange = false;
                         long lastChangeMs = 0;
 
                         while (!ct.IsCancellationRequested && waitSw.ElapsedMilliseconds < ms)
                         {
-                            var probe = await _screen.CaptureNowAsync(includeOcr: false, ct: ct).ConfigureAwait(false);
-                            if (probe != null)
+                            if (_screen.TrySampleAdaptiveProbe(curRgb, out var curHwnd, out var curTitle, out _))
                             {
-                                bool changedFromPrev = probe.ActiveWindowHandle != prevProbe.ActiveWindowHandle ||
-                                    !string.Equals(probe.ActiveWindowTitle, prevProbe.ActiveWindowTitle, StringComparison.Ordinal) ||
-                                    ScreenCaptureEngine.HasChanged(prevProbe, probe, []);
+                                bool changedFromPrev = curHwnd != prevHwnd ||
+                                    !string.Equals(curTitle, prevTitle, StringComparison.Ordinal) ||
+                                    (hasPrevProbe && ScreenCaptureEngine.EvaluateAdaptiveProbeChange(prevRgb, curRgb, highSensitivity: true).Changed);
 
                                 if (changedFromPrev)
                                 {
                                     sawAnyChange = true;
                                     lastChangeMs = waitSw.ElapsedMilliseconds;
-                                    prevProbe = probe;
+                                    prevHwnd = curHwnd;
+                                    prevTitle = curTitle;
+                                    Buffer.BlockCopy(curRgb, 0, prevRgb, 0, curRgb.Length);
+                                    hasPrevProbe = true;
                                     if (!waitForSettle)
                                     {
                                         int settle = Math.Min(postChangeSettleMs, Math.Max(0, ms - (int)waitSw.ElapsedMilliseconds));
@@ -1860,74 +2007,122 @@ public sealed class ComputerUseEngine
 
                 case "wait_for_screen_change":
                 {
-                    // $0 local reactive trigger: watches screen at ~7 FPS and wakes the millisecond the screen or window changes!
+                    // ACCU Zero-JPEG $0 local reactive trigger: watches screen via 6.9KB HALFTONE probe at ~15-20 Hz
+                    // with ZERO full-frame JPEG encode/decode overhead!
+                    bool isStrategyBoard = Orchestration.AgentOrchestrator.IsTurnBasedStrategyOrBoardGame(snapshot?.ActiveWindowTitle, userTaskContext);
                     int timeoutMs = ResolveWaitForScreenChangeTimeoutMs(
                         action.TimeoutMs ?? action.WaitMs ?? 2000,
                         priorInputActionInBatch,
                         snapshot?.ActiveWindowTitle,
                         userTaskContext);
                     var startSw = Stopwatch.StartNew();
-                    // CRITICAL (v1.9.0): When batched right after our own move/click in the SAME turn (e.g. chess [click(from), click(to), wait_for_screen_change]),
-                    // wait until our OWN piece-slide animation settles (quiet for 220ms, max 680ms) before locking the post-move baseline!
-                    // Eliminates 100% of 420ms self-animation false wakes and wasted +2.8s extra waiting cloud turns!
-                    ScreenSnapshot? baseline;
+
+                    var baseRgb = new byte[ScreenCaptureEngine.AdaptiveProbeByteCount];
+                    var probeRgb = new byte[ScreenCaptureEngine.AdaptiveProbeByteCount];
+                    var prevSettleRgb = new byte[ScreenCaptureEngine.AdaptiveProbeByteCount];
+                    bool hasBaselineProbe = false;
+                    IntPtr baselineHwnd = snapshot?.ActiveWindowHandle ?? IntPtr.Zero;
+                    string baselineTitle = snapshot?.ActiveWindowTitle ?? string.Empty;
+                    bool priorMoveProducedChange = true;
+
                     if (ShouldRecapturePostActionBaseline(priorInputActionInBatch) && _settings.ScreenTrackingEnabled)
                     {
                         var (initMs, quietMs, maxSettleMs, pollMs) = ComputePostMoveStabilityParams();
+                        var preMoveRgb = new byte[ScreenCaptureEngine.AdaptiveProbeByteCount];
+                        bool hasPreMove = _screen.TrySampleAdaptiveProbe(preMoveRgb, out _, out _, out _);
+
                         var settleSw = Stopwatch.StartNew();
                         await Task.Delay(initMs, ct).ConfigureAwait(false);
-                        var stableSnap = await _screen.CaptureNowAsync(includeOcr: false, ct: ct).ConfigureAwait(false) ?? snapshot;
+                        hasBaselineProbe = _screen.TrySampleAdaptiveProbe(baseRgb, out baselineHwnd, out baselineTitle, out _);
+                        if (hasBaselineProbe)
+                            Buffer.BlockCopy(baseRgb, 0, prevSettleRgb, 0, baseRgb.Length);
                         long lastAnimMs = settleSw.ElapsedMilliseconds;
-                        while (!ct.IsCancellationRequested && settleSw.ElapsedMilliseconds < maxSettleMs && stableSnap != null)
+                        while (!ct.IsCancellationRequested && settleSw.ElapsedMilliseconds < maxSettleMs && hasBaselineProbe)
                         {
                             if (settleSw.ElapsedMilliseconds - lastAnimMs >= quietMs)
                                 break;
                             await Task.Delay(pollMs, ct).ConfigureAwait(false);
-                            var nextSnap = await _screen.CaptureNowAsync(includeOcr: false, ct: ct).ConfigureAwait(false);
-                            if (nextSnap != null)
+                            if (_screen.TrySampleAdaptiveProbe(probeRgb, out var nextHwnd, out var nextTitle, out _))
                             {
-                                if (ScreenCaptureEngine.HasChanged(stableSnap, nextSnap, []))
+                                bool animChanged = nextHwnd != baselineHwnd ||
+                                                   !string.Equals(nextTitle, baselineTitle, StringComparison.Ordinal) ||
+                                                   ScreenCaptureEngine.EvaluateAdaptiveProbeChange(prevSettleRgb, probeRgb, highSensitivity: true).Changed;
+                                if (animChanged)
                                 {
-                                    stableSnap = nextSnap;
+                                    baselineHwnd = nextHwnd;
+                                    baselineTitle = nextTitle;
+                                    Buffer.BlockCopy(probeRgb, 0, baseRgb, 0, probeRgb.Length);
+                                    Buffer.BlockCopy(probeRgb, 0, prevSettleRgb, 0, probeRgb.Length);
                                     lastAnimMs = settleSw.ElapsedMilliseconds;
                                 }
                             }
                         }
-                        baseline = stableSnap ?? snapshot;
+
+                        if (snapshot != null && !snapshot.IsRegionalCrop && snapshot.ActiveWindowHandle == baselineHwnd)
+                        {
+                            bool titleChanged = !string.Equals(snapshot.ActiveWindowTitle, baselineTitle, StringComparison.Ordinal);
+                            bool probeChanged = hasPreMove && hasBaselineProbe &&
+                                ScreenCaptureEngine.EvaluateAdaptiveProbeChange(preMoveRgb, baseRgb, highSensitivity: true).Changed;
+                            priorMoveProducedChange = titleChanged || probeChanged || !hasPreMove;
+                        }
                     }
-                    else
+                    else if (_settings.ScreenTrackingEnabled)
                     {
-                        baseline = snapshot ?? await _screen.CaptureNowAsync(includeOcr: false, ct: ct).ConfigureAwait(false);
+                        hasBaselineProbe = _screen.TrySampleAdaptiveProbe(baseRgb, out baselineHwnd, out baselineTitle, out _);
                     }
-                    var baselineHwnd = baseline?.ActiveWindowHandle ?? snapshot?.ActiveWindowHandle ?? IntPtr.Zero;
+
+                    // Illegal / No-Effect Move Short-Circuit (eliminates 15,000ms dead freezes on invalid moves!):
+                    if (priorInputActionInBatch && isStrategyBoard && !priorMoveProducedChange &&
+                        !IsWaitingForOpponentWindowTitle(baselineTitle))
+                    {
+                        return new ActionExecutionResult
+                        {
+                            Success = false,
+                            LayerUsed = ActionExecutionLayer.LocalSystemCommand,
+                            Message = $"Post-action wait skipped after {startSw.ElapsedMilliseconds}ms: prior move produced no visible board change; re-inspect and correct move."
+                        };
+                    }
+
+                    bool enteredOpponentWaitDuringLoop = IsWaitingForOpponentWindowTitle(baselineTitle);
+                    int pollDelayMs = isStrategyBoard ? 70 : 55;
 
                     while (!ct.IsCancellationRequested && startSw.ElapsedMilliseconds < timeoutMs)
                     {
-                        await Task.Delay(140, ct).ConfigureAwait(false);
-                        var probe = await _screen.CaptureNowAsync(includeOcr: false, ct: ct).ConfigureAwait(false);
-                        if (probe != null && (baseline != null && ScreenCaptureEngine.HasChanged(baseline, probe, []) || (baselineHwnd != IntPtr.Zero && probe.ActiveWindowHandle != baselineHwnd)))
+                        await Task.Delay(pollDelayMs, ct).ConfigureAwait(false);
+                        if (_screen.TrySampleAdaptiveProbe(probeRgb, out var curHwnd, out var curTitle, out _))
                         {
-                            bool windowChanged = (baselineHwnd != IntPtr.Zero && probe.ActiveWindowHandle != baselineHwnd) ||
-                                (baseline != null && !string.Equals(baseline.ActiveWindowTitle, probe.ActiveWindowTitle, StringComparison.Ordinal));
-                            double effectiveDiff = probe.ChangeRatioFromPrevious;
-                            if (baseline?.Thumbnail is { Length: > 0 } bt && probe.Thumbnail is { Length: > 0 } pt && bt.Length == pt.Length)
+                            bool hwndChanged = baselineHwnd != IntPtr.Zero && curHwnd != baselineHwnd;
+                            bool titleChanged = !string.Equals(baselineTitle, curTitle, StringComparison.Ordinal);
+                            var probeDiff = hasBaselineProbe
+                                ? ScreenCaptureEngine.EvaluateAdaptiveProbeChange(baseRgb, probeRgb, highSensitivity: true)
+                                : default;
+                            if (hwndChanged || titleChanged || probeDiff.Changed)
                             {
-                                int changedCells = 0;
-                                for (int idx = 0; idx < bt.Length; idx++)
-                                    if (Math.Abs(bt[idx] - pt[idx]) > 14) changedCells++;
-                                effectiveDiff = Math.Max(effectiveDiff, (double)changedCells / bt.Length);
+                                // Opponent-Turn Phase Awareness (eliminates wasted double-turns in Chess/Board Games!):
+                                if (priorInputActionInBatch && isStrategyBoard && !hwndChanged &&
+                                    !enteredOpponentWaitDuringLoop && IsWaitingForOpponentWindowTitle(curTitle) &&
+                                    startSw.ElapsedMilliseconds < timeoutMs - 500)
+                                {
+                                    enteredOpponentWaitDuringLoop = true;
+                                    baselineHwnd = curHwnd;
+                                    baselineTitle = curTitle;
+                                    Buffer.BlockCopy(probeRgb, 0, baseRgb, 0, probeRgb.Length);
+                                    hasBaselineProbe = true;
+                                    continue;
+                                }
+
+                                bool windowChanged = hwndChanged || titleChanged;
+                                double effectiveDiff = (double)probeDiff.ChangedCells / (ScreenCaptureEngine.AdaptiveProbeWidth * ScreenCaptureEngine.AdaptiveProbeHeight);
+                                string reason = windowChanged
+                                    ? "reason=window_change"
+                                    : $"probe_diff={effectiveDiff:P1}(cells={probeDiff.ChangedCells},peak={probeDiff.PeakClusterCells})";
+                                return new ActionExecutionResult
+                                {
+                                    Success = true,
+                                    LayerUsed = ActionExecutionLayer.LocalSystemCommand,
+                                    Message = $"Screen change detected after {startSw.ElapsedMilliseconds}ms ({reason}, win='{curTitle}')."
+                                };
                             }
-                            string reason = windowChanged
-                                ? "reason=window_change"
-                                : (effectiveDiff >= 0.005
-                                    ? $"diff={effectiveDiff:P1}"
-                                    : $"dhash_bits={System.Numerics.BitOperations.PopCount((baseline?.PerceptualHash ?? 0) ^ probe.PerceptualHash)}");
-                            return new ActionExecutionResult
-                            {
-                                Success = true,
-                                LayerUsed = ActionExecutionLayer.LocalSystemCommand,
-                                Message = $"Screen change detected after {startSw.ElapsedMilliseconds}ms ({reason}, win='{probe.ActiveWindowTitle}')."
-                            };
                         }
                     }
                     return new ActionExecutionResult
@@ -1964,6 +2159,7 @@ public sealed class ComputerUseEngine
                     int waitTransitions = Math.Clamp(action.WaitTransitions ?? 1, 1, 3);
                     var expectedHwnd = snapshot.ActiveWindowHandle;
                     var totalSw = Stopwatch.StartNew();
+                    using var hiResTimer = new HighResolutionTimerScope(1);
                     int clicksDone = 0;
                     long sumClickMs = 0;
                     int? lastLocalClickX = null;
@@ -2569,15 +2765,24 @@ public sealed class ComputerUseEngine
                 return (false, "Unsupported content type for static web text extraction.");
 
             using var stream = await resp.Content.ReadAsStreamAsync(deadline.Token).ConfigureAwait(false);
-            var buffer = new byte[768 * 1024];
-            int totalRead = 0;
-            while (totalRead < buffer.Length)
+            const int maxFetchBytes = 768 * 1024;
+            var buffer = ArrayPool<byte>.Shared.Rent(maxFetchBytes);
+            string html;
+            try
             {
-                int n = await stream.ReadAsync(buffer.AsMemory(totalRead, buffer.Length - totalRead), deadline.Token).ConfigureAwait(false);
-                if (n <= 0) break;
-                totalRead += n;
+                int totalRead = 0;
+                while (totalRead < maxFetchBytes)
+                {
+                    int n = await stream.ReadAsync(buffer.AsMemory(totalRead, maxFetchBytes - totalRead), deadline.Token).ConfigureAwait(false);
+                    if (n <= 0) break;
+                    totalRead += n;
+                }
+                html = DecodeWebText(buffer.AsSpan(0, totalRead), contentType.CharSet);
             }
-            var html = DecodeWebText(buffer.AsSpan(0, totalRead), contentType.CharSet);
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
             var (title, bodyText) = ExtractReadableTextFromHtml(html);
             if (bodyText.Length < 80)
                 return (false, $"Page '{finalUri.Host}' returned minimal static text (likely JS-rendered) — open it in the browser with navigate_url and read visually.");
@@ -2591,7 +2796,7 @@ public sealed class ComputerUseEngine
             }
 
             var safeBody = DpapiSecretStore.RedactSecrets(bodyText);
-            return (true, FormatWebPageChunk(finalUri.ToString(), title, safeBody, charOffset, chunkLimit: 12000));
+            return (true, FormatWebPageChunk(finalUri.ToString(), title, safeBody, charOffset, chunkLimit: 8000));
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
@@ -2693,13 +2898,23 @@ public sealed class ComputerUseEngine
             .Where(l => l.Length >= 3)
             .ToList();
 
-        // Filter consecutive runs of >=6 ultra-short boilerplate menu/city tokens (e.g. 81 province dropdowns / category bars)
-        // and collapse duplicate adjacent lines while preserving all real headlines, facts, and paragraphs!
+        // Filter consecutive runs of >=6 ultra-short boilerplate menu/city tokens (e.g. 81 province dropdowns / category bars),
+        // cookie consent banners, and trademark/legal footers while preserving all real headlines, facts, spec tables, and paragraphs!
         var lines = new List<string>(rawLines.Count);
         int i = 0;
         while (i < rawLines.Count)
         {
             static bool IsShortMenuToken(string s) => s.Length <= 20 && s.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length <= 2 && !s.Any(char.IsDigit);
+            static bool IsWebBoilerplateLine(string s) =>
+                System.Text.RegularExpressions.Regex.IsMatch(
+                    s,
+                    @"(?:consent\s+for\s+optional\s+cookies|accept\s+and\s+play\s+video|terms\s+of\s+service.*privacy\s+policy|are\s+trademarks\s+of\s+(?:intel|amd|nvidia|microsoft)|ultrabook,\s*celeron,\s*celeron\s+inside|unless\s+otherwise\s+stated,\s*all\s+performance\s+claims|the\s+actual\s+transfer\s+speed\s+of\s+usb|all\s+rights\s+reserved\s*\.?$|çerez\s+(?:politikası|tercihleri|onayı)|cookie\s+(?:policy|settings|preferences))",
+                    System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+            if (IsWebBoilerplateLine(rawLines[i]))
+            {
+                i++;
+                continue;
+            }
             if (IsShortMenuToken(rawLines[i]))
             {
                 int runEnd = i + 1;
@@ -2818,6 +3033,8 @@ public sealed class ComputerUseEngine
             var dir = Path.GetDirectoryName(fullPath);
             if (string.IsNullOrEmpty(dir))
                 return (false, "Invalid target directory.", string.Empty);
+            if (!ActionSafetyPolicy.TryVerifyNearestExistingAncestorDirectoryHandle(dir, out var ancestorErr))
+                return (false, ancestorErr, string.Empty);
             Directory.CreateDirectory(dir);
             if (!ActionSafetyPolicy.TryVerifyDirectoryHandle(dir, out var canonicalDir, out var dirErr))
                 return (false, dirErr, string.Empty);
@@ -2950,6 +3167,8 @@ public sealed class ComputerUseEngine
                 else
                     rawDestDir = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
 
+                if (!ActionSafetyPolicy.TryVerifyNearestExistingAncestorDirectoryHandle(rawDestDir, out var destAncErr))
+                    return (false, destAncErr);
                 Directory.CreateDirectory(rawDestDir);
                 if (!ActionSafetyPolicy.TryVerifyDirectoryHandle(rawDestDir, out var destDir, out var destDirErr))
                     return (false, destDirErr);

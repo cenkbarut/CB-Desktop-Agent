@@ -193,6 +193,9 @@ public sealed class ScreenSnapshot
     public bool IsTemporalStoryboard { get; init; }
     public int CropOffsetX { get; init; }
     public int CropOffsetY { get; init; }
+    public int ReferenceFullWidth { get; init; }
+    public int ReferenceFullHeight { get; init; }
+    public bool IsCaptureNearlyBlack { get; init; }
     public DateTimeOffset CapturedAt { get; init; } = DateTimeOffset.UtcNow;
     public long CaptureDurationMs { get; init; }
 }
@@ -290,6 +293,7 @@ public sealed class LatencyStats
     public double MeanMs { get; init; }
     public double MedianMs { get; init; }
     public double P95Ms { get; init; }
+    public double P99Ms { get; init; }
     public double MinMs { get; init; }
     public double MaxMs { get; init; }
 }
