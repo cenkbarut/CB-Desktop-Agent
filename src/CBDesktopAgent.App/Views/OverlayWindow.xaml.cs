@@ -61,6 +61,8 @@ public partial class OverlayWindow : Window
     private Action<string>? _onHeardTranscript;
     private Action<ScreenSnapshot>? _onFrameCaptured;
     private Action<double>? _onMicLevel;
+    private Action? _onSilentCommandInput;
+    private Action<bool>? _onMicRunningChanged;
 
     public OverlayWindow(
         AppSettings settings,
@@ -270,6 +272,15 @@ public partial class OverlayWindow : Window
             AuraScale.ScaleX = s;
             AuraScale.ScaleY = s;
         });
+        _onSilentCommandInput = () => SafeUi(() =>
+        {
+            _lastInteraction = DateTimeOffset.UtcNow;
+            EnsureVisibleAndTopmost(activate: true);
+            TextInputBar.Visibility = Visibility.Visible;
+            TxtUserCommand.Focus();
+            TxtUserCommand.SelectAll();
+        });
+        _onMicRunningChanged = _ => SafeUi(() => UpdateLiveTelemetryPill());
 
         _loc.LanguageChanged += _onLangChanged;
         _orchestrator.VisualStateChanged += _onVisualStateChanged;
@@ -280,8 +291,10 @@ public partial class OverlayWindow : Window
         _budget.BudgetUpdated += _onBudgetUpdated;
         _orchestrator.RealtimeConnectionChanged += _onRealtimeChanged;
         _orchestrator.HeardTranscriptUpdated += _onHeardTranscript;
+        _orchestrator.SilentCommandInputRequested += _onSilentCommandInput;
         _screen.FrameCaptured += _onFrameCaptured;
         _audio.MicLevelChanged += _onMicLevel;
+        _audio.MicrophoneRunningChanged += _onMicRunningChanged;
     }
 
     private void UnwireEvents()
@@ -297,14 +310,18 @@ public partial class OverlayWindow : Window
         if (_onBudgetUpdated != null) _budget.BudgetUpdated -= _onBudgetUpdated;
         if (_onRealtimeChanged != null) _orchestrator.RealtimeConnectionChanged -= _onRealtimeChanged;
         if (_onHeardTranscript != null) _orchestrator.HeardTranscriptUpdated -= _onHeardTranscript;
+        if (_onSilentCommandInput != null) _orchestrator.SilentCommandInputRequested -= _onSilentCommandInput;
         if (_onFrameCaptured != null) _screen.FrameCaptured -= _onFrameCaptured;
         if (_onMicLevel != null) _audio.MicLevelChanged -= _onMicLevel;
+        if (_onMicRunningChanged != null) _audio.MicrophoneRunningChanged -= _onMicRunningChanged;
     }
 
     public void ApplyLocalization()
     {
         FlowDirection = _loc.CurrentFlowDirection;
-        // Icon-first micro dock: expose full localized tooltips AND UIA AutomationProperties.Name!
+        // Icon-first micro dock & header buttons: expose full 12-language tooltips AND UIA AutomationProperties.Name!
+        OrbHandle.ToolTip = _loc["tip_orb"];
+        ElevatedBadge.ToolTip = _loc["tip_admin"];
         BtnMic.ToolTip = _loc["btn_mic"];
         System.Windows.Automation.AutomationProperties.SetName(BtnMic, _loc["btn_mic"]);
         BtnScreen.ToolTip = _loc["btn_screen"];
@@ -315,6 +332,14 @@ public partial class OverlayWindow : Window
         System.Windows.Automation.AutomationProperties.SetName(BtnControl, _loc["btn_control"]);
         BtnStop.ToolTip = $"{_loc["btn_stop"]} (Ctrl+Alt+Shift+Esc)";
         System.Windows.Automation.AutomationProperties.SetName(BtnStop, _loc["btn_stop"]);
+        BtnToggleInput.ToolTip = _loc["menu_text_input"];
+        BtnQuickInput.ToolTip = _loc["menu_text_input"];
+        BtnHistory.ToolTip = _loc["btn_history"];
+        BtnSettings.ToolTip = _loc["btn_settings"];
+        BtnToggleDetailedHud.ToolTip = _loc["tip_toggle_hud"];
+        BtnCopyText.ToolTip = _loc["tip_copy"];
+        BtnExpandText.ToolTip = _loc["tip_expand"];
+        BtnMinimizeToOrb.ToolTip = _loc["tip_minimize"];
         System.Windows.Automation.AutomationProperties.SetName(TxtUserCommand, _loc["btn_send"]);
 
         LblTakeoverText.Text = _loc["takeover_notice"];
@@ -590,18 +615,22 @@ public partial class OverlayWindow : Window
 
     private void Orb_MouseRightButtonUp(object sender, MouseButtonEventArgs e)
     {
-        var menu = new ContextMenu();
+        var menu = new ContextMenu { FlowDirection = _loc.CurrentFlowDirection };
         var mHudMode = new MenuItem
         {
-            Header = _settings.CompactOrbHudMode ? "Detaylı Kontrol Modunu Aç" : "Kompakt Küre Moduna Geç"
+            Header = _settings.CompactOrbHudMode ? _loc["menu_detailed_hud"] : _loc["menu_compact_hud"]
         };
         mHudMode.Click += (_, _) => ToggleDetailedHudMode();
-        var mWrite = new MenuItem { Header = "Yazılı Komut Kutusu" };
+        var mWrite = new MenuItem { Header = _loc["menu_text_input"] };
         mWrite.Click += (_, _) =>
         {
             ExpandFromShrink();
             TextInputBar.Visibility = TextInputBar.Visibility == Visibility.Visible ? Visibility.Collapsed : Visibility.Visible;
-            if (TextInputBar.Visibility == Visibility.Visible) TxtUserCommand.Focus();
+            if (TextInputBar.Visibility == Visibility.Visible)
+            {
+                Activate();
+                TxtUserCommand.Focus();
+            }
         };
         var mSettings = new MenuItem { Header = _loc["btn_settings"] };
         mSettings.Click += (_, _) => _openSettings();
@@ -676,7 +705,7 @@ public partial class OverlayWindow : Window
         }
         _lastInteraction = DateTimeOffset.UtcNow;
         _settings.ComputerControlEnabled = BtnControl.IsChecked == true;
-        if (!_settings.ComputerControlEnabled) _orchestrator.EmergencyStop("Bilgisayar kontrolü kapalı.");
+        if (!_settings.ComputerControlEnabled) _orchestrator.EmergencyStop(_loc["msg_control_disabled"]);
         _settings.Save();
     }
 
@@ -685,7 +714,7 @@ public partial class OverlayWindow : Window
         if (CBDesktopAgent.Core.Automation.ComputerUseEngine.IsAgentSynthesizingMouseInput)
             return;
         _lastInteraction = DateTimeOffset.UtcNow;
-        _orchestrator.EmergencyStop("Kullanıcı tarafından durduruldu.");
+        _orchestrator.EmergencyStop(_loc["msg_task_stopped"]);
     }
 
     private void BtnToggleInput_Click(object sender, RoutedEventArgs e)

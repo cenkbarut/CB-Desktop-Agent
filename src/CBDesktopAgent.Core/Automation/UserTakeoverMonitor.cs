@@ -24,6 +24,7 @@ public sealed class UserTakeoverMonitor : IDisposable
 
     public event Action<string>? UserTakeoverDetected;
     public event Action? EmergencyStopTriggered;
+    public event Action? SilentCommandInputRequested;
 
     public bool IsRunning => _hookThread != null && _hookThread.IsAlive;
 
@@ -185,6 +186,11 @@ public sealed class UserTakeoverMonitor : IDisposable
                 if (info.vkCode == 0x1B && IsPressed(0x11) && IsPressed(0x12) && IsPressed(0x10))
                 {
                     Task.Run(() => EmergencyStopTriggered?.Invoke());
+                }
+                // Global Silent Written Command Shortcut: Ctrl + Alt + Space -> opens/focuses overlay command box WITHOUT triggering Takeover!
+                else if (info.vkCode == 0x20 && IsPressed(0x11) && IsPressed(0x12) && !IsPressed(0x10))
+                {
+                    Task.Run(() => SilentCommandInputRequested?.Invoke());
                 }
                 else if (_isAgentExecuting && _pauseOnUserInput && !IsOwnProcessWindowHandle(GetForegroundWindow()))
                 {

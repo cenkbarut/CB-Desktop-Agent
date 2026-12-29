@@ -29,11 +29,31 @@ public sealed class TranscribeClient
     private readonly DpapiSecretStore _secrets;
     private readonly CostBudgetTracker _budget;
 
-    private const string DomainPromptHint =
-        "Windows bilgisayar komutları: Chrome, Brave, YouTube, Kanal D, Chess.com, Human Benchmark, Aim Trainer, " +
-        "Sequence Memory, Reaction Time, Typing Test, Click Speed, Color Match, Save score, Try again, Start, " +
-        "New Game, Restart, Play, Pause, Tam ekran, yeni sekme, geri gel, aşağı in, imleci çek, kendini kapat, " +
-        "onaylıyorum, dur, durdur, yeterli, iptal, kapat, aç, tıkla, sesi yükselt, sesi kıs, silme, hafıza.";
+    // Language-neutral global app/brand hints (NEVER biases non-Turkish speech toward Turkish words when language == "auto"!)
+    private const string NeutralDomainPromptHint =
+        "Desktop commands & apps: Chrome, Brave, Edge, Firefox, YouTube, ChatGPT, Gmail, WhatsApp, Telegram, Steam, Minecraft, Chess.com, Lichess, VS Code, Notepad.";
+
+    private static string GetLanguageMatchedPromptHint(string? langCode)
+    {
+        var code = (langCode ?? "auto").Trim().ToLowerInvariant();
+        if (code.Length > 2 && code.Contains('-')) code = code[..2];
+        return code switch
+        {
+            "tr" => NeutralDomainPromptHint + " Komutlar: tam ekran, yeni sekme, geri gel, aşağı in, yukarı çık, kendini kapat, onaylıyorum, dur, durdur, iptal, kapat, aç, tıkla, sesi yükselt, sesi kıs.",
+            "en" => NeutralDomainPromptHint + " Commands: full screen, new tab, go back, scroll down, scroll up, close yourself, confirm, stop, cancel, close, open, click, volume up, volume down.",
+            "de" => NeutralDomainPromptHint + " Befehle: Vollbild, neuer Tab, zurück, runterscrollen, hochscrollen, bestätigen, stopp, abbrechen, schließen, öffnen, lauter, leiser.",
+            "fr" => NeutralDomainPromptHint + " Commandes : plein écran, nouvel onglet, retour, défiler, confirmer, arrêter, annuler, fermer, ouvrir, volume.",
+            "es" => NeutralDomainPromptHint + " Comandos: pantalla completa, nueva pestaña, atrás, bajar, subir, confirmar, detener, cancelar, cerrar, abrir, volumen.",
+            "it" => NeutralDomainPromptHint + " Comandi: schermo intero, nuova scheda, indietro, scorri, conferma, stop, annulla, chiudi, apri, volume.",
+            "pt" => NeutralDomainPromptHint + " Comandos: tela cheia, nova aba, voltar, rolar, confirmar, parar, cancelar, fechar, abrir, volume.",
+            "ru" => NeutralDomainPromptHint + " Команды: полный экран, новая вкладка, назад, прокрутить, подтвердить, стоп, отмена, закрыть, открыть, громкость.",
+            "hy" => NeutralDomainPromptHint + " Հրամաններ՝ նոր ներդիր, հետ, իջեցնել, հաստատել, կանգ, փակել, բացել, ձայն։",
+            "ar" => NeutralDomainPromptHint + " أوامر: تبويب جديد، رجوع، تمرير، تأكيد، توقف، إلغاء، إغلاق، فتح، الصوت.",
+            "zh" => NeutralDomainPromptHint + " 命令：全屏、新标签页、后退、向下滚动、向上滚动、确认、停止、取消、关闭、打开、音量。",
+            "ja" => NeutralDomainPromptHint + " コマンド：全画面、新しいタブ、戻る、スクロール、確認、停止、キャンセル、閉じる、開く、音量。",
+            _ => NeutralDomainPromptHint
+        };
+    }
 
     public TranscribeClient(HttpClient http, AppSettings settings, DpapiSecretStore secrets, CostBudgetTracker budget)
     {
@@ -67,7 +87,8 @@ public sealed class TranscribeClient
         var sw = Stopwatch.StartNew();
 
         byte[] wavBytes = BuildWav24kMono16(pcm24kMonoBytes);
-        string combinedPrompt = BuildEffectivePrompt(dynamicContextHints);
+        string effectiveLang = !string.IsNullOrWhiteSpace(languageOverride) ? languageOverride : _settings.AiCommandLanguage;
+        string combinedPrompt = BuildEffectivePrompt(dynamicContextHints, effectiveLang);
 
         // Try primary gpt-transcribe; transparently fallback to gpt-4o-mini-transcribe if an account hasn't enabled gpt-transcribe yet
         var primary = await SendTranscribeRequestAsync(apiKey, _settings.TranscribeModelId, wavBytes, durationSec, languageOverride, combinedPrompt, ct).ConfigureAwait(false);
@@ -94,11 +115,12 @@ public sealed class TranscribeClient
         return new TranscriptionResult(true, primary.Text, durationSec, sw.ElapsedMilliseconds, estCost);
     }
 
-    public static string BuildEffectivePrompt(string? dynamicContextHints)
+    public static string BuildEffectivePrompt(string? dynamicContextHints, string? languageCode = "auto")
     {
+        string baseHint = GetLanguageMatchedPromptHint(languageCode);
         if (string.IsNullOrWhiteSpace(dynamicContextHints))
-            return DomainPromptHint;
-        var merged = $"{DomainPromptHint} Ekrandaki/hafızadaki isimler: {dynamicContextHints.Trim()}";
+            return baseHint;
+        var merged = $"{baseHint} Visible UI: {dynamicContextHints.Trim()}";
         return merged.Length <= 580 ? merged : merged[..580];
     }
 

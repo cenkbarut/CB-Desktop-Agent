@@ -31,6 +31,35 @@ public sealed class LocalizationService
 
     private Dictionary<string, string> _current = new(StringComparer.OrdinalIgnoreCase);
     private Dictionary<string, string> _fallbackEn = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, Dictionary<string, string>> CachedLocales = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Thread-safe, zero-allocation cached localized string lookup for any of the 12 supported languages
+    /// (with clean English fallback for unknown codes — NEVER falls back to Turkish for non-Turkish users!).
+    /// </summary>
+    public static string GetForLanguage(string? languageCode, string key)
+    {
+        var code = NormalizeLanguageCode(languageCode);
+        var dict = CachedLocales.GetOrAdd(code, LoadLocaleDictionary);
+        if (dict.TryGetValue(key, out var val) && !string.IsNullOrEmpty(val))
+            return val;
+        var en = CachedLocales.GetOrAdd("en", LoadLocaleDictionary);
+        return en.TryGetValue(key, out var fb) && !string.IsNullOrEmpty(fb) ? fb : key;
+    }
+
+    public static string FormatForLanguage(string? languageCode, string key, params object[] args)
+    {
+        var template = GetForLanguage(languageCode, key);
+        try { return args.Length > 0 ? string.Format(template, args) : template; }
+        catch { return template; }
+    }
+
+    public static string NormalizeLanguageCode(string? code)
+    {
+        var norm = (code ?? "en").Trim().ToLowerInvariant();
+        if (norm.Length > 2 && norm.Contains('-')) norm = norm[..2];
+        return SupportedLanguages.Any(l => l.Code == norm) ? norm : "en";
+    }
 
     public string CurrentLanguageCode { get; private set; } = "en";
     public bool IsRightToLeft => SupportedLanguages.FirstOrDefault(l => l.Code == CurrentLanguageCode)?.IsRtl ?? false;

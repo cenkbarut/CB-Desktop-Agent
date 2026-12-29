@@ -219,7 +219,7 @@ public sealed class ComputerUseEngine
                     }
                 }
                 var actionSnap = referenceSnapshot;
-                var (risk, category, reason) = _safety.EvaluateAction(action, fgTitle, userTaskContext, fgProc);
+                var (risk, category, reason) = _safety.EvaluateAction(action, fgTitle, userTaskContext, fgProc, _settings.UiLanguage);
                 if (action.Type is "click" or "double_click" or "right_click" or "middle_click" or "rapid_click" or "drag" or "ui_invoke" &&
                     action.X is int x && action.Y is int y)
                 {
@@ -328,7 +328,7 @@ public sealed class ComputerUseEngine
                                 });
                                 break;
                             }
-                            var observed = _safety.EvaluateAction(new DesktopAction { Type = "click", TargetName = actual }, fgTitle, userTaskContext, fgProc);
+                            var observed = _safety.EvaluateAction(new DesktopAction { Type = "click", TargetName = actual }, fgTitle, userTaskContext, fgProc, _settings.UiLanguage);
                             if (risk == ActionRiskLevel.SafeAuto || observed.Risk == ActionRiskLevel.Blocked)
                                 (risk, category, reason) = observed;
                         }

@@ -48,10 +48,12 @@ public sealed class TrayIconService : IDisposable
         menu.Items.Add(_mStop);
         menu.Items.Add(_mExit);
 
+        var v = typeof(TrayIconService).Assembly.GetName().Version;
+        var ver = v != null ? $"{v.Major}.{v.Minor}.{Math.Max(0, v.Build)}" : "2.0.1";
         _notifyIcon = new NotifyIcon
         {
             Icon = appIcon ?? SystemIcons.Application,
-            Text = "CB Desktop Agent v1.0",
+            Text = $"CB Desktop Agent v{ver}",
             Visible = true,
             ContextMenuStrip = menu
         };

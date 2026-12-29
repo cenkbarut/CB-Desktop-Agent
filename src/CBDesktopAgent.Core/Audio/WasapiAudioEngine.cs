@@ -69,6 +69,7 @@ public sealed class WasapiAudioEngine : IDisposable
     public event Action<double>? MicLevelChanged;
     public event Action<double>? SystemAudioLevelChanged;
     public event Action<string>? AudioError;
+    public event Action<bool>? MicrophoneRunningChanged;
 
     public WasapiAudioEngine(AppSettings settings)
     {
@@ -207,13 +208,17 @@ public sealed class WasapiAudioEngine : IDisposable
         }
     }
 
-    public void StartMicrophone()
+    public void StartMicrophone(bool forceRestart = false)
     {
         lock (_micLock)
         {
             if (_disposed) return;
             _micDesiredRunning = true;
-            if (IsMicrophoneRunning) return;
+            if (IsMicrophoneRunning)
+            {
+                if (!forceRestart) return;
+                StopMicrophoneInternal();
+            }
             try
             {
                 _micResamplePos = 0;
@@ -228,7 +233,15 @@ public sealed class WasapiAudioEngine : IDisposable
                 MMDevice? device = null;
                 if (!string.IsNullOrWhiteSpace(_settings.SelectedMicrophoneDeviceId))
                 {
-                    try { device = enumerator.GetDevice(_settings.SelectedMicrophoneDeviceId); } catch { }
+                    try
+                    {
+                        var candidate = enumerator.GetDevice(_settings.SelectedMicrophoneDeviceId);
+                        if (candidate.State == DeviceState.Active)
+                            device = candidate;
+                        else
+                            candidate.Dispose();
+                    }
+                    catch { }
                 }
                 device ??= GetPreferredCaptureDevice(enumerator);
 
@@ -237,6 +250,7 @@ public sealed class WasapiAudioEngine : IDisposable
                 _micCapture.RecordingStopped += OnMicRecordingStopped;
                 _micCapture.StartRecording();
                 IsMicrophoneRunning = true;
+                MicrophoneRunningChanged?.Invoke(true);
             }
             catch (Exception ex)
             {
@@ -270,12 +284,14 @@ public sealed class WasapiAudioEngine : IDisposable
             catch { }
             _micCapture = null;
         }
+        bool wasRunning = IsMicrophoneRunning;
         IsMicrophoneRunning = false;
         _micSpeaking = false;
         _preSpeechRing.Clear();
-            _preSpeechBytes = 0;
+        _preSpeechBytes = 0;
         _utteranceBuffer.SetLength(0);
         CurrentMicLevel = 0;
+        if (wasRunning) MicrophoneRunningChanged?.Invoke(false);
     }
 
     public void StartSystemAudio()
@@ -493,14 +509,17 @@ public sealed class WasapiAudioEngine : IDisposable
 
         if (shouldRecover)
         {
+            MicrophoneRunningChanged?.Invoke(false);
             int attempt = Interlocked.Increment(ref _micRecoveryAttempts);
-            if (attempt <= 3)
+            // Exponential backoff (1s -> 2s -> 4s -> 8s = 15s window) so Bluetooth headsets & wake-from-sleep recover cleanly!
+            if (attempt <= 4)
             {
+                int delayMs = 1000 * (1 << (attempt - 1));
                 _ = Task.Run(async () =>
                 {
                     try
                     {
-                        await Task.Delay(600 * attempt).ConfigureAwait(false);
+                        await Task.Delay(delayMs).ConfigureAwait(false);
                         if (_micDesiredRunning && !_disposed)
                         {
                             lock (_micLock) StopMicrophoneInternal();

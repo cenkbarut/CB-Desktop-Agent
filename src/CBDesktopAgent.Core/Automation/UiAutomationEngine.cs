@@ -477,7 +477,7 @@ public sealed class UiAutomationEngine
         return CloseHandles([hwnd]);
     }
 
-    private static string[] ExpandAppMatchTokens(string raw)
+    internal static string[] ExpandAppMatchTokens(string raw)
     {
         var lower = (raw ?? string.Empty).Trim().ToLowerInvariant();
         if (lower.Contains("not defter") || lower.Contains("notepad"))
@@ -492,7 +492,9 @@ public sealed class UiAutomationEngine
             return new[] { "taskmgr", "görev yöneticisi", "task manager" };
         if (lower.Contains("steam"))
             return new[] { "steam", "steamwebhelper" };
-        if (lower.Contains("chrome") || lower.Contains("tarayıcı") || lower.Contains("google"))
+        if (lower.Contains("tarayıcı") || lower == "browser")
+            return new[] { "brave", "chrome", "msedge", "firefox", "opera", "vivaldi", "google chrome", "microsoft edge" };
+        if (lower.Contains("chrome") || lower.Contains("google"))
             return new[] { "chrome", "google chrome" };
         if (lower.Contains("brave"))
             return new[] { "brave", "brave browser" };

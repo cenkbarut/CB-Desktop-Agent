@@ -118,11 +118,11 @@ public sealed class ElevationService
 
         try
         {
-            // Explorer runs at Medium Integrity for the interactive user; launching via explorer drops elevation cleanly
+            // Explorer runs at Medium Integrity for the interactive user; pass --standard-session so single-instance mutex handoff is seamless
             Process.Start(new ProcessStartInfo
             {
                 FileName = "explorer.exe",
-                Arguments = $"\"{exePath}\"",
+                Arguments = $"\"{exePath}\" --standard-session",
                 UseShellExecute = true
             });
             return true;

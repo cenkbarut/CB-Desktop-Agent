@@ -18,10 +18,10 @@
 
         <StackPanel HorizontalAlignment="Center">
             <!-- 1. Sleek Compact Floating AI Orb (52x52 Draggable Handle) -->
-            <Grid Width="52" Height="52" HorizontalAlignment="Center" Cursor="SizeAll"
+            <Grid x:Name="OrbHandle" Width="52" Height="52" HorizontalAlignment="Center" Cursor="SizeAll"
                   MouseLeftButtonDown="Orb_MouseLeftButtonDown"
                   MouseRightButtonUp="Orb_MouseRightButtonUp"
-                  ToolTip="CB Desktop Agent — Sürükle / Çift Tıkla Küçült / Sağ Tık Menü">
+                  ToolTip="CB Desktop Agent — Drag / Double-Click Shrink / Right-Click Menu">
                 <!-- Ambient voice-reactive outer pulse halo -->
                 <Ellipse x:Name="AuraRing" Width="50" Height="50" StrokeThickness="1.3"
                          Stroke="#10E89A" Opacity="0.42">

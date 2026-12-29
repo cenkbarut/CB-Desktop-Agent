@@ -5,6 +5,7 @@ using System.Text;
 using System.Text.Json.Nodes;
 using CBDesktopAgent.Core.Audio;
 using CBDesktopAgent.Core.Automation;
+using CBDesktopAgent.Core.Localization;
 using CBDesktopAgent.Core.Models;
 using CBDesktopAgent.Core.OpenAI;
 using CBDesktopAgent.Core.Security;
@@ -67,6 +68,7 @@ public sealed class AgentOrchestrator : IDisposable
     private readonly object _diagLock = new();
     private CancellationTokenSource? _activeTaskCts;
     private TaskCompletionSource<bool>? _takeoverResumeTcs;
+    private ConfirmationRequest? _pendingActionConfirmation;
     private ConfirmationRequest? _pendingSelfShutdown;
     private DateTimeOffset _pendingSelfShutdownAtUtc;
     private int _selfShutdownPromptHandled;
@@ -75,8 +77,10 @@ public sealed class AgentOrchestrator : IDisposable
     private string _pendingPcPowerKind = string.Empty;
     private int _pcPowerPromptHandled;
     internal static Func<string, bool>? PcPowerExecutorOverride;
+    internal static int ConfirmationAutoExpireMs = 30_000;
     private volatile bool _isDesktopTaskActive;
     private volatile bool _isContinuousLoopActive;
+    private volatile bool _microphoneStartAttempted;
     private string _activeTaskGoal = string.Empty;
     private string _recentSystemAudioNote = string.Empty;
 
@@ -92,6 +96,7 @@ public sealed class AgentOrchestrator : IDisposable
     public event Action? TakeoverPromptCleared;
     public event Action<TaskHistoryEntry>? TaskCompleted;
     public event Action? SelfShutdownRequested;
+    public event Action? SilentCommandInputRequested;
 
     public MetricsCollector Metrics => _metrics;
     public bool IsDesktopTaskActive => _isDesktopTaskActive;
@@ -99,8 +104,11 @@ public sealed class AgentOrchestrator : IDisposable
         ? (_settings.MicrophoneEnabled && _secrets.HasApiKey())
         : _realtime.IsConnected;
     public string VoiceStatusLabel => _settings.VoiceEngine == VoiceEngineMode.TranscribeStt
-        ? (_settings.MicrophoneEnabled ? "STT ✓" : "STT off")
+        ? (_settings.MicrophoneEnabled ? ((!_microphoneStartAttempted || _audio.IsMicrophoneRunning) ? "STT ✓" : "STT ⚠") : "STT off")
         : (_realtime.IsConnected ? "WS ✓" : "WS —");
+
+    private string L(string key) => LocalizationService.GetForLanguage(_settings.UiLanguage, key);
+    private string LF(string key, params object[] args) => LocalizationService.FormatForLanguage(_settings.UiLanguage, key, args);
 
     public List<string> GetRecentDiagnostics()
     {
@@ -204,6 +212,7 @@ public sealed class AgentOrchestrator : IDisposable
         _audio.UserUtteranceCaptured += (pcm, duration, _) => QueueSpeech(pcm, duration);
 
         _audio.AudioError += err => LogDiag($"[Audio] {err}");
+        _audio.MicrophoneRunningChanged += _ => RealtimeConnectionChanged?.Invoke(VoiceStatusLabel);
 
         _audio.Pcm24kAudioChunkReady += (pcm, source) =>
         {
@@ -288,7 +297,8 @@ public sealed class AgentOrchestrator : IDisposable
             TakeoverPromptShown?.Invoke(src);
         };
 
-        _takeover.EmergencyStopTriggered += () => EmergencyStop("Global acil durdurma kısayolu tetiklendi.");
+        _takeover.EmergencyStopTriggered += () => EmergencyStop(L("msg_task_stopped"));
+        _takeover.SilentCommandInputRequested += () => SilentCommandInputRequested?.Invoke();
     }
 
     public async Task StartAsync()
@@ -298,7 +308,10 @@ public sealed class AgentOrchestrator : IDisposable
             _screen.Start();
 
         if (_settings.MicrophoneEnabled)
+        {
+            _microphoneStartAttempted = true;
             _audio.StartMicrophone();
+        }
 
         if (_settings.SystemAudioEnabled)
             _audio.StartSystemAudio();
@@ -310,22 +323,24 @@ public sealed class AgentOrchestrator : IDisposable
         SetState(_settings.MicrophoneEnabled ? AgentVisualState.Listening : AgentVisualState.Idle);
     }
 
-    public async Task SetMicrophoneEnabledAsync(bool enabled)
+    public async Task SetMicrophoneEnabledAsync(bool enabled, bool forceRestart = false)
     {
         _settings.MicrophoneEnabled = enabled;
         _settings.Save();
         if (enabled)
         {
-            _audio.StartMicrophone();
+            _microphoneStartAttempted = true;
+            _audio.StartMicrophone(forceRestart: forceRestart);
             await EnsureRealtimeConnectionAsync().ConfigureAwait(false);
             if (!_isDesktopTaskActive) SetState(AgentVisualState.Listening);
         }
         else
         {
+            _microphoneStartAttempted = false;
             Interlocked.Increment(ref _epoch);
             _audio.StopMicrophone();
             await _realtime.DisconnectAsync().ConfigureAwait(false);
-            RealtimeConnectionChanged?.Invoke("Mic off");
+            RealtimeConnectionChanged?.Invoke(VoiceStatusLabel);
             if (!_isDesktopTaskActive) SetState(AgentVisualState.Idle);
         }
     }
@@ -484,14 +499,14 @@ public sealed class AgentOrchestrator : IDisposable
         _takeover.Stop();
     }
 
-    public void EmergencyStop(string reason = "Kullanıcı tarafından durduruldu.")
+    public void EmergencyStop(string? reason = null)
     {
-        StopActiveTaskInternal(reason, isErrorOrHardStop: true);
+        StopActiveTaskInternal(string.IsNullOrWhiteSpace(reason) ? L("msg_task_stopped") : reason, isErrorOrHardStop: true);
     }
 
-    public void StopCurrentTaskGracefully(string reason = "Tamam, görevi durdurdum.", bool quiet = false)
+    public void StopCurrentTaskGracefully(string? reason = null, bool quiet = false)
     {
-        StopActiveTaskInternal(reason, isErrorOrHardStop: false, quiet: quiet);
+        StopActiveTaskInternal(string.IsNullOrWhiteSpace(reason) ? L("msg_task_stopped") : reason, isErrorOrHardStop: false, quiet: quiet);
     }
 
     private void StopActiveTaskInternal(string reason, bool isErrorOrHardStop, bool quiet = false)
@@ -542,7 +557,7 @@ public sealed class AgentOrchestrator : IDisposable
                 UiAutomationEngine.TryFocus(_screen.LastExternalWindowHandle);
             }
             SetState(AgentVisualState.Thinking);
-            AssistantStreamUpdated?.Invoke("Kontrol devralındı, kaldığım yerden devam ediyorum...", true);
+            AssistantStreamUpdated?.Invoke(L("msg_takeover_resumed"), true);
             LogDiag("[Takeover] User handed control back to agent -> resuming task seamlessly.");
             tcs?.TrySetResult(true);
         }
@@ -559,25 +574,26 @@ public sealed class AgentOrchestrator : IDisposable
                 }
             }
             SetState(_settings.MicrophoneEnabled ? AgentVisualState.Listening : AgentVisualState.Idle);
-            AssistantStreamUpdated?.Invoke("Kontrol sende. Yeni bir talimat verdiğinde buradayım.", true);
+            AssistantStreamUpdated?.Invoke(L("msg_takeover_user_kept"), true);
         }
     }
 
     internal static bool IsTakeoverKeepControlCommand(string cmd)
     {
-        var lower = Regex.Replace((cmd ?? string.Empty).Trim().Replace('’', '\'').Replace('İ', 'i').ToLowerInvariant(), @"[.,!?;:]+$", "").Trim();
+        var lower = Regex.Replace((cmd ?? string.Empty).Trim().Replace('’', '\'').Replace('İ', 'i').ToLowerInvariant(), @"[.,!?;:。！？]+$", "").Trim();
         if (lower.Length == 0 || lower.Length > 84) return false;
         return Regex.IsMatch(lower,
-            @"^(?:(?:tamam|yok|hayır|dur|bırak)\s+)?(?:kendim\s+devam(?:\s+ed\w*)?|ben\s+devam(?:\s+ed\w*)?|bende\s+kalsın|kontrol\s+bende(?:\s+kalsın)?|ben\s+yaparım|ben\s+yapayım|ben\s+oynayayım|ben\s+oynarım|ben\s+halled\w*|bırak\s+(?:ben|kendim|bana)\b.*|bana\s+(?:sal|bırak)|sal\s+bana|kontrolü\s+bana\s+ver|continue\s+myself|i'?ll\s+continue|keep\s+control|i\s+got\s+it|let\s+me\s+play|leave\s+it\s+to\s+me|hand\s+it\s+over)$")
-            || Regex.IsMatch(lower, @"\b(?:bana\s+sal|sal\s+bana|bırak\s+bana|bana\s+bırak|ben\s+oynayayım|kontrolü\s+bana\s+ver|let\s+me\s+play|leave\s+it\s+to\s+me)\b");
+            @"^(?:(?:tamam|yok|hayır|dur|bırak)\s+)?(?:kendim\s+devam(?:\s+ed\w*)?|ben\s+devam(?:\s+ed\w*)?|bende\s+kalsın|kontrol\s+bende(?:\s+kalsın)?|ben\s+yaparım|ben\s+yapayım|ben\s+oynayayım|ben\s+oynarım|ben\s+halled\w*|bırak\s+(?:ben|kendim|bana)\b.*|bana\s+(?:sal|bırak)|sal\s+bana|kontrolü\s+bana\s+ver|continue\s+myself|i'?ll\s+continue|keep\s+control|i\s+got\s+it|let\s+me\s+play|leave\s+it\s+to\s+me|hand\s+it\s+over|ich\s+mache\s+weiter|lass\s+mich|je\s+continue|laisse-moi|sigo\s+yo|déjame|continuo\s+io|eu\s+continuo|я\s+сам|я\s+продолжу|ես\s+ինքս)$")
+            || Regex.IsMatch(lower, @"\b(?:bana\s+sal|sal\s+bana|bırak\s+bana|bana\s+bırak|ben\s+oynayayım|kontrolü\s+bana\s+ver|let\s+me\s+play|leave\s+it\s+to\s+me)\b|سأكمل\s+بنفسي|我自己来|自分で続ける");
     }
 
     internal static bool IsTakeoverHandBackCommand(string cmd)
     {
-        var lower = Regex.Replace((cmd ?? string.Empty).Trim().ToLowerInvariant(), @"[.,!?;:]+$", "").Trim();
+        var lower = Regex.Replace((cmd ?? string.Empty).Trim().ToLowerInvariant(), @"[.,!?;:。！？]+$", "").Trim();
         if (lower.Length == 0 || lower.Length > 64 || IsTakeoverKeepControlCommand(lower)) return false;
         return Regex.IsMatch(lower,
-            @"^(?:(?:tamam|ok|okay|hadi|evet|peki|buyur|al)\s+)?(?:ajana\s+bırak|sana\s+bırak\w*|kontrol\s+sende|sende|devral\w*|kaldığın\s+yerden\s+devam(?:\s+et\w*)?|devam\s+et(?:\s+lütfen|ebilirsin)?|devam\s+edebilirsin|devam|leave\s+(?:it\s+)?to\s+(?:the\s+)?agent|hand\s+(?:it\s+)?back|resume|continue|go\s+ahead|your\s+turn|take\s+over)$");
+            @"^(?:(?:tamam|ok|okay|hadi|evet|peki|buyur|al)\s+)?(?:ajana\s+bırak|sana\s+bırak\w*|kontrol\s+sende|sende|devral\w*|kaldığın\s+yerden\s+devam(?:\s+et\w*)?|devam\s+et(?:\s+lütfen|ebilirsin)?|devam\s+edebilirsin|devam|leave\s+(?:it\s+)?to\s+(?:the\s+)?agent|hand\s+(?:it\s+)?back|resume|continue|go\s+ahead|your\s+turn|take\s+over|übernimm|mach\s+weiter|reprends|toma\s+el\s+control|continúa|continua\s+tu|pode\s+continuar|продолжай|возьми\s+управление|շարունակիր)$")
+            || Regex.IsMatch(lower, @"^(?:تولَّ?\s+التحكم|أكمل|交给你|继续|続けて|任せる)$");
     }
 
     private async Task<bool> WaitForTakeoverDecisionAsync(CancellationToken ct)
@@ -650,7 +666,14 @@ public sealed class AgentOrchestrator : IDisposable
                lower.Contains("teker teker") || lower.Contains("hepsini beğen") ||
                lower.Contains("until i say stop") || lower.Contains("keep going until") ||
                lower.Contains("complete all") || lower.Contains("all challenges") ||
-               lower.Contains("keep playing") || lower.Contains("continuous loop");
+               lower.Contains("keep playing") || lower.Contains("continuous loop") ||
+               lower.Contains("spiel weiter") || lower.Contains("bis ich stopp sage") ||
+               lower.Contains("continue de jouer") || lower.Contains("sigue jugando") ||
+               lower.Contains("continua a giocare") || lower.Contains("continue jogando") ||
+               lower.Contains("продолжай играть") || lower.Contains("играй") ||
+               lower.Contains("խաղա") || lower.Contains("استمر في اللعب") ||
+               lower.Contains("العب") || lower.Contains("继续玩") || lower.Contains("一直玩") ||
+               lower.Contains("プレイして") || lower.Contains("続けて遊んで");
     }
 
     public static bool IsTurboSpeedRequested(string cmd)
@@ -680,24 +703,26 @@ public sealed class AgentOrchestrator : IDisposable
     internal static bool IsSelfShutdownRequest(string text)
     {
         if (string.IsNullOrWhiteSpace(text)) return false;
-        var lower = Regex.Replace(text.Trim().Replace('’', '\'').ToLowerInvariant().TrimEnd('.', '!', '?'), @"\s+", " ");
+        var lower = Regex.Replace(text.Trim().Replace('’', '\'').ToLowerInvariant().TrimEnd('.', '!', '?', '。', '！', '？'), @"\s+", " ");
         // Explicit negations ("kendini kapatma", "asistanı kapatma") must NOT request shutdown
-        if (Regex.IsMatch(lower, @"\b(kapatma|kapanma|çıkma|sonlandırma|don'?t\s+(?:close|shut|quit|exit))\b"))
+        if (Regex.IsMatch(lower, @"\b(kapatma|kapanma|çıkma|sonlandırma|don'?t\s+(?:close|shut|quit|exit)|nicht\s+schließen|ne\s+ferme\s+pas|no\s+cierres|не\s+закрывай)\b|不要关闭|閉じないで"))
             return false;
 
         // Check unmistakable self-targeted shutdown FIRST — supporting BOTH normal ("kendini kapat") AND
-        // inverted Turkish ("of kapat kendini", "kapat kendini diyorum", "brev niye kapatıyorsun kapat kendini")!
+        // inverted Turkish + all 12 supported languages!
         if (Regex.IsMatch(lower,
                 @"\b(?:kendini|kendin|asistan(?:ı|i)?|cb\s*desktop(?:\s*agent)?(?:'?[ıiuü])?)\s+(?:tamamen\s+|artık\s+)?(?:kapat(?:ır\s*mısın|abilir\s*misin|ıyor\s*musun|sana)?|sonlandır(?:ır\s*mısın|abilir\s*misin|sana)?|durdur\s+ve\s+kapat)\b" +
                 @"|\b(?:kapat(?:ır\s*mısın|abilir\s*misin|sana)?|sonlandır(?:ır\s*mısın|sana)?)\s+(?:artık\s+|tamamen\s+)?(?:kendini|kendin|asistan(?:ı|i)?|cb\s*desktop(?:\s*agent)?(?:'?[ıiuü])?)\b" +
                 @"|\b(?:close|shut\s*down|shutdown|quit|exit|terminate)\s+(?:yourself|the\s+assistant|assistant|cb\s*desktop(?:\s*agent)?)\b" +
-                @"|\bshut\s+yourself\s+down\b",
+                @"|\bshut\s+yourself\s+down\b" +
+                @"|\b(?:schließ(?:e)?\s+dich(?:\s+selbst)?|beende\s+dich|beende\s+den\s+assistenten|ferme-toi|quitte\s+l'?assistant|ci[eé]rrate|cierra\s+el\s+asistente|chiuditi|chiudi\s+l'?assistente|feche-se|fechar\s+o\s+assistente|закрой\s+себя|закрой\s+ассистента|փակիր\s+քեզ|փակիր\s+օգնականին)\b" +
+                @"|أغلق\s+نفسك|أغلق\s+المساعد|关闭自己|退出助手|自分を閉じて|アシスタントを終了",
                 RegexOptions.IgnoreCase))
             return true;
 
         // For generic phrases without "kendini / asistan / cb desktop agent" (e.g. "kapan", "uygulamayı tamamen kapat"),
         // never confuse Windows/PC shutdown or closing another app/game/window/tab/media with closing CB Desktop Agent!
-        if (Regex.IsMatch(lower, @"\b(bilgisayar\w*|bilgisiyar\w*|pc|windows|laptop|sistem\w*|oyun\w*|pencere\w*|sekme\w*|sayfa\w*|chrome|brave|edge|tarayıcı\w*|youtube|video\w*|müzi[kğ]\w*|ses\w*|not\s*defteri|hesap\s*makinesi|zip|winrar|klasör\w*|dosya\w*|ekran\w*)\b"))
+        if (Regex.IsMatch(lower, @"\b(bilgisayar\w*|bilgisiyar\w*|pc|windows|laptop|sistem\w*|oyun\w*|pencere\w*|sekme\w*|sayfa\w*|chrome|brave|edge|firefox|tarayıcı\w*|youtube|video\w*|müzi[kğ]\w*|ses\w*|not\s*defteri|hesap\s*makinesi|zip|winrar|klasör\w*|dosya\w*|ekran\w*)\b"))
             return false;
 
         return Regex.IsMatch(lower,
@@ -711,22 +736,26 @@ public sealed class AgentOrchestrator : IDisposable
     internal static (bool IsPowerRequest, string Kind) ParsePcPowerRequest(string text)
     {
         if (string.IsNullOrWhiteSpace(text)) return (false, string.Empty);
-        var lower = Regex.Replace(text.Trim().Replace('’', '\'').ToLowerInvariant().TrimEnd('.', '!', '?'), @"\s+", " ");
-        if (Regex.IsMatch(lower, @"\b(kapatma|yeniden\s+başlatma|don'?t\s+(?:shut|turn\s+off|restart))\b"))
+        var lower = Regex.Replace(text.Trim().Replace('’', '\'').ToLowerInvariant().TrimEnd('.', '!', '?', '。', '！', '？'), @"\s+", " ");
+        if (Regex.IsMatch(lower, @"\b(kapatma|yeniden\s+başlatma|don'?t\s+(?:shut|turn\s+off|restart)|nicht\s+(?:herunterfahren|neu\s+starten)|ne\s+pas\s+éteindre|no\s+apagar|не\s+выключай)\b|不要关机|シャットダウンしないで"))
             return (false, string.Empty);
         if (IsSelfShutdownRequest(lower))
             return (false, string.Empty);
 
         if (Regex.IsMatch(lower,
             @"\b(?:bilgisayar\w*|bilgisiyar\w*|pc(?:'?yi)?|laptop\w*|sistem\w*|windows(?:'?u)?)\s+(?:yeniden\s+başlat\w*|restart\w*)\b" +
-            @"|\b(?:restart|reboot)\s+(?:the\s+)?(?:pc|computer|windows|laptop|system)\b",
+            @"|\b(?:restart|reboot)\s+(?:the\s+)?(?:pc|computer|windows|laptop|system)\b" +
+            @"|\b(?:computer|pc)\s+neu\s+starten\b|\bredémarrer\s+l'?ordinateur\b|\breiniciar\s+(?:el\s+equipo|la\s+computadora|o\s+computador)\b|\briavvia\s+il\s+computer\b|\bперезагрузи\s+компьютер\b|\bվերագործարկիր\s+համակարգիչը\b" +
+            @"|أعد\s+تشغيل\s+الكمبيوتر|重启电脑|パソコンを再起動",
             RegexOptions.IgnoreCase))
             return (true, "restart");
 
         if (Regex.IsMatch(lower,
             @"\b(?:bilgisayar\w*|bilgisiyar\w*|pc(?:'?yi)?|laptop\w*|sistem\w*)\s+(?:tamamen\s+)?(?:kapat(?:ır\s*mısın|abilir\s*misin|sana)?|kapa)\b" +
             @"|\b(?:kapat(?:ır\s*mısın|sana)?)\s+(?:bilgisayar\w*|bilgisiyar\w*|pc(?:'?yi)?|laptop\w*)\b" +
-            @"|\b(?:shut\s*down|shutdown|turn\s+off|power\s+off)\s+(?:the\s+)?(?:pc|computer|windows|laptop|system)\b",
+            @"|\b(?:shut\s*down|shutdown|turn\s+off|power\s+off)\s+(?:the\s+)?(?:pc|computer|windows|laptop|system)\b" +
+            @"|\b(?:computer|pc)\s+(?:herunterfahren|ausschalten)\b|\béteindre\s+l'?ordinateur\b|\bapagar\s+(?:el\s+equipo|la\s+computadora)\b|\bspegni\s+il\s+computer\b|\bdesligar\s+o\s+computador\b|\bвыключи\s+компьютер\b|\bանջատիր\s+համակարգիչը\b" +
+            @"|أوقف\s+تشغيل\s+الكمبيوتر|关闭电脑|关机|パソコンをシャットダウン|パソコンの電源を切",
             RegexOptions.IgnoreCase))
             return (true, "shutdown");
 
@@ -761,19 +790,19 @@ public sealed class AgentOrchestrator : IDisposable
     internal static bool IsSelfShutdownAffirmation(string text)
     {
         if (string.IsNullOrWhiteSpace(text)) return false;
-        var lower = Regex.Replace(text.Trim().Replace('’', '\'').ToLowerInvariant().TrimEnd('.', '!', '?'), @"\s+", " ");
+        var lower = Regex.Replace(text.Trim().Replace('’', '\'').ToLowerInvariant().TrimEnd('.', '!', '?', '。', '！', '？'), @"\s+", " ");
         if (IsSelfShutdownRejection(lower)) return false;
         return Regex.IsMatch(lower,
-            @"^(?:(?:evet|onaylıyorum|onayla|onay|tamam|olur|tabii|tabi|aynen|kesinlikle|doğru|kabul|he|yes|yeah|yep|confirm|confirmed|approve|approved|ok|okay|do\s+it)\b(?:[\s,]+(?:evet|onaylıyorum|onayla|kapat(?:abilirsin|sana)?|kapan|istiyorum|lütfen|kanka|kardeş|hadi|artık|şimdi|kendini|yes|confirm|please|shut\s*down|close)){0,4}|(?:evet\s+)?(?:kendini\s+)?kapat(?:abilirsin|sana)?|shut\s*down|close\s+yourself)$",
+            @"^(?:(?:evet|onaylıyorum|onayla|onay|tamam|olur|tabii|tabi|aynen|kesinlikle|doğru|kabul|he|yes|yeah|yep|confirm|confirmed|approve|approved|ok|okay|do\s+it|ja|bestätigen|einverstanden|oui|confirmer|d'accord|sí|si|confirmar|de\s+acuerdo|sì|conferma|sim|да|подтверждаю|согласен|այո|հաստատել|համաձայն\s+եմ)\b(?:[\s,]+(?:evet|onaylıyorum|onayla|kapat(?:abilirsin|sana)?|kapan|istiyorum|lütfen|kanka|kardeş|hadi|artık|şimdi|kendini|yes|confirm|please|shut\s*down|close|ja|bitte|oui|merci|sí|por\s+favor|да|пожалуйста)){0,4}|(?:evet\s+)?(?:kendini\s+)?kapat(?:abilirsin|sana)?|shut\s*down|close\s+yourself|نعم|موافق|تأكيد|أوافق|是|是的|好的|确认|批准|同意|はい|承認|許可|了解|いいよ)$",
             RegexOptions.IgnoreCase);
     }
 
     internal static bool IsSelfShutdownRejection(string text)
     {
         if (string.IsNullOrWhiteSpace(text)) return false;
-        var lower = Regex.Replace(text.Trim().Replace('’', '\'').ToLowerInvariant().TrimEnd('.', '!', '?'), @"\s+", " ");
+        var lower = Regex.Replace(text.Trim().Replace('’', '\'').ToLowerInvariant().TrimEnd('.', '!', '?', '。', '！', '？'), @"\s+", " ");
         return Regex.IsMatch(lower,
-            @"^(?:hayır|hayir|yok|iptal(?:\s+et)?|vazgeç(?:tim)?|kapatma|kendini\s+kapatma|istemiyorum|kalsın|kal|dur(?:dur)?|gerek\s+yok|boş\s*ver|no|nope|cancel|abort|don'?t(?:\s+close|\s+shut\s*down)?|never\s*mind|stay)(?:[\s,]+(?:hayır|kapatma|iptal|vazgeçtim|istemiyorum|kalsın|kanka|lütfen|no|cancel|stay)){0,3}$",
+            @"^(?:(?:hayır|hayir|yok|iptal(?:\s+et)?|vazgeç(?:tim)?|kapatma|kendini\s+kapatma|istemiyorum|kalsın|kal|dur(?:dur)?|gerek\s+yok|boş\s*ver|no|nope|cancel|abort|decline|reject|don'?t(?:\s+close|\s+shut\s*down)?|never\s*mind|stay|nein|abbrechen|ablehnen|non|annuler|refuser|cancelar|rechazar|annulla|rifiuta|não|nao|recusar|нет|отмена|отклонить|ոչ|չեղարկել|մերժել)(?:[\s,]+(?:hayır|kapatma|iptal|vazgeçtim|istemiyorum|kalsın|kanka|lütfen|no|cancel|stay|nein|non|нет)){0,3}|لا|إلغاء|رفض|否|不|不要|取消|拒绝|いいえ|キャンセル|拒否|やめて)$",
             RegexOptions.IgnoreCase);
     }
 
@@ -785,15 +814,22 @@ public sealed class AgentOrchestrator : IDisposable
             allowed = Regex.Match(userCommand, @"(?i)^(.+?\b(?:yaz\w*|hazırla\w*|aktar\w*|kopyala\w*|koy\w*|ekle\w*|doldur\w*|yapıştır\w*|bırak\w*|aç\w*|göster\w*|seç\w*|write|draft|paste|type|open)\b.*?)\s*(?:[.,;?!]+\s*(?:ama|fakat|but)?|(?:,|ve|de|da|ama|fakat|but))\s*(?:hemen\s+|sakın\s+|ama\s+|böyle\s+|karşı\s+tarafa\s+)*?(?:gönderme|iletme|silme|paylaşma|yayınlama|basma|don'?t\s+send)\b.*$");
         if (!allowed.Success)
         {
-            // Take the LAST negation/abandonment separator so repeated phrases like
-            // "Sen tıklama, tıklama ona, boş ver. Geri gel. Aşağı in biraz bildirimlerde." cleanly extract the follow-up!
-            var matches = Regex.Matches(
+            // Scan all negation/abandonment clause separators from LAST to FIRST without consuming the tail greedily,
+            // so both comma-separated ("Hayır bunu açma, YouTube'u aç." / "Silme, kopyala.") AND chained refusals
+            // ("Sen tıklama, tıklama ona, boş ver. Geri gel. Aşağı in...") extract cleanly while pure refusals return null!
+            var separators = Regex.Matches(
                 userCommand,
-                @"(?i)\b(?:beğenme|yapma|yazma|silme|gönderme|ayıklama|kapatma|tıklama|basma|paylaşma|istemedim|demedim|boş\s*ver|boşver|vazgeç(?:tim)?|forget\s+it|never\s*mind|don't\s+\w+)\b[^.!?;]*?(?:[.!?;]|(?:\s+(?:ama|yerine|but|instead)))\s+(.+)$");
-            if (matches.Count > 0)
-                allowed = matches[^1];
+                @"(?i)\b(?:beğenme|yapma|yazma|silme|gönderme|ayıklama|kapatma|tıklama|basma|paylaşma|açma|dokunma|kaydetme|taşıma|kopyalama|istemedim|demedim|boş\s*ver|boşver|vazgeç(?:tim)?|forget\s+it|never\s*mind|don't\s+\w+)\b[^.!?;,]*?(?:[.!?;,]|(?:\s+(?:ama|yerine|but|instead)))\s+");
+            for (int i = separators.Count - 1; i >= 0; i--)
+            {
+                var tail = userCommand[(separators[i].Index + separators[i].Length)..].Trim().TrimEnd(',', ';', '?', '.');
+                if (string.IsNullOrWhiteSpace(tail)) continue;
+                if (ActionSafetyPolicy.IsExplicitNegationCommand(tail)) continue;
+                if (Regex.IsMatch(tail, @"(?i)^(?:boş\s*ver|boşver|vazgeç(?:tim)?|iptal|hayır|forget\s+it|never\s*mind|cancel)$")) continue;
+                return tail;
+            }
+            return null;
         }
-        if (!allowed.Success) return null;
         var candidate = allowed.Groups[1].Value.Trim().TrimEnd(',', ';', '?', '.');
         if (string.IsNullOrWhiteSpace(candidate) || ActionSafetyPolicy.IsExplicitNegationCommand(candidate))
             return null;
@@ -803,10 +839,10 @@ public sealed class AgentOrchestrator : IDisposable
     public static (bool IsStop, string? FollowupCommand) ParseStopOrCompoundCommand(string cmd)
     {
         var raw = (cmd ?? string.Empty).Trim();
-        var lower = raw.ToLowerInvariant().TrimEnd('.', '!', '?');
+        var lower = raw.ToLowerInvariant().TrimEnd('.', '!', '?', '。', '！', '？');
 
-        // Pure stop phrases (including polite Turkish "Tamam, durur musun?", "Neyse dur bekle", "Tamam, yeterli diyorum. Yeterli, yapmana gerek yok.")
-        var normStop = System.Text.RegularExpressions.Regex.Replace(lower, @"[.,;!?]+", " ");
+        // Pure stop phrases across all 12 languages (instant <1ms $0 stop!)
+        var normStop = System.Text.RegularExpressions.Regex.Replace(lower, @"[.,;!?。！？،]+", " ");
         normStop = System.Text.RegularExpressions.Regex.Replace(normStop, @"\s+", " ").Trim();
         if (normStop is "bunu bırak" or "bunu iptal et" or "dur" or "durdur" or "durur musun" or "durabilir misin" or "durdurur musun"
             or "görevi durdur" or "görevi durdurur musun" or "görevi bırak" or "işlemi durdur" or "işlemi durdurur musun"
@@ -814,11 +850,21 @@ public sealed class AgentOrchestrator : IDisposable
             or "bırak" or "vazgeç" or "vazgeçtim" or "kes" or "dur artık"
             or "tamam dur" or "tamam durur musun" or "tamam durabilir misin" or "tamam durdur" or "tamam bırak" or "tamam yeter"
             or "tamam yeterli" or "tamam gerek yok" or "yeterli gerek yok" or "yapmana gerek yok"
-            or "stop" or "please stop" or "cancel" or "abort" or "stop task" or "stop it" or "enough")
+            or "stop" or "please stop" or "cancel" or "abort" or "stop task" or "stop it" or "enough"
+            or "stopp" or "halt" or "abbrechen" or "bitte stopp" or "aufhören" or "genug"
+            or "arrête" or "arrêtez" or "stoppe" or "annuler" or "ça suffit"
+            or "para" or "detente" or "detener" or "cancelar" or "basta"
+            or "ferma" or "fermati" or "annulla"
+            or "pare" or "parar" or "chega"
+            or "стоп" or "останови" or "остановись" or "отмена" or "хватит"
+            or "կանգ" or "կանգնիր" or "դադարեցրու" or "չեղարկել" or "բավական է"
+            or "توقف" or "أوقف" or "إيقاف" or "إلغاء" or "يكفي"
+            or "停止" or "停" or "停下" or "取消" or "别做了" or "够了"
+            or "止めて" or "止まって" or "キャンセル" or "ストップ" or "やめて")
             return (true, null);
 
         // Urgent repeated / emphatic multi-phrase stop ("Dur dur.", "Neyse dur bekle.", "Tamam, yeterli diyorum.", "çok kötü oynuyorsun bana sal") -> instant <1ms $0 stop!
-        if (Regex.IsMatch(normStop, @"^(?:(?:tamam|tam|hayır|hayir|neyse|lütfen|kanka|abi|hadi|kendine|artık|diyorum|yapmana|gerek|yok|bunu)\s+){0,5}(?:dur|durdur|bekle|bırak|yeter|yeterli|iptal|vazgeç(?:tim)?|stop|cancel|abort)(?:\s+(?:dur|durdur|bekle|bırak|yeter|yeterli|artık|lütfen|kanka|diyorum|yapmana|gerek|yok|kendine|tamam|neyse|stop|cancel)){0,12}$"))
+        if (Regex.IsMatch(normStop, @"^(?:(?:tamam|tam|hayır|hayir|neyse|lütfen|kanka|abi|hadi|kendine|artık|diyorum|yapmana|gerek|yok|bunu)\s+){0,5}(?:dur|durdur|bekle|bırak|yeter|yeterli|iptal|vazgeç(?:tim)?|stop|stopp|cancel|abort)(?:\s+(?:dur|durdur|bekle|bırak|yeter|yeterli|artık|lütfen|kanka|diyorum|yapmana|gerek|yok|kendine|tamam|neyse|stop|stopp|cancel)){0,12}$"))
             return (true, null);
 
         // Natural Turkish & English control-handover stop ("çok kötü oynuyorsun bana sal", "sal bana", "bırak ben oynayayım", "kontrolü bana ver", "let me play") -> instant <1ms $0 stop!
@@ -826,10 +872,10 @@ public sealed class AgentOrchestrator : IDisposable
             Regex.IsMatch(normStop, @"\b(?:bana\s+sal|sal\s+bana|bırak\s+bana|bana\s+bırak|ben\s+oynayayım|kontrolü\s+bana\s+ver|sal\s+gitsin|let\s+me\s+play|leave\s+it\s+to\s+me|hand\s+it\s+over)\b"))
             return (true, null);
 
-        // Compound stop + follow-up (e.g. "satranç görevini bırak ve kapat", "bunu iptal et sonra youtube aç", "dur dur, yukarı in")
+        // Compound stop + follow-up (e.g. "satranç görevini bırak ve kapat", "bunu iptal et sonra youtube aç", "dur dur, yukarı in", "stopp, öffne chrome")
         var match = System.Text.RegularExpressions.Regex.Match(
             raw,
-            @"^(?:(?:bunu|şunu|bu işi|.*?görevini|görevi|işlemi|this task)\s+)?(?:dur(?:\s+dur)+|bırak|durdur|iptal\s*et|vazgeç(?:tim)?|kes|stop|cancel)(?:\s*,\s*|\s+(?:(?:ve|sonra|ardından|and|then)\s+)?)(.+)$",
+            @"^(?:(?:bunu|şunu|bu işi|.*?görevini|görevi|işlemi|this task)\s+)?(?:dur(?:\s+dur)+|bırak|durdur|iptal\s*et|vazgeç(?:tim)?|kes|stop|stopp|arrête|para|ferma|pare|стоп|cancel)(?:\s*,\s*|\s+(?:(?:ve|sonra|ardından|and|then|und|et|y|и)\s+)?)(.+)$",
             System.Text.RegularExpressions.RegexOptions.IgnoreCase);
         if (match.Success)
         {
@@ -860,6 +906,46 @@ public sealed class AgentOrchestrator : IDisposable
             return history;
         }
 
+        // Pending ActionSafetyPolicy confirmation (voice or text "Evet/Onayla/Ja/Oui/はい/نعم" approves instead of cancelling!)
+        ConfirmationRequest? activeActionReq = null;
+        lock (_diagLock)
+        {
+            if (_pendingActionConfirmation != null)
+            {
+                if (_pendingActionConfirmation.Decision.Task.IsCompleted)
+                    _pendingActionConfirmation = null;
+                else
+                    activeActionReq = _pendingActionConfirmation;
+            }
+        }
+        if (activeActionReq != null)
+        {
+            if (IsSelfShutdownAffirmation(userCommand))
+            {
+                lock (_diagLock)
+                {
+                    if (_pendingActionConfirmation == activeActionReq) _pendingActionConfirmation = null;
+                }
+                _memory.AddSessionTurn("user", userCommand);
+                if (_screen.LastExternalWindowHandle != IntPtr.Zero)
+                    UiAutomationEngine.TryFocus(_screen.LastExternalWindowHandle);
+                activeActionReq.Decision.TrySetResult(true);
+                LogDiag($"[ActionConfirm] Approved via {origin} ('{userCommand}') for '{activeActionReq.ActionCategory}'.");
+                return Finish("action-confirm-approved", L("msg_action_approved"), true);
+            }
+            if (IsSelfShutdownRejection(userCommand))
+            {
+                lock (_diagLock)
+                {
+                    if (_pendingActionConfirmation == activeActionReq) _pendingActionConfirmation = null;
+                }
+                _memory.AddSessionTurn("user", userCommand);
+                activeActionReq.Decision.TrySetResult(false);
+                LogDiag($"[ActionConfirm] Declined via {origin} ('{userCommand}') for '{activeActionReq.ActionCategory}'.");
+                return Finish("action-confirm-declined", L("msg_action_declined"), true);
+            }
+        }
+
         // Two-step confirmed self-shutdown state machine (voice, text, or ConfirmPanel button!)
         ConfirmationRequest? activeShutdownReq = null;
         bool shutdownExpired = false;
@@ -871,7 +957,7 @@ public sealed class AgentOrchestrator : IDisposable
                 {
                     _pendingSelfShutdown = null;
                 }
-                else if ((DateTimeOffset.UtcNow - _pendingSelfShutdownAtUtc).TotalSeconds > 30)
+                else if ((DateTimeOffset.UtcNow - _pendingSelfShutdownAtUtc).TotalMilliseconds > ConfirmationAutoExpireMs)
                 {
                     activeShutdownReq = _pendingSelfShutdown;
                     _pendingSelfShutdown = null;
@@ -901,7 +987,7 @@ public sealed class AgentOrchestrator : IDisposable
                 activeShutdownReq.Decision.TrySetResult(true);
                 _memory.AddSessionTurn("user", userCommand);
                 LogDiag("[SelfShutdown] Confirmed by user -> shutting down CB Desktop Agent cleanly.");
-                var done = Finish("self-shutdown", "Tamam, CB Desktop Agent kapatılıyor. Görüşürüz!", true);
+                var done = Finish("self-shutdown", L("msg_self_shutdown_done"), true);
                 TriggerSelfShutdownWithBriefDelay();
                 return done;
             }
@@ -915,7 +1001,7 @@ public sealed class AgentOrchestrator : IDisposable
                 activeShutdownReq.Decision.TrySetResult(false);
                 _memory.AddSessionTurn("user", userCommand);
                 LogDiag("[SelfShutdown] Cancelled by user.");
-                return Finish("self-shutdown-cancelled", "Tamam, kapatma iptal edildi. Çalışmaya devam ediyorum.", true);
+                return Finish("self-shutdown-cancelled", L("msg_self_shutdown_cancel"), true);
             }
             // User issued a different command instead of confirming -> auto-cancel pending shutdown and proceed normally!
             lock (_diagLock)
@@ -933,8 +1019,8 @@ public sealed class AgentOrchestrator : IDisposable
             var req = new ConfirmationRequest
             {
                 ActionCategory = "self_shutdown",
-                Title = "CB Desktop Agent Kapatılsın mı?",
-                Description = "CB Desktop Agent'ı tamamen kapatmak istiyor musun? 'Evet' veya 'Onaylıyorum' de ya da Onayla'ya tıkla."
+                Title = L("msg_self_shutdown_title"),
+                Description = L("msg_self_shutdown_desc")
             };
             lock (_diagLock)
             {
@@ -953,21 +1039,37 @@ public sealed class AgentOrchestrator : IDisposable
                 if (approved)
                 {
                     LogDiag("[SelfShutdown] Confirmed via overlay button -> shutting down CB Desktop Agent cleanly.");
-                    AssistantStreamUpdated?.Invoke("Tamam, CB Desktop Agent kapatılıyor. Görüşürüz!", true);
+                    AssistantStreamUpdated?.Invoke(L("msg_self_shutdown_done"), true);
                     TriggerSelfShutdownWithBriefDelay();
                 }
                 else
                 {
                     LogDiag("[SelfShutdown] Cancelled via overlay button.");
-                    AssistantStreamUpdated?.Invoke("Tamam, kapatma iptal edildi. Çalışmaya devam ediyorum.", true);
+                    AssistantStreamUpdated?.Invoke(L("msg_self_shutdown_cancel"), true);
                     if (!_isDesktopTaskActive && !_lifetime.IsCancellationRequested)
                         SetState(_settings.MicrophoneEnabled ? AgentVisualState.Listening : AgentVisualState.Idle);
                 }
             }, TaskScheduler.Default);
+            int expireMs = Math.Max(50, ConfirmationAutoExpireMs);
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await Task.Delay(expireMs, _lifetime.Token).ConfigureAwait(false);
+                    if (!req.Decision.Task.IsCompleted)
+                    {
+                        Interlocked.Exchange(ref _selfShutdownPromptHandled, 1);
+                        lock (_diagLock) { if (_pendingSelfShutdown == req) _pendingSelfShutdown = null; }
+                        req.Decision.TrySetResult(false);
+                        LogDiag("[SelfShutdown] Confirmation auto-expired -> dismissed.");
+                    }
+                }
+                catch { }
+            });
 
             LogDiag("[SelfShutdown] Requested -> awaiting explicit user confirmation.");
             ConfirmationRequested?.Invoke(req);
-            return Finish("self-shutdown-confirm", "CB Desktop Agent'ı tamamen kapatmak istiyor musun? Kapatmam için 'Evet' veya 'Onaylıyorum' de (iptal için 'Hayır').", true);
+            return Finish("self-shutdown-confirm", L("msg_self_shutdown_ask"), true);
         }
 
         // Two-step confirmed Windows PC Shutdown / Restart state machine (never tries blind Win+R / Win+X / Ctrl+Alt+Del!)
@@ -982,7 +1084,7 @@ public sealed class AgentOrchestrator : IDisposable
                 {
                     _pendingPcPower = null;
                 }
-                else if ((DateTimeOffset.UtcNow - _pendingPcPowerAtUtc).TotalSeconds > 30)
+                else if ((DateTimeOffset.UtcNow - _pendingPcPowerAtUtc).TotalMilliseconds > ConfirmationAutoExpireMs)
                 {
                     activePowerReq = _pendingPcPower;
                     _pendingPcPower = null;
@@ -1013,9 +1115,9 @@ public sealed class AgentOrchestrator : IDisposable
                 activePowerReq.Decision.TrySetResult(true);
                 _memory.AddSessionTurn("user", userCommand);
                 bool ok = ExecuteConfirmedPcPower(activePowerKind);
-                string label = activePowerKind == "restart" ? "yeniden başlatılıyor" : "5 saniye içinde kapatılıyor";
+                string doneMsg = activePowerKind == "restart" ? L("msg_pc_power_done_restart") : L("msg_pc_power_done_shutdown");
                 LogDiag($"[PcPower] Confirmed ({activePowerKind}) -> ok={ok}.");
-                return Finish("pc-power-confirmed", ok ? $"Onaylandı — bilgisayar {label}." : "Bilgisayar güç komutu başlatılamadı.", ok);
+                return Finish("pc-power-confirmed", ok ? doneMsg : L("msg_net_generic"), ok);
             }
             if (IsSelfShutdownRejection(userCommand))
             {
@@ -1027,7 +1129,7 @@ public sealed class AgentOrchestrator : IDisposable
                 activePowerReq.Decision.TrySetResult(false);
                 _memory.AddSessionTurn("user", userCommand);
                 LogDiag("[PcPower] Cancelled by user.");
-                return Finish("pc-power-cancelled", "Tamam, bilgisayar kapatma iptal edildi.", true);
+                return Finish("pc-power-cancelled", L("msg_pc_power_cancel"), true);
             }
             lock (_diagLock)
             {
@@ -1046,10 +1148,8 @@ public sealed class AgentOrchestrator : IDisposable
             var req = new ConfirmationRequest
             {
                 ActionCategory = isRestart ? "pc_restart" : "pc_shutdown",
-                Title = isRestart ? "Bilgisayar Yeniden Başlatılsın mı?" : "Bilgisayar Kapatılsın mı?",
-                Description = isRestart
-                    ? "Bilgisayarı yeniden başlatmak istiyor musun? Açık kaydedilmemiş çalışmalar kapanır. Onay için 'Evet' de veya Onayla'ya tıkla."
-                    : "Bilgisayarı tamamen kapatmak istiyor musun? Açık kaydedilmemiş çalışmalar kapanır. Onay için 'Evet' de veya Onayla'ya tıkla."
+                Title = isRestart ? L("msg_pc_restart_title") : L("msg_pc_shutdown_title"),
+                Description = isRestart ? L("msg_pc_restart_desc") : L("msg_pc_shutdown_desc")
             };
             lock (_diagLock)
             {
@@ -1071,24 +1171,38 @@ public sealed class AgentOrchestrator : IDisposable
                     bool ok = ExecuteConfirmedPcPower(powerKind);
                     LogDiag($"[PcPower] Confirmed via overlay button ({powerKind}) -> ok={ok}.");
                     AssistantStreamUpdated?.Invoke(ok
-                        ? (isRestart ? "Onaylandı — bilgisayar 5 saniye içinde yeniden başlatılıyor." : "Onaylandı — bilgisayar 5 saniye içinde kapatılıyor.")
-                        : "Bilgisayar güç komutu başlatılamadı.", true);
+                        ? (isRestart ? L("msg_pc_power_done_restart") : L("msg_pc_power_done_shutdown"))
+                        : L("msg_net_generic"), true);
                 }
                 else
                 {
                     LogDiag("[PcPower] Cancelled via overlay button.");
-                    AssistantStreamUpdated?.Invoke("Tamam, bilgisayar kapatma iptal edildi.", true);
+                    AssistantStreamUpdated?.Invoke(L("msg_pc_power_cancel"), true);
                     if (!_isDesktopTaskActive && !_lifetime.IsCancellationRequested)
                         SetState(_settings.MicrophoneEnabled ? AgentVisualState.Listening : AgentVisualState.Idle);
                 }
             }, TaskScheduler.Default);
+            int powerExpireMs = Math.Max(50, ConfirmationAutoExpireMs);
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await Task.Delay(powerExpireMs, _lifetime.Token).ConfigureAwait(false);
+                    if (!req.Decision.Task.IsCompleted)
+                    {
+                        Interlocked.Exchange(ref _pcPowerPromptHandled, 1);
+                        lock (_diagLock) { if (_pendingPcPower == req) _pendingPcPower = null; }
+                        req.Decision.TrySetResult(false);
+                        LogDiag("[PcPower] Confirmation auto-expired -> dismissed.");
+                    }
+                }
+                catch { }
+            });
 
             LogDiag($"[PcPower] Requested ({powerKind}) -> awaiting explicit user confirmation.");
             ConfirmationRequested?.Invoke(req);
             return Finish("pc-power-confirm",
-                isRestart
-                    ? "Bilgisayarı yeniden başlatmamı onaylıyor musun? Onay için 'Evet' de (iptal için 'Hayır')."
-                    : "Bilgisayarı kapatmamı onaylıyor musun? Onay için 'Evet' de (iptal için 'Hayır').",
+                isRestart ? L("msg_pc_restart_ask") : L("msg_pc_shutdown_ask"),
                 true);
         }
 
@@ -1106,7 +1220,7 @@ public sealed class AgentOrchestrator : IDisposable
                 ResolveUserTakeover(handBackToAgent: false);
                 history.ModelUsed = "takeover-keep-control";
                 history.Succeeded = true;
-                history.StatusSummary = "Kontrol sende. Yeni bir talimat verdiğinde buradayım.";
+                history.StatusSummary = L("msg_takeover_user_kept");
                 FinalizeTask(history, sw);
                 return history;
             }
@@ -1116,7 +1230,7 @@ public sealed class AgentOrchestrator : IDisposable
                 ResolveUserTakeover(handBackToAgent: true);
                 history.ModelUsed = "takeover-resume";
                 history.Succeeded = true;
-                history.StatusSummary = "Kontrol devralındı, kaldığım yerden devam ediyorum...";
+                history.StatusSummary = L("msg_takeover_resumed");
                 FinalizeTask(history, sw);
                 return history;
             }
@@ -1126,14 +1240,14 @@ public sealed class AgentOrchestrator : IDisposable
         if (stop)
         {
             StopCurrentTaskGracefully(quiet: true);
-            if (next == null) return Finish("local-stop-override", "Görev durduruldu.", true);
+            if (next == null) return Finish("local-stop-override", L("msg_task_stopped"), true);
             userCommand = history.UserCommand = next;
         }
         if (Regex.IsMatch(userCommand, @"(?i)^(?:hayır[,.! ]*|bekle[.! ]*|bunu bırak[.! ]*)+$"))
         {
             StopCurrentTaskGracefully(quiet: true);
             _memory.AddSessionTurn("user", userCommand);
-            return Finish("local-stop-override", "Tamam, durdurdum.", true);
+            return Finish("local-stop-override", L("msg_stopped_short"), true);
         }
         if (ActionSafetyPolicy.IsExplicitNegationCommand(userCommand))
         {
@@ -1158,13 +1272,13 @@ public sealed class AgentOrchestrator : IDisposable
                     }
                 }
                 _memory.AddSessionTurn("user", userCommand);
-                return Finish("live-steering", "Tamam, göndermeden sadece taslak olarak aktarıyorum.", true);
+                return Finish("live-steering", FormatSteeringAck(userCommand, _settings.UiLanguage), true);
             }
             else
             {
                 StopCurrentTaskGracefully(quiet: true);
                 _memory.AddSessionTurn("user", userCommand);
-                return Finish("negation-guard", "Durdurdum. Yasaklanan işlemi yapmayacağım.", true);
+                return Finish("negation-guard", L("msg_negation_stopped"), true);
             }
         }
 
@@ -1209,10 +1323,7 @@ public sealed class AgentOrchestrator : IDisposable
                     _memory.AddSessionTurn("user", userCommand);
                     ReleaseDispatch();
                     StopCurrentTaskGracefully(quiet: true);
-                    bool tr = !string.Equals(_settings.UiLanguage, "en", StringComparison.OrdinalIgnoreCase);
-                    string ackMsg = tr
-                        ? "Haklısın, hemen durdurdum. Nasıl devam etmemi istersin?"
-                        : "You're right, I stopped immediately. How would you like to proceed?";
+                    string ackMsg = L("msg_frustration_stop");
                     _memory.AddSessionTurn("assistant", ackMsg);
                     return Finish("frustration-stop", ackMsg, true);
                 }
@@ -1290,7 +1401,7 @@ public sealed class AgentOrchestrator : IDisposable
                     snap = await _screen.CaptureNowAsync(false, _lifetime.Token).ConfigureAwait(false);
                 return await ExecuteChatOrScreenQaAsync(userCommand, snap, history, sw).ConfigureAwait(false);
             }
-            if (!_settings.ComputerControlEnabled) return Finish("blocked", "Bilgisayar kontrolü kapalı.");
+            if (!_settings.ComputerControlEnabled) return Finish("blocked", L("msg_control_disabled"));
             await _desktopActionGate.WaitAsync(routing.Token).ConfigureAwait(false);
             desktopHeld = true;
             lock (_diagLock)
@@ -1413,7 +1524,7 @@ public sealed class AgentOrchestrator : IDisposable
             }
             if (!_settings.ScreenTrackingEnabled)
             {
-                history.StatusSummary = "Görsel işlem için ekran takibini açın.";
+                history.StatusSummary = L("msg_screen_disabled");
                 AssistantStreamUpdated?.Invoke(history.StatusSummary, true);
                 return history;
             }
@@ -1463,9 +1574,42 @@ public sealed class AgentOrchestrator : IDisposable
                     SetState(_settings.MicrophoneEnabled ? AgentVisualState.Listening : AgentVisualState.Idle);
                 FinalizeTask(history, sw);
                 if (pending.Length > 0 && epoch == Interlocked.Read(ref _epoch))
-                    _ = SubmitCommandAsync(string.Join(" ", pending), origin);
+                {
+                    var joinedPending = string.Join(" ", pending).Trim();
+                    if (history.Succeeded && IsTrailingCoachingFragment(joinedPending))
+                        LogDiag($"[Steering] Skipped trailing coaching fragment after task completion: \"{joinedPending}\"");
+                    else
+                        _ = SubmitCommandAsync(joinedPending, origin);
+                }
             }
         }
+    }
+
+    internal static bool IsTrailingCoachingFragment(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return true;
+        var clean = Regex.Replace(text.Trim().ToLowerInvariant().TrimEnd('.', '!', '?', '。', '！', '？'), @"\s+", " ");
+        if (clean.Length > 48) return false;
+        if (Regex.IsMatch(clean, @"(?i)\b(aç\w*|kapat\w*|ara\w*|bul\w*|yaz\w*|gönder\w*|sil\w*|open|close|search|find|write|send|delete)\b"))
+            return false;
+        return Regex.IsMatch(clean,
+            @"^(?:(?:biraz|daha|çok|hemen|şimdi|kanka|lütfen|etwas|plus|más|più|mais|чуть)\s+)*(?:hızlı|hızlan\w*|yavaş|yavaşla\w*|sağ\w*|sol\w*|yukarı|aşağı|ileri|geri|ortaya|üst\w*|alt\w*|faster|slower|left|right|up|down|quick(?:ly|er)?|hurry|schneller|langsamer|links|rechts|plus\s+vite|moins\s+vite|más\s+rápido|быстрее|медленнее|влево|вправо)(?:\s+(?:ol|git|kaydır|oyna|kanka|lütfen|please))?$");
+    }
+
+    internal static bool IsRecoverableMidTaskStreamOrChainError(string? errorMessage)
+    {
+        if (string.IsNullOrWhiteSpace(errorMessage)) return false;
+        return errorMessage.Contains("Incomplete Responses stream", StringComparison.OrdinalIgnoreCase) ||
+               errorMessage.Contains("previous_response", StringComparison.OrdinalIgnoreCase) ||
+               errorMessage.Contains("call_id", StringComparison.OrdinalIgnoreCase) ||
+               errorMessage.Contains("No tool output found", StringComparison.OrdinalIgnoreCase) ||
+               errorMessage.Contains("HTTP 500", StringComparison.OrdinalIgnoreCase) ||
+               errorMessage.Contains("HTTP 502", StringComparison.OrdinalIgnoreCase) ||
+               errorMessage.Contains("HTTP 503", StringComparison.OrdinalIgnoreCase) ||
+               errorMessage.Contains("HTTP 504", StringComparison.OrdinalIgnoreCase) ||
+               errorMessage.Contains("stream interrupted", StringComparison.OrdinalIgnoreCase) ||
+               errorMessage.Contains("connection was closed", StringComparison.OrdinalIgnoreCase) ||
+               errorMessage.Contains("sunucu bağlantısı kesildi", StringComparison.OrdinalIgnoreCase);
     }
 
     private async Task AddSystemAudioContextAsync(string userCommand, CancellationToken ct)
@@ -1563,7 +1707,7 @@ public sealed class AgentOrchestrator : IDisposable
     {
         SetState(AgentVisualState.Thinking);
         StepProgressUpdated?.Invoke(string.Empty, false, true);
-        AssistantStreamUpdated?.Invoke(isLikelyPureChat ? string.Empty : "Ekran inceleniyor...", true);
+        AssistantStreamUpdated?.Invoke(isLikelyPureChat ? string.Empty : L("msg_inspecting_screen"), true);
 
         string activeModel = initialRoute.PrimaryModel == ModelTier.TerraMedium
             ? _settings.AdvancedComputerUseModelId
@@ -1599,6 +1743,7 @@ public sealed class AgentOrchestrator : IDisposable
         int terraConsecutiveSuccesses = 0;
         int narrationNudgeCount = 0;
         int consecutiveToolFormatErrors = 0;
+        int consecutiveTransientStreamErrors = 0;
         int pingPongWarnings = 0;
         int sameCoreSigStreak = 0;
         long lastTurnInputTokens = 0;
@@ -2052,15 +2197,30 @@ public sealed class AgentOrchestrator : IDisposable
                     continue;
                 }
 
+                // Self-healing recovery on dropped SSE stream / stale previous_response_id / transient 5xx mid-task (preserves goal + TASK_SCRATCHPAD!)
+                if (IsRecoverableMidTaskStreamOrChainError(turn.ErrorMessage) &&
+                    consecutiveTransientStreamErrors < 2 && !ct.IsCancellationRequested)
+                {
+                    consecutiveTransientStreamErrors++;
+                    LogDiag($"[Stream Self-Heal] Step {step}: {turn.ErrorMessage} -> resetting response chain cleanly (retry #{consecutiveTransientStreamErrors}/2).");
+                    ResetChainForFreshContext();
+                    await Task.Delay(300 * consecutiveTransientStreamErrors, ct).ConfigureAwait(false);
+                    obstacleNote = "CONNECTION_RECOVERED: The previous API response stream dropped mid-task and the chain was reset cleanly. Review USER GOAL, TASK_SCRATCHPAD, and this fresh screenshot and continue from where you left off without repeating already completed steps.";
+                    currentSnap = await _screen.CaptureNowAsync(includeOcr: false, ct: ct).ConfigureAwait(false) ?? currentSnap;
+                    hasFreshSnapFromVerify = true;
+                    continue;
+                }
+
                 LogDiag($"[Responses Error] Step {step}: {turn.ErrorMessage}");
                 history.Succeeded = false;
-                history.StatusSummary = turn.ErrorMessage ?? "Model isteği başarısız oldu.";
+                history.StatusSummary = turn.ErrorMessage ?? L("msg_net_generic");
                 AssistantStreamUpdated?.Invoke(history.StatusSummary, true);
                 SetState(AgentVisualState.ErrorOrStopped);
                 return;
             }
 
             consecutiveToolFormatErrors = 0;
+            consecutiveTransientStreamErrors = 0;
             prevResponseId = turn.ResponseId;
             pendingToolOutputs = null;
             AppendTaskNote(turn.ProgressNote);
@@ -2947,8 +3107,23 @@ public sealed class AgentOrchestrator : IDisposable
         SetState(AgentVisualState.WaitingUser);
         if (ConfirmationRequested == null)
             return false;
-        ConfirmationRequested.Invoke(req);
-        return await req.Decision.Task.ConfigureAwait(false);
+        lock (_diagLock)
+        {
+            _pendingActionConfirmation = req;
+        }
+        try
+        {
+            ConfirmationRequested.Invoke(req);
+            return await req.Decision.Task.ConfigureAwait(false);
+        }
+        finally
+        {
+            lock (_diagLock)
+            {
+                if (_pendingActionConfirmation == req)
+                    _pendingActionConfirmation = null;
+            }
+        }
     }
 
     private void FinalizeTask(TaskHistoryEntry history, Stopwatch sw)
@@ -2957,7 +3132,7 @@ public sealed class AgentOrchestrator : IDisposable
         history.TotalDurationMs = sw.ElapsedMilliseconds;
         history.CompletedAt = DateTimeOffset.UtcNow;
         _metrics.RecordMs("total_task_duration", history.TotalDurationMs);
-        if (history.ModelUsed is not ("live-steering" or "takeover-resume" or "takeover-keep-control"))
+        if (history.ModelUsed is not ("live-steering" or "takeover-resume" or "takeover-keep-control" or "action-confirm-approved" or "action-confirm-declined"))
             _metrics.RecordTaskOutcome(history.Succeeded);
         _memory.SaveTaskHistory(history);
         TaskCompleted?.Invoke(history);
@@ -3345,10 +3520,7 @@ public sealed class AgentOrchestrator : IDisposable
     {
         var shortCmd = (userCommand ?? string.Empty).Trim();
         if (shortCmd.Length > 52) shortCmd = shortCmd[..51] + "…";
-        bool tr = !string.Equals(uiLanguage, "en", StringComparison.OrdinalIgnoreCase);
-        return tr
-            ? $"Anlaşıldı, hemen uyguluyorum: \"{shortCmd}\""
-            : $"Got it, applying right away: \"{shortCmd}\"";
+        return LocalizationService.FormatForLanguage(uiLanguage, "msg_steering_ack", shortCmd);
     }
 
     internal static string NormalizeGamePlaybookKey(string? windowTitle, string? procName)

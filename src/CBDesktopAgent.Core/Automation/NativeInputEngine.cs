@@ -916,7 +916,8 @@ public sealed class NativeInputEngine
             ct.ThrowIfCancellationRequested();
             if (GetForegroundWindow() != expectedHwnd) return false;
             await PressHotkeyAsync(new[] { "Ctrl", "V" }, ct).ConfigureAwait(false);
-            await Task.Delay(65, ct).ConfigureAwait(false);
+            // Allow busy Chromium/Electron/Office tabs enough time (150ms) to process WM_PASTE before restoring the user's prior clipboard!
+            await Task.Delay(150, ct).ConfigureAwait(false);
             return true;
         }
         finally

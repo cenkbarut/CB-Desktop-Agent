@@ -40,6 +40,10 @@ public sealed class LocalFastPathExecutor
         ["edge"] = ("msedge.exe", ""),
         ["chrome"] = ("chrome.exe", ""),
         ["google chrome"] = ("chrome.exe", ""),
+        ["brave"] = ("brave.exe", ""),
+        ["brave browser"] = ("brave.exe", ""),
+        ["firefox"] = ("firefox.exe", ""),
+        ["mozilla firefox"] = ("firefox.exe", ""),
         ["tarayıcı"] = ("chrome.exe", ""),
         ["tarayıcıyı"] = ("chrome.exe", ""),
         ["vs code"] = ("Code.exe", ""),
@@ -186,6 +190,10 @@ public sealed class LocalFastPathExecutor
                     new() { new DesktopAction { Type = "volume_mute", Description = "Mute Windows audio" } });
         }
 
+        // Universal 12-language instant $0 fast-paths (DE, FR, ES, IT, PT, RU, HY, AR, ZH, JA)
+        if (TryMatchMultilingualCoreFastPath(lower, out var mlFast))
+            return mlFast;
+
         // Folder shortcuts
         if (lower is "belgeleri aç" or "belgeler klasörünü aç" or "open documents")
             return MatchOpenPath(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Belgeler klasörü açılıyor.");
@@ -242,10 +250,10 @@ public sealed class LocalFastPathExecutor
             return new LocalFastMatch(true, "Tüm Chrome pencereleri kapatılıyor.", new() { new DesktopAction { Type = "close_all_windows", TargetName = "chrome", Description = "Close all Chrome windows" } });
 
         // A named application does not imply permission to close every window.
-        var closeAppMatch = Regex.Match(lower, @"^(not\s+defteri(?:ni)?|notepad(?:'i)?|hesap\s+makinesi(?:ni)?|paint(?:'i)?|vs\s*code(?:'u)?|visual\s+studio\s+code(?:'u)?|winrar(?:'ı)?|edge(?:'i)?|chrome(?:'u)?|tarayıcı(?:yı)?)\s+(?:kapat(?:ır\s*mısın|sana)?)$", RegexOptions.IgnoreCase);
+        var closeAppMatch = Regex.Match(lower, @"^(not\s+defteri(?:ni)?|notepad(?:'i)?|hesap\s+makinesi(?:ni)?|paint(?:'i)?|vs\s*code(?:'u)?|visual\s+studio\s+code(?:'u)?|winrar(?:'ı)?|edge(?:'i)?|chrome(?:'u)?|brave(?:'i|'yi)?|firefox(?:'u)?|tarayıcı(?:yı)?)\s+(?:kapat(?:ır\s*mısın|sana)?)$", RegexOptions.IgnoreCase);
         if (closeAppMatch.Success)
         {
-            var appLabel = closeAppMatch.Groups[1].Value.Trim();
+            var appLabel = Regex.Replace(closeAppMatch.Groups[1].Value.Trim(), @"'[a-zçğıöşü]+$", "", RegexOptions.IgnoreCase);
             return new(true, $"'{appLabel}' kapatılıyor.", new() { new DesktopAction { Type = "close_window", TargetName = appLabel } });
         }
         if (lower is "sekmeyi kapat" or "sayfayı kapat" or "bu sekmeyi kapat" or "bu sayfayı kapat" or "close tab" or "close page")
@@ -376,6 +384,62 @@ public sealed class LocalFastPathExecutor
         }
         pct = total;
         return matchedAny && total <= 100;
+    }
+
+    /// <summary>
+    /// Compact, universal 12-language $0 fast-path matcher (DE, FR, ES, IT, PT, RU, HY, AR, ZH, JA)
+    /// giving every supported language the exact same <10ms / $0 responsiveness on core desktop shortcuts!
+    /// </summary>
+    private static bool TryMatchMultilingualCoreFastPath(string lower, out LocalFastMatch match)
+    {
+        match = new LocalFastMatch(false, "", new());
+        if (string.IsNullOrWhiteSpace(lower) || lower.Length > 48) return false;
+
+        // 1. Copy / Paste / Undo / Select All
+        if (lower is "kopieren" or "copier" or "copiar" or "copia" or "копировать" or "скопируй" or "պատճենել" or "نسخ" or "复制" or "コピー")
+        { match = new(true, "Ctrl+C", new() { new DesktopAction { Type = "copy" } }); return true; }
+        if (lower is "einfügen" or "coller" or "pegar" or "incolla" or "colar" or "вставить" or "вставь" or "տեղադրել" or "لصق" or "粘贴" or "貼り付け")
+        { match = new(true, "Ctrl+V", new() { new DesktopAction { Type = "paste" } }); return true; }
+        if (lower is "rückgängig" or "annuler" or "deshacer" or "annulla" or "desfazer" or "отменить" or "отмена" or "հետարկել" or "تراجع" or "撤销" or "元に戻す")
+        { match = new(true, "Ctrl+Z", new() { new DesktopAction { Type = "hotkey", Keys = new() { "Ctrl", "Z" } } }); return true; }
+        if (lower is "alles auswählen" or "tout sélectionner" or "seleccionar todo" or "seleziona tutto" or "selecionar tudo" or "выделить всё" or "выделить все" or "ընտրել բոլորը" or "تحديد الكل" or "全选" or "すべて選択")
+        { match = new(true, "Ctrl+A", new() { new DesktopAction { Type = "select_all" } }); return true; }
+
+        // 2. Browser Navigation: Back / Forward / Refresh / New Tab / Close Tab / Reopen Tab
+        if (lower is "zurück" or "geh zurück" or "retour" or "revenir en arrière" or "atrás" or "volver" or "indietro" or "voltar" or "назад" or "ետ" or "رجوع" or "后退" or "返回" or "戻る")
+        { match = new(true, "Alt+Left", new() { new DesktopAction { Type = "hotkey", Keys = new() { "Alt", "Left" } } }); return true; }
+        if (lower is "vorwärts" or "avancer" or "adelante" or "avanti" or "avançar" or "вперёд" or "вперед" or "առաջ" or "للأمام" or "前进" or "進む")
+        { match = new(true, "Alt+Right", new() { new DesktopAction { Type = "hotkey", Keys = new() { "Alt", "Right" } } }); return true; }
+        if (lower is "aktualisieren" or "neu laden" or "actualiser" or "rafraîchir" or "actualizar" or "recargar" or "aggiorna" or "atualizar" or "обновить" or "обнови страницу" or "թարմացնել" or "تحديث" or "刷新" or "更新" or "リロード")
+        { match = new(true, "F5", new() { new DesktopAction { Type = "hotkey", Keys = new() { "F5" } } }); return true; }
+        if (lower is "neuer tab" or "neuen tab öffnen" or "nouvel onglet" or "nueva pestaña" or "nuova scheda" or "nova aba" or "новая вкладка" or "открой новую вкладку" or "նոր ներդիր" or "تبويب جديد" or "新标签页" or "打开新标签页" or "新しいタブ" or "新しいタブを開く")
+        { match = new(true, "Ctrl+T", new() { new DesktopAction { Type = "hotkey", Keys = new() { "Ctrl", "T" } } }); return true; }
+        if (lower is "tab schließen" or "fermer l'onglet" or "cerrar pestaña" or "chiudi scheda" or "fechar aba" or "закрыть вкладку" or "закрой вкладку" or "փակել ներդիրը" or "إغلاق التبويب" or "关闭标签页" or "タブを閉じる")
+        { match = new(true, "Ctrl+W", new() { new DesktopAction { Type = "hotkey", Keys = new() { "Ctrl", "W" } } }); return true; }
+
+        // 3. Volume Up / Down / Mute
+        if (lower is "lauter" or "ton lauter" or "monter le son" or "monte le son" or "subir volumen" or "subir el volumen" or "alza il volume" or "aumentar volume" or "громче" or "прибавь громкость" or "բարձրացրու ձայնը" or "ارفع الصوت" or "调大音量" or "音量大一点" or "音量を上げて" or "音量を上げる")
+        { match = new(true, "Volume +", new() { new DesktopAction { Type = "volume_up" } }); return true; }
+        if (lower is "leiser" or "ton leiser" or "baisser le son" or "baisse le son" or "bajar volumen" or "bajar el volumen" or "abbassa il volume" or "diminuir volume" or "тише" or "убавь громкость" or "իջեցրու ձայնը" or "اخفض الصوت" or "调小音量" or "音量小一点" or "音量を下げて" or "音量を下げる")
+        { match = new(true, "Volume -", new() { new DesktopAction { Type = "volume_down" } }); return true; }
+        if (lower is "stumm" or "stummschalten" or "muet" or "couper le son" or "silenciar" or "muto" or "silenciar som" or "выключи звук" or "без звука" or "անջատիր ձայնը" or "كتم الصوت" or "静音" or "ミュート")
+        { match = new(true, "Mute", new() { new DesktopAction { Type = "volume_mute" } }); return true; }
+
+        // 4. Scroll Down / Up
+        if (lower is "runterscrollen" or "nach unten scrollen" or "descendre" or "défiler vers le bas" or "bajar" or "desplazar abajo" or "scorri giù" or "rolar para baixo" or "прокрути вниз" or "пролистай вниз" or "իջեցրու էջը" or "مرر لأسفل" or "向下滚动" or "往下滑" or "下にスクロール" or "下へスクロール" or "スクロールダウン")
+        { match = new(true, "Scroll down", new() { new DesktopAction { Type = "scroll", Direction = "down", DeltaY = 720 } }); return true; }
+        if (lower is "hochscrollen" or "nach oben scrollen" or "monter" or "défiler vers le haut" or "subir" or "desplazar arriba" or "scorri su" or "rolar para cima" or "прокрути вверх" or "пролистай вверх" or "բարձրացրու էջը" or "مرر لأعلى" or "向上滚动" or "往上滑" or "上にスクロール" or "上へスクロール" or "スクロールアップ")
+        { match = new(true, "Scroll up", new() { new DesktopAction { Type = "scroll", Direction = "up", DeltaY = 720 } }); return true; }
+
+        // 5. Media Play / Pause & Maximize
+        if (lower is "pausieren" or "video pausieren" or "mettre en pause" or "pausar" or "pausar video" or "metti in pausa" or "пауза" or "поставь на паузу" or "դադար" or "إيقاف مؤقت" or "暂停" or "暂停播放" or "一時停止")
+        { match = new(true, "Pause media", new() { new DesktopAction { Type = "media_state", Text = "pause" } }); return true; }
+        if (lower is "abspielen" or "weiter abspielen" or "lire" or "reprendre" or "reproducir" or "riproduci" or "reproduzir" or "воспроизвести" or "продолжи воспроизведение" or "նվագարկել" or "تشغيل" or "播放" or "继续播放" or "再生")
+        { match = new(true, "Play media", new() { new DesktopAction { Type = "media_state", Text = "play" } }); return true; }
+        if (lower is "maximieren" or "vollbild" or "agrandir" or "plein écran" or "maximizar" or "pantalla completa" or "ingrandisci" or "развернуть" or "на весь экран" or "մեծացնել" or "تكبير النافذة" or "最大化" or "全屏" or "最大化して" or "全画面")
+        { match = new(true, "Maximize window", new() { new DesktopAction { Type = "maximize_window" } }); return true; }
+
+        return false;
     }
 
     private static string NormalizeTurkishAppName(string raw)

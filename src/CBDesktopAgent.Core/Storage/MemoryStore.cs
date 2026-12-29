@@ -298,74 +298,110 @@ public sealed class MemoryStore : IDisposable
     /// Fast FTS5 + keyword retrieval that selects ONLY relevant memories for the current query.
     /// Filters out legacy coordinate-hardcoded auto-saved recipes so stale pixel clicks NEVER poison new runs!
     /// </summary>
+    internal static bool IsCjkChar(char ch)
+        => (ch >= 0x4E00 && ch <= 0x9FFF) || (ch >= 0x3400 && ch <= 0x4DBF) ||
+           (ch >= 0x3040 && ch <= 0x30FF) || (ch >= 0xAC00 && ch <= 0xD7AF);
+
+    internal static List<string> ExtractSearchTokens(string query)
+    {
+        var rawTokens = query
+            .Split(new[] { ' ', '\t', '\r', '\n', ',', '.', '?', '!', ':', ';', '/', '\\', '"', '\'', '，', '。', '？', '！', '、', '؟', '،' }, StringSplitOptions.RemoveEmptyEntries)
+            .Select(t => new string(t.Where(char.IsLetterOrDigit).ToArray()))
+            .Where(t => t.Length >= 2)
+            .ToList();
+
+        var result = new List<string>();
+        foreach (var tok in rawTokens)
+        {
+            if (tok.Any(IsCjkChar) && tok.Length > 2)
+            {
+                // Non-space CJK scripts (Chinese/Japanese): extract sliding 2-char bigrams so FTS/LIKE matches sub-phrases reliably!
+                var cjkChars = new string(tok.Where(IsCjkChar).ToArray());
+                for (int i = 0; i + 1 < cjkChars.Length && result.Count < 10; i++)
+                    result.Add(cjkChars.Substring(i, 2));
+                var nonCjk = new string(tok.Where(c => !IsCjkChar(c) && char.IsLetterOrDigit(c)).ToArray());
+                if (nonCjk.Length >= 2) result.Add(nonCjk);
+            }
+            else
+            {
+                result.Add(tok);
+            }
+        }
+        return result.Distinct(StringComparer.OrdinalIgnoreCase).Take(10).ToList();
+    }
+
     public List<MemoryEntry> SearchRelevant(string query, int maxResults = 6)
     {
         if (string.IsNullOrWhiteSpace(query))
             return GetAllMemories(Math.Min(maxResults * 3, 24))
-                .Where(m => !IsLegacyPixelRecipe(m))
+                .Where(m => !IsLegacyPixelRecipe(m) && !string.Equals(m.Category, "game_playbook", StringComparison.OrdinalIgnoreCase))
                 .Take(Math.Min(maxResults, 4))
                 .ToList();
 
-        var tokens = query
-            .Split(new[] { ' ', '\t', '\r', '\n', ',', '.', '?', '!', ':', ';', '/', '\\', '"', '\'' }, StringSplitOptions.RemoveEmptyEntries)
-            .Where(t => t.Length >= 2)
-            .Select(t => new string(t.Where(char.IsLetterOrDigit).ToArray()))
-            .Where(t => t.Length >= 2)
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .Take(8)
-            .ToList();
+        var tokens = ExtractSearchTokens(query);
 
         if (tokens.Count == 0)
             return new List<MemoryEntry>();
 
+        bool hasCjk = tokens.Any(t => t.Any(IsCjkChar));
         string ftsQuery = string.Join(" OR ", tokens.Select(t => $"\"{t}\"*"));
         var list = new List<MemoryEntry>();
         int fetchCap = Math.Max(maxResults * 4, 24);
 
         lock (_lock)
         {
-            try
+            if (!hasCjk)
             {
-                using var conn = OpenConnection();
-                using var cmd = conn.CreateCommand();
-                cmd.CommandText = """
-                    SELECT m.id, m.category, m.topic, m.keywords, m.content, m.source, m.importance, m.created_at, m.updated_at
-                    FROM memories m
-                    JOIN memories_fts f ON m.id = f.rowid
-                    WHERE memories_fts MATCH $q
-                      AND NOT (m.category = 'recipe' AND m.source = 'agent_verified')
-                      AND lower(m.category) <> 'game_playbook'
-                    ORDER BY m.importance DESC, m.updated_at DESC
-                    LIMIT $lim
-                    """;
-                cmd.Parameters.AddWithValue("$q", ftsQuery);
-                cmd.Parameters.AddWithValue("$lim", fetchCap);
-                using var r = cmd.ExecuteReader();
-                while (r.Read())
+                try
                 {
-                    var entry = ReadEntry(r);
-                    if (!IsLegacyPixelRecipe(entry))
+                    using var conn = OpenConnection();
+                    using var cmd = conn.CreateCommand();
+                    cmd.CommandText = """
+                        SELECT m.id, m.category, m.topic, m.keywords, m.content, m.source, m.importance, m.created_at, m.updated_at
+                        FROM memories m
+                        JOIN memories_fts f ON m.id = f.rowid
+                        WHERE memories_fts MATCH $q
+                          AND NOT (m.category = 'recipe' AND m.source = 'agent_verified')
+                          AND lower(m.category) <> 'game_playbook'
+                        ORDER BY m.importance DESC, m.updated_at DESC
+                        LIMIT $lim
+                        """;
+                    cmd.Parameters.AddWithValue("$q", ftsQuery);
+                    cmd.Parameters.AddWithValue("$lim", fetchCap);
+                    using var r = cmd.ExecuteReader();
+                    while (r.Read())
                     {
-                        list.Add(entry);
-                        if (list.Count >= maxResults) break;
+                        var entry = ReadEntry(r);
+                        if (!IsLegacyPixelRecipe(entry))
+                        {
+                            list.Add(entry);
+                            if (list.Count >= maxResults) break;
+                        }
                     }
                 }
+                catch { }
             }
-            catch
+
+            // LIKE fallback for CJK non-space scripts (where FTS5 unicode61 misses substrings) OR FTS syntax fallback
+            if (list.Count == 0)
             {
-                // Fallback LIKE search if FTS query contains unusual characters
                 using var conn = OpenConnection();
                 using var cmd = conn.CreateCommand();
-                cmd.CommandText = """
+                var likeClauses = new List<string>();
+                for (int i = 0; i < Math.Min(tokens.Count, 6); i++)
+                {
+                    likeClauses.Add($"(topic LIKE $p{i} OR keywords LIKE $p{i} OR content LIKE $p{i})");
+                    cmd.Parameters.AddWithValue($"$p{i}", $"%{tokens[i]}%");
+                }
+                cmd.CommandText = $"""
                     SELECT id, category, topic, keywords, content, source, importance, created_at, updated_at
                     FROM memories
-                    WHERE (topic LIKE $p OR keywords LIKE $p OR content LIKE $p)
+                    WHERE ({string.Join(" OR ", likeClauses)})
                       AND NOT (category = 'recipe' AND source = 'agent_verified')
                       AND lower(category) <> 'game_playbook'
                     ORDER BY importance DESC, updated_at DESC
                     LIMIT $lim
                     """;
-                cmd.Parameters.AddWithValue("$p", $"%{tokens[0]}%");
                 cmd.Parameters.AddWithValue("$lim", fetchCap);
                 using var r = cmd.ExecuteReader();
                 while (r.Read())
@@ -407,7 +443,9 @@ public sealed class MemoryStore : IDisposable
     public string BuildCompactContextSnippet(string userQuery, int maxChars = 2500)
     {
         var lower = (userQuery ?? string.Empty).ToLowerInvariant();
-        bool asksAboutMemory = lower.Contains("hafıza") || lower.Contains("hatırl") || lower.Contains("memory") || lower.Contains("unut") || lower.Contains("ne biliyorsun");
+        bool asksAboutMemory = lower.Contains("hafıza") || lower.Contains("hatırl") || lower.Contains("memory") || lower.Contains("remember") || lower.Contains("unut") || lower.Contains("ne biliyorsun") ||
+                               lower.Contains("speicher") || lower.Contains("erinner") || lower.Contains("mémoire") || lower.Contains("souvien") || lower.Contains("memoria") || lower.Contains("recuerd") ||
+                               lower.Contains("память") || lower.Contains("помни") || lower.Contains("հիշ") || lower.Contains("ذاكرة") || lower.Contains("تذكر") || lower.Contains("记忆") || lower.Contains("记得") || lower.Contains("記憶") || lower.Contains("覚え");
 
         var hits = asksAboutMemory
             ? GetAllMemories(40).Where(m => !IsLegacyPixelRecipe(m) && !string.Equals(m.Category, "game_playbook", StringComparison.OrdinalIgnoreCase)).Take(14).ToList()

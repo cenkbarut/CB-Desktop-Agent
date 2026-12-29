@@ -72,7 +72,7 @@ public partial class App : System.Windows.Application
 
         bool createdNew;
         _singleInstanceMutex = new Mutex(true, "CBDesktopAgent_SingleInstance_v1", out createdNew);
-        if (!createdNew && !e.Args.Contains("--elevated-session"))
+        if (!createdNew && !e.Args.Contains("--elevated-session") && !e.Args.Contains("--standard-session"))
         {
             System.Windows.MessageBox.Show("CB Desktop Agent is already running (check the System Tray).", "CB Desktop Agent", MessageBoxButton.OK, MessageBoxImage.Information);
             Shutdown();
@@ -206,6 +206,8 @@ public partial class App : System.Windows.Application
                     _settingsWindow.Activate();
                     return;
                 }
+                var prevMicId = _settings.SelectedMicrophoneDeviceId;
+                var prevVoiceEngine = _settings.VoiceEngine;
                 _settingsWindow = new SettingsWindow(
                     _settings, _secrets, _loc, _validator, _memory, _budget, _elevation, _screen, _orchestrator,
                     () =>
@@ -219,14 +221,19 @@ public partial class App : System.Windows.Application
                         else _ = _screen.StopAsync();
                         if (_settings.SystemAudioEnabled) _audio.StartSystemAudio();
                         else _audio.StopSystemAudio();
-                        _ = _orchestrator.SetMicrophoneEnabledAsync(_settings.MicrophoneEnabled);
+                        bool micConfigChanged = !string.Equals(prevMicId, _settings.SelectedMicrophoneDeviceId, StringComparison.Ordinal) ||
+                                                prevVoiceEngine != _settings.VoiceEngine;
+                        prevMicId = _settings.SelectedMicrophoneDeviceId;
+                        prevVoiceEngine = _settings.VoiceEngine;
+                        _ = _orchestrator.SetMicrophoneEnabledAsync(_settings.MicrophoneEnabled, forceRestart: micConfigChanged);
                     },
                     () =>
                     {
                         var wiz = new SetupWizardWindow(_settings, _secrets, _loc, _validator);
                         wiz.ShowDialog();
                     },
-                    SetWindowsStartupRegistry);
+                    SetWindowsStartupRegistry,
+                    () => _ = ShutdownCleanlyAsync());
                 _settingsWindow.Show();
             }
             catch (Exception ex)
@@ -247,7 +254,7 @@ public partial class App : System.Windows.Application
                     _historyWindow.Activate();
                     return;
                 }
-                _historyWindow = new HistoryDrawerWindow(_memory);
+                _historyWindow = new HistoryDrawerWindow(_memory, _loc);
                 _historyWindow.Show();
             }
             catch (Exception ex)

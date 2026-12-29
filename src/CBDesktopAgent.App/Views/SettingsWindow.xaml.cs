@@ -27,6 +27,7 @@ public partial class SettingsWindow : Window
     private readonly Action _onSettingsApplied;
     private readonly Action _onRerunWizard;
     private readonly Action<bool> _onSetWindowsStartup;
+    private readonly Action _onRequestShutdown;
 
     private List<AudioDeviceInfo> _mics = new();
 
@@ -42,7 +43,8 @@ public partial class SettingsWindow : Window
         AgentOrchestrator orchestrator,
         Action onSettingsApplied,
         Action onRerunWizard,
-        Action<bool> onSetWindowsStartup)
+        Action<bool> onSetWindowsStartup,
+        Action? onRequestShutdown = null)
     {
         InitializeComponent();
         _settings = settings;
@@ -57,14 +59,59 @@ public partial class SettingsWindow : Window
         _onSettingsApplied = onSettingsApplied;
         _onRerunWizard = onRerunWizard;
         _onSetWindowsStartup = onSetWindowsStartup;
+        _onRequestShutdown = onRequestShutdown ?? (() => System.Windows.Application.Current.Shutdown());
 
         LoadIntoUi();
     }
 
-    private void LoadIntoUi()
+    private static string GetAppVersionString()
     {
+        var v = typeof(SettingsWindow).Assembly.GetName().Version;
+        return v != null ? $"{v.Major}.{v.Minor}.{Math.Max(0, v.Build)}" : "2.0.1";
+    }
+
+    private void ApplySettingsLocalization()
+    {
+        string ver = GetAppVersionString();
         Title = _loc["settings_title"];
         FlowDirection = _loc.CurrentFlowDirection;
+        LblVersionBadge.Text = $"v{ver}";
+        LblAboutVersion.Text = $"v{ver} (Windows 10 / 11 x64)";
+
+        TabGeneral.Header = _loc["tab_general"];
+        TabLanguage.Header = _loc["tab_language"];
+        TabApi.Header = _loc["tab_api"];
+        TabAudio.Header = _loc["tab_audio"];
+        TabScreen.Header = _loc["tab_screen"];
+        TabControl.Header = _loc["tab_control"];
+        TabAppearance.Header = _loc["tab_appearance"];
+        TabMemory.Header = _loc["tab_memory"];
+        TabHistory.Header = _loc["tab_history"];
+        TabBudget.Header = _loc["tab_budget"];
+        TabDiagnostics.Header = _loc["tab_diagnostics"];
+        TabAbout.Header = _loc["tab_about"];
+        BtnSaveSettings.Content = _loc["save_settings"];
+        BtnEnableElevated.Content = _loc["btn_enable_elevated"];
+        BtnRevokeElevated.Content = _loc["btn_revoke_elevated"];
+
+        bool elevated = _elevation.IsCurrentProcessElevated();
+        LblElevatedStatus.Text = elevated ? _loc["elevated_active"] : _loc["elevated_standard"];
+
+        bool isTurkish = string.Equals(_settings.UiLanguage, "tr", StringComparison.OrdinalIgnoreCase);
+        TxtModelSpecs.Text = isTurkish
+            ? $"• Ses Algılama (STT): {_settings.TranscribeModelId} ($0.0045/dk — 12 dil, varsayılan)\n" +
+              $"• Karar & Yönlendirme: {_settings.DecisionsModelId} -> /v1/decisions ($0.10/M in, $0.01/M cache)\n" +
+              $"• Ana Bilgisayar Kontrolü: {_settings.DefaultComputerUseModelId} (Reasoning: {_settings.ReasoningEffort}, 12 aksiyon/tur, adaptif görsel)\n" +
+              $"• Esnek Zor Engel Yükseltmesi: {_settings.AdvancedComputerUseModelId} (yalnızca 3+ gerçek engelde geçici; 2 temiz adımda Luna'ya döner)"
+            : $"• Speech Recognition (STT): {_settings.TranscribeModelId} ($0.0045/min — 12 languages, default)\n" +
+              $"• Routing & Noise Gate: {_settings.DecisionsModelId} -> /v1/decisions ($0.10/M in, $0.01/M cache)\n" +
+              $"• Primary Computer Control: {_settings.DefaultComputerUseModelId} (Reasoning: {_settings.ReasoningEffort}, 12 actions/turn, adaptive vision)\n" +
+              $"• Elastic Obstacle Escalation: {_settings.AdvancedComputerUseModelId} (temporary after 3+ real obstacles; returns to Luna after 2 clean steps)";
+    }
+
+    private void LoadIntoUi()
+    {
+        ApplySettingsLocalization();
 
         ChkStartWithWindows.IsChecked = _settings.StartWithWindows;
         ChkMinimizeToTray.IsChecked = _settings.MinimizeToTrayOnClose;
@@ -88,11 +135,6 @@ public partial class SettingsWindow : Window
 
         var masked = _secrets.GetMaskedPreview();
         LblCurrentKeyMask.Text = string.IsNullOrEmpty(masked) ? "Stored Key: (Not configured)" : $"Stored Key (DPAPI Encrypted): {masked}";
-        TxtModelSpecs.Text =
-            $"• Ses Algılama (STT): {_settings.TranscribeModelId} ($0.0045/dk — 12 dil, varsayılan)\n" +
-            $"• Karar & Yönlendirme: {_settings.DecisionsModelId} -> /v1/decisions ($0.10/M in, $0.01/M cache)\n" +
-            $"• Ana Bilgisayar Kontrolü: {_settings.DefaultComputerUseModelId} (Reasoning: {_settings.ReasoningEffort}, 12 aksiyon/tur, adaptif görsel)\n" +
-            $"• Esnek Zor Engel Yükseltmesi: {_settings.AdvancedComputerUseModelId} (yalnızca 3+ gerçek engelde geçici; 2 temiz adımda Luna'ya döner)";
 
         ChkSetMic.IsChecked = _settings.MicrophoneEnabled;
         CmbVoiceEngine.SelectedIndex = _settings.VoiceEngine == VoiceEngineMode.RealtimeMini ? 1 : 0;
@@ -178,7 +220,7 @@ public partial class SettingsWindow : Window
         TxtResourcesSummary.Text = $"RAM: {wsMb:F1} MB (Private {privMb:F1} MB) | CPU Time: {cpu.TotalSeconds:F1}s | Capture FPS: {_screen.CurrentMeasuredFps:F1}";
 
         var sb = new StringBuilder();
-        sb.AppendLine("=== CB Desktop Agent v1.0 — Live Telemetry ===");
+        sb.AppendLine($"=== CB Desktop Agent v{GetAppVersionString()} — Live Telemetry ===");
         sb.AppendLine($"Tasks Completed: {_orchestrator.Metrics.TotalTasks} | Success Rate: {_orchestrator.Metrics.TaskSuccessRate * 100:F1}%");
         sb.AppendLine($"Escalations to Terra: {_orchestrator.Metrics.EscalationsToTerra} | Takeover Events: {_orchestrator.Metrics.TakeoverEvents} | Recoveries: {_orchestrator.Metrics.Recoveries}");
         sb.AppendLine();
@@ -231,7 +273,7 @@ public partial class SettingsWindow : Window
     private void BtnEnableElevated_Click(object sender, RoutedEventArgs e)
     {
         if (_elevation.RequestElevatedRelaunch())
-            System.Windows.Application.Current.Shutdown();
+            _onRequestShutdown();
         else
             System.Windows.MessageBox.Show("UAC elevation was cancelled or unavailable.", "CB Desktop Agent", MessageBoxButton.OK, MessageBoxImage.Information);
     }
@@ -239,7 +281,7 @@ public partial class SettingsWindow : Window
     private void BtnRevokeElevated_Click(object sender, RoutedEventArgs e)
     {
         if (_elevation.DropElevationToStandardUser())
-            System.Windows.Application.Current.Shutdown();
+            _onRequestShutdown();
     }
 
     private void BtnResetPos_Click(object sender, RoutedEventArgs e)
@@ -347,8 +389,9 @@ public partial class SettingsWindow : Window
         _settings.PausePaidTasksWhenBudgetExceeded = ChkSetPauseBudget.IsChecked == true;
 
         _settings.Save();
+        ApplySettingsLocalization();
         _onSettingsApplied();
         RefreshBudgetView();
-        TxtSaveStatus.Text = "Settings saved.";
+        TxtSaveStatus.Text = _loc["settings_saved"];
     }
 }

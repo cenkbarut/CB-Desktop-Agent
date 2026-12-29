@@ -1,12 +1,12 @@
 import os
 
-dist_dir = os.path.join("dist", "CB Desktop Agent v2.0.0")
+dist_dir = os.path.join("dist", "CB Desktop Agent v2.0.1")
 os.makedirs(dist_dir, exist_ok=True)
 
 files = {
     "VERSION.txt": """CB Desktop Agent
-Version: 2.0.0
-Build Number: 2.0.0.20261229
+Version: 2.0.1
+Build Number: 2.0.1.20261229
 Build Date: 2026-12-29
 Target Platform: Windows 10 (19041+) & Windows 11 x64
 Runtime: .NET 10.0 (Self-Contained win-x64)
@@ -15,6 +15,13 @@ Developer: Cenk Barut
 
     "CHANGELOG.txt": """CB Desktop Agent — Changelog
 Developed by Cenk Barut
+
+[v2.0.1] — 2026-12-29
+12 Dil Tam Eşitlik, Sesli Onay Kilitlenme Düzeltmesi, Bağlantı/Cihaz Dayanıklılığı & Sessiz Komut Kısayolu (P1–P5):
+- Sesli Aksiyon Onayı Kilitlenme Düzeltmesi & 30 sn Otomatik Zaman Aşımı (P1): ActionSafetyPolicy onay kartı beklerken sesli/yazılı 'Evet / Onayla / Ja / Oui / Sí / Да / نعم / 确认 / はい' demek artık görevi iptal etmek yerine onaylayıp harici pencere odağını geri yükleyerek aksiyonu sürdürür; 'Hayır / Nein / いいえ' temizce reddeder; kendini kapatma ve PC güç onay kartları 30 sn sonra otomatik kapanıp temizlenir.
+- 12 Dilde Sıfır Türkçe Sızıntı & Tam Yerelleştirme (P2): 12 dil dosyasının tamamı (TR, EN, DE, FR, ES, IT, PT, RU, HY, AR [RTL], ZH, JA) 64 -> 109 anahtara çıkarıldı; çalışma zamanı mesajları, ağ hataları, güvenlik onay açıklamaları, 12 Ayarlar sekmesi, Geçmiş penceresi (RTL dahil), overlay sağ-tık menüsü, tüm araç ipuçları ve dinamik sürüm rozetleri %100 yerelleştirildi; bilinmeyen dil kodları temiz İngilizceye düşer; auto STT modunda Türkçe önyargılı ipucu kaldırıldı; Çince/Japonca boşluksuz cümleler için anlamsal kelime sayacı ve CJK bigram/LIKE hafıza araması eklendi; 12 dilde <1 ms Dur/Kapan/PC Güç/Takeover/Oyun ve <10 ms $0 yerel hızlı yollar (+ Brave/Firefox desteği) eklendi.
+- Ses/Pano/Bağlantı & Görev Dayanıklılığı (P3–P4): Ayarlar'dan canlı mikrofon değişimi (forceRestart), USB/Bluetooth mikrofon kopmasında varsayılan aktif cihaza düşme + üstel kurtarma (1s→2s→4s→8s) ve gerçek donanım durumunu gösteren 'STT ✓ / STT ⚠' rozeti eklendi; görev ortası SSE akış kesintisinde/bayat zincirde hedef ve TASK_SCRATCHPAD korunarak 2 kez otomatik kurtarma (CONNECTION_RECOVERED) eklendi; virgüllü negasyon+takip ('Hayır bunu açma, YouTube'u aç.', 'Silme, kopyala.') ve görev bitimi sonrası sarkan kısa koçluk parçacığı ('daha hızlı', 'sola') filtresi eklendi; yoğun Chromium/Electron uygulamaları için Ctrl+V pano oturma süresi 65 ms -> 150 ms iyileştirildi.
+- Sessiz Kullanıcı Kısayolu & Temiz Yönetici/Standart Geçişi (P5): Windows genelinde Takeover tetiklemeden yazılı komut kutusunu açıp odaklayan 'Ctrl + Alt + Space' kısayolu eklendi; Yönetici <-> Standart geçişinde '--standard-session' tek-örnek handoff ve tam kaynak temizliği (ShutdownCleanlyAsync) sağlandı.
 
 [v2.0.0] — 2026-12-29
 Sıfır Tekrar-Tıklama & Kök Güvenilirlik Güncellemesi (M1–M7):

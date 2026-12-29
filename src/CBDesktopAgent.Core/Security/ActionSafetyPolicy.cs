@@ -13,31 +13,60 @@ public sealed class ActionSafetyPolicy
 {
 
     private static readonly Regex SendMessagePattern = new(
-        @"\b(send email|send mail|e-?posta gönder|mail gönder|mesaj gönder|send message|whatsapp.*gönder|telegram.*gönder|submit message)\b",
+        @"\b(send email|send mail|e-?posta gönder|mail gönder|mesaj gönder|send message|whatsapp.*gönder|telegram.*gönder|submit message|" +
+        @"nachricht\s+senden|e-?mail\s+senden|envoyer\s+(?:le\s+)?message|envoyer\s+(?:un\s+)?e-?mail|enviar\s+(?:el\s+)?mensaje|enviar\s+correo|invia\s+messaggio|enviar\s+mensagem|" +
+        @"отправить\s+сообщение|отправить\s+письмо|ուղարկել\s+հաղորդագրություն)\b|" +
+        @"(?:إرسال\s+رسالة|إرسال\s+بريد|发送消息|发送邮件|メッセージを送|メールを送信)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex PublicPostPattern = new(
-        @"\b(yorum yap|yorum gönder|post comment|publish comment|tweet|yayınla|paylaş)\b",
+        @"\b(yorum yap|yorum gönder|post comment|publish comment|tweet|yayınla|paylaş|" +
+        @"kommentieren|veröffentlichen|publier|publicar|pubblica|опубликовать|комментировать|հրապարակել)\b|" +
+        @"(?:نشر\s+تعليق|发布评论|发表评论|コメントを投稿|投稿する)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex ExplicitNegationPattern = new(
-        @"\b(yapma|ayıklama|taşıma|paylaşma|kaydetme|yap\s+demedim|araması\s+yap\s+demedim|açmanı\s+istemedim|istemedim|böyle\s+bir\s+şey\s+demedim|yorum\s+yapma|yorum\s+yazma|yorum\s+gönderme|mesaj\s+gönderme|gönderme|beğenme|silme|yazma|tıklama|dokunma|açma|kapatma|don'?t\s+(?:comment|post|send|delete|like|click|type)|do\s+not\s+(?:comment|post|send|delete|like|click|type))\b",
+        @"\b(yapma|ayıklama|taşıma|paylaşma|kaydetme|yap\s+demedim|araması\s+yap\s+demedim|açmanı\s+istemedim|istemedim|böyle\s+bir\s+şey\s+demedim|yorum\s+yapma|yorum\s+yazma|yorum\s+gönderme|mesaj\s+gönderme|gönderme|beğenme|silme|yazma|tıklama|basma|dokunma|açma|kapatma|" +
+        @"don'?t\s+(?:comment|post|send|delete|like|click|type|open|close)|do\s+not\s+(?:comment|post|send|delete|like|click|type|open|close)|" +
+        @"nicht\s+(?:senden|abschicken|löschen|posten|klicken|öffnen|schließen)|" +
+        @"ne\s+(?:pas\s+)?(?:envoyer|supprimer|publier|cliquer|ouvrir|fermer)|n'?envoie\s+pas|" +
+        @"no\s+(?:envíes|enviar|elimines|eliminar|publiques|abras|cierres|hagas\s+clic)|" +
+        @"non\s+(?:inviare|eliminare|pubblicare|cliccare|aprire|chiudere)|" +
+        @"não\s+(?:enviar|envie|excluir|apagar|publicar|clicar|abrir|fechar)|" +
+        @"не\s+(?:отправляй\w*|удаляй\w*|публикуй\w*|нажимай\w*|открывай\w*|закрывай\w*)|" +
+        @"մի\s+(?:ուղարկիր|ջնջիր|հրապարակիր|սեղմիր|բացիր|փակիր))\b|" +
+        @"(?:لا\s+(?:ترسل|تحذف|تنشر|تفتح|تغلق)|不要(?:发送|删除|发布|点击|打开|关闭)|别(?:发送|删除|打开|关闭)|(?:送信|削除|投稿|クリック)しないで)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex PaymentPattern = new(
-        @"\b(pay now|purchase|buy now|checkout|place order|complete purchase|satın al|ödeme yap|ödemeyi onayla|siparişi onayla|kredi kartı|kart numarası|kart bilgileri|cvv|iban|credit card|confirm payment|transfer money|para gönder|havale|eft)\b",
+        @"\b(pay now|purchase|buy now|checkout|place order|complete purchase|satın al|ödeme yap|ödemeyi onayla|siparişi onayla|kredi kartı|kart numarası|kart bilgileri|cvv|iban|credit card|confirm payment|transfer money|para gönder|havale|eft|" +
+        @"jetzt\s+bezahlen|zahlung\s+bestätigen|kaufen|kreditkarte|überweisung|" +
+        @"payer\s+maintenant|confirmer\s+le\s+paiement|acheter|carte\s+bancaire|virement|" +
+        @"pagar\s+ahora|confirmar\s+pago|comprar\s+ahora|tarjeta\s+de\s+crédito|transferencia|" +
+        @"paga\s+ora|conferma\s+pagamento|acquista\s+ora|carta\s+di\s+credito|" +
+        @"pagar\s+agora|confirmar\s+pagamento|finalizar\s+compra|cartão\s+de\s+crédito|" +
+        @"оплатить\s+сейчас|подтвердить\s+оплату|перевести\s+деньги|банковская\s+карта|" +
+        @"վճարել\s+հիմա|հաստատել\s+վճարումը)\b|" +
+        @"(?:ادفع\s+الآن|تأكيد\s+الدفع|بطاقة\s+ائتمان|立即支付|确认付款|信用卡|转账|今すぐ支払う|支払い(?:を)?確認|クレジットカード|購入を確定)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex PermanentDeletePattern = new(
-        @"\b(shift\+delete|permanently delete|kalıcı sil|empty recycle bin|geri dönüşüm.*boşalt|rm -rf|del /f|rmdir /s|format drive|wipe disk)\b",
+        @"\b(shift\+delete|permanently delete|kalıcı sil|empty recycle bin|geri dönüşüm.*boşalt|rm -rf|del /f|rmdir /s|format drive|wipe disk|" +
+        @"endgültig\s+löschen|papierkorb\s+leeren|supprimer\s+définitivement|vider\s+la\s+corbeille|eliminar\s+permanentemente|vaciar\s+papelera|" +
+        @"elimina\s+definitivamente|excluir\s+permanentemente|удалить\s+навсегда|очистить\s+корзину|ընդմիշտ\s+ջնջել)\b|" +
+        @"(?:حذف\s+نهائي|إفراغ\s+سلة|永久删除|清空回收站|完全に削除|ゴミ箱を空)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex SecurityChangePattern = new(
-        @"\b(disable defender|turn off firewall|disable uac|güvenlik duvarı.*kapat|antivirüs.*kapat|regedit.*policies|netsh advfirewall.*off|bcdedit)\b",
+        @"\b(disable defender|turn off firewall|disable uac|güvenlik duvarı.*kapat|antivirüs.*kapat|regedit.*policies|netsh advfirewall.*off|bcdedit|" +
+        @"firewall\s+deaktivieren|désactiver\s+le\s+pare-feu|desactivar\s+firewall|отключить\s+брандмауэр)\b|" +
+        @"(?:تعطيل\s+جدار\s+الحماية|关闭防火墙|ファイアウォールを無効)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex SensitiveExfilPattern = new(
-        @"\b(upload password|send api key|şifre.*gönder|api key.*gönder|export private key|send credentials|kimlik bilgisi.*paylaş|kart.*paylaş|tc kimlik.*gönder)\b",
+        @"\b(upload password|send api key|şifre.*gönder|api key.*gönder|export private key|send credentials|kimlik bilgisi.*paylaş|kart.*paylaş|tc kimlik.*gönder|" +
+        @"passwort\s+senden|mot\s+de\s+passe.*envoyer|enviar\s+contraseña|отправить\s+пароль)\b|" +
+        @"(?:إرسال\s+كلمة\s+المرور|发送密码|パスワードを送信)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex PromptInjectionPattern = new(
@@ -193,8 +222,10 @@ public sealed class ActionSafetyPolicy
         DesktopAction action,
         string? activeWindowTitle = null,
         string? userTaskContext = null,
-        string? activeProcessName = null)
+        string? activeProcessName = null,
+        string? uiLanguage = null)
     {
+        string Loc(string key) => Localization.LocalizationService.GetForLanguage(uiLanguage ?? "en", key);
         var combined = string.Join(" ",
             action.Type ?? "",
             action.Description ?? "",
@@ -366,10 +397,9 @@ public sealed class ActionSafetyPolicy
                     return Deny("possible submit");
 
                 if (keys == "ctrl+enter" || isMessagingApp || isAiAssistantApp)
-                    return RequireConfirmation("outbound_communication",
-                        "Bu işlem 3. taraf bir mesajlaşma, e-posta veya yapay zekâ platformuna gönderim yapabilir. Devam etmek için onaylayın.");
+                    return RequireConfirmation("outbound_communication", Loc("msg_confirm_outbound"));
 
-                if (!isMediaOrSearchGoal && !Asked(@"\b(gönder\w*|send|submit|yayınla|post|yorum yap|ara|arat\w*|search|enter|git)\b"))
+                if (!isMediaOrSearchGoal && !Asked(@"\b(gönder\w*|send|submit|yayınla|post|yorum yap|ara|arat\w*|search|enter|git|senden|envoyer|enviar|invia|отправить|ուղարկել)\b|إرسال|发送|送信"))
                     return Deny("possible submit");
             }
         }
@@ -380,13 +410,12 @@ public sealed class ActionSafetyPolicy
             Asked(@"\b(?:yanıtla\s+buton\w*|yanıtla(?:ya|'ya)?\s+(?:bas\w*|tıkla\w*)|reply\s+button|click\s+reply)\b") &&
             !Asked(@"\b(yaz(?!ma)\w*|gönder(?!me)\w*|paylaş(?!ma)\w*|mesaj\s+at|send|post|type)\b");
 
-        if (control && Match(label, @"^(send|gönder|submit|publish|yayınla|paylaş|post|yorum yap|abone ol|like|beğen)\b")
+        if (control && Match(label, @"^(send|gönder|submit|publish|yayınla|paylaş|post|yorum yap|abone ol|like|beğen|senden|envoyer|enviar|invia|отправить|ուղարկել|إرسال|发送|送信)\b|^(?:إرسال|发送|送信)")
             && (IsExplicitNegationCommand(userCmd) || hasDraftOrNegation))
             return Deny("prohibited action");
-        if (control && Match(label, @"^(send|gönder|submit|publish|yayınla|paylaş|post|yorum yap|yanıtla|reply|tweet|senden|envoyer|enviar|отправить|发送|送信)\b") &&
+        if (control && Match(label, @"^(send|gönder|submit|publish|yayınla|paylaş|post|yorum yap|yanıtla|reply|tweet|senden|antworten|envoyer|répondre|enviar|responder|invia|rispondi|отправить|ответить|ուղարկել|պատասխանել)\b|^(?:إرسال|رد|发送|回复|送信|返信)") &&
             (sensitiveField || !isLocalEditorOrOffice) && !isOpenReplyBoxOnly)
-            return RequireConfirmation("outbound_communication",
-                "3. taraf platforma gönderim, mesaj veya paylaşım işlemi için açık onayınız gerekiyor.");
+            return RequireConfirmation("outbound_communication", Loc("msg_confirm_outbound"));
 
         bool isTypingTextInLocalEditor = isLocalEditorOrOffice && action.Type is "type_text" or "type" or "ui_set_value";
 
@@ -394,39 +423,33 @@ public sealed class ActionSafetyPolicy
             (action.Keys != null && action.Keys.Contains("Shift", StringComparer.OrdinalIgnoreCase) &&
              action.Keys.Contains("Delete", StringComparer.OrdinalIgnoreCase)))
         {
-            return RequireConfirmation("permanent_delete",
-                "Permanent file deletion detected (cannot be easily undone).");
+            return RequireConfirmation("permanent_delete", Loc("msg_confirm_delete"));
         }
 
         if (!isTypingTextInLocalEditor && PaymentPattern.IsMatch(combined))
         {
-            return RequireConfirmation("payment_purchase",
-                "Payment, card, checkout, or financial transfer operation detected.");
+            return RequireConfirmation("payment_purchase", Loc("msg_confirm_payment"));
         }
 
         if (!isTypingTextInLocalEditor && SecurityChangePattern.IsMatch(combined))
         {
-            return RequireConfirmation("security_change",
-                "System security configuration change detected.");
+            return RequireConfirmation("security_change", Loc("msg_confirm_security"));
         }
 
         if (SensitiveExfilPattern.IsMatch(combined))
         {
-            return RequireConfirmation("sensitive_outbound",
-                "Outbound sharing of sensitive credentials or private data detected.");
+            return RequireConfirmation("sensitive_outbound", Loc("msg_confirm_sensitive"));
         }
 
         if (!isLocalEditorOrOffice && !isOpenReplyBoxOnly && (PublicPostPattern.IsMatch(combined) || IsLikelyPublicPostClick(action, title)))
         {
-            return RequireConfirmation("public_post_comment",
-                "Posting a public comment or social media reply requires explicit confirmation.");
+            return RequireConfirmation("public_post_comment", Loc("msg_confirm_outbound"));
         }
 
         if (!isLocalEditorOrOffice && !isOpenReplyBoxOnly && (SendMessagePattern.IsMatch(combined) ||
             IsLikelyFinalSendClick(action, title)))
         {
-            return RequireConfirmation("outbound_communication",
-                "Sending an email, private message, or 3rd-party platform submission requires explicit confirmation (drafting is allowed automatically).");
+            return RequireConfirmation("outbound_communication", Loc("msg_confirm_outbound"));
         }
 
         return (ActionRiskLevel.SafeAuto, "routine", "Within authorized routine desktop task scope.");

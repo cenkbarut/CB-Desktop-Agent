@@ -12,8 +12,8 @@
             <RowDefinition Height="*"/>
         </Grid.RowDefinitions>
         <DockPanel Margin="0,0,0,10">
-            <TextBlock Text="Task History &amp; Routing Trace" FontSize="17" FontWeight="SemiBold" Foreground="#00D4FF"/>
-            <Button Style="{StaticResource TechButton}" Content="Refresh" HorizontalAlignment="Right" Click="BtnRefresh_Click"/>
+            <TextBlock x:Name="LblHistoryHeader" Text="Task History &amp; Routing Trace" FontSize="17" FontWeight="SemiBold" Foreground="#00D4FF"/>
+            <Button x:Name="BtnRefreshHistory" Style="{StaticResource TechButton}" Content="Refresh" HorizontalAlignment="Right" Click="BtnRefresh_Click"/>
         </DockPanel>
         <ListBox x:Name="LstHistory" Grid.Row="1" Background="#0F172A" Foreground="#F1F5F9" BorderBrush="{StaticResource BorderSubtleBrush}">
             <ListBox.ItemTemplate>

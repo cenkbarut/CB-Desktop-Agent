@@ -1171,10 +1171,9 @@ public sealed class ResponsesClient
         };
     }
 
-    internal static string FormatFriendlyNetworkError(string? rawError, string? uiLanguage = "tr")
+    internal static string FormatFriendlyNetworkError(string? rawError, string? uiLanguage = "en")
     {
         var safe = DpapiSecretStore.RedactSecrets(rawError ?? string.Empty);
-        bool tr = !string.Equals(uiLanguage, "en", StringComparison.OrdinalIgnoreCase);
 
         if (safe.Contains("Bilinen böyle bir ana bilgisayar yok", StringComparison.OrdinalIgnoreCase) ||
             safe.Contains("No such host is known", StringComparison.OrdinalIgnoreCase) ||
@@ -1182,18 +1181,14 @@ public sealed class ResponsesClient
             safe.Contains("nodename nor servname", StringComparison.OrdinalIgnoreCase) ||
             safe.Contains("network is unreachable", StringComparison.OrdinalIgnoreCase))
         {
-            return tr
-                ? "İnternet bağlantısı veya OpenAI sunucusuna erişim yok. Bağlantını kontrol edip tekrar dene."
-                : "No internet connection or unable to reach OpenAI servers. Please check your connection and try again.";
+            return Localization.LocalizationService.GetForLanguage(uiLanguage, "msg_net_offline");
         }
 
         if (safe.Contains("timed out", StringComparison.OrdinalIgnoreCase) ||
             safe.Contains("timeout", StringComparison.OrdinalIgnoreCase) ||
             safe.Contains("zaman aşımı", StringComparison.OrdinalIgnoreCase))
         {
-            return tr
-                ? "OpenAI yanıtı zaman aşımına uğradı. Lütfen tekrar dene."
-                : "The OpenAI request timed out. Please try again.";
+            return Localization.LocalizationService.GetForLanguage(uiLanguage, "msg_net_timeout");
         }
 
         if (safe.Contains("actively refused", StringComparison.OrdinalIgnoreCase) ||
@@ -1201,12 +1196,10 @@ public sealed class ResponsesClient
             safe.Contains("SSL", StringComparison.OrdinalIgnoreCase) ||
             safe.Contains("forcibly closed", StringComparison.OrdinalIgnoreCase))
         {
-            return tr
-                ? "Sunucu bağlantısı kesildi. Birkaç saniye sonra tekrar dene."
-                : "The server connection was interrupted. Please try again in a moment.";
+            return Localization.LocalizationService.GetForLanguage(uiLanguage, "msg_net_interrupted");
         }
 
-        return safe.Length > 0 ? Truncate(safe, 240) : (tr ? "Ağ bağlantısı hatası oluştu." : "A network error occurred.");
+        return safe.Length > 0 ? Truncate(safe, 240) : Localization.LocalizationService.GetForLanguage(uiLanguage, "msg_net_generic");
     }
 
     private static string Truncate(string s, int max) => s.Length <= max ? s : s[..max] + "...";

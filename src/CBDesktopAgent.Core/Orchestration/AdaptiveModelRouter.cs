@@ -34,11 +34,11 @@ public sealed class AdaptiveModelRouter
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex ChatOnlyIndicators = new(
-        @"(^(alo|merhaba|selam|selamün\s*aleyküm|selamın\s*aleyküm|günaydın|iyi akşamlar|nasılsın|iyi misin|nasıl gidiyor|teşekkür|sağ ol|hello|hi|hey|thanks|thank you|dinliyor musun|oradasın mı|burada mısın|beni duyuyor musun|cevap ver|ne görüyorsun|şu an ne görüyorsun|ekranda ne var|ekranda ne görüyorsun|what do you see|explain|açıkla|nedir|neden|kimdir|özetle|summarize|translate|çevir|e hadi)\b|\b(hafızanda|neleri hatırlıyorsun|beni hatırlıyor musun|hafızan var mı|dinliyor musun|burada mısın|cevap verecek misin)\b)",
+        @"(^(alo|merhaba|selam|selamün\s*aleyküm|selamın\s*aleyküm|günaydın|iyi akşamlar|nasılsın|iyi misin|nasıl gidiyor|teşekkür|sağ ol|hello|hi|hey|thanks|thank you|hallo|guten\s+tag|danke|bonjour|salut|merci|hola|gracias|ciao|grazie|olá|obrigado|привет|здравствуй|спасибо|բարև|շնորհակալություն|dinliyor musun|oradasın mı|burada mısın|beni duyuyor musun|cevap ver|ne görüyorsun|şu an ne görüyorsun|ekranda ne var|ekranda ne görüyorsun|what do you see|explain|açıkla|nedir|neden|kimdir|özetle|summarize|translate|çevir|e hadi)\b|^(?:مرحبا|أهلا|أهلاً|شكرا|شكراً|你好|您好|谢谢|こんにちは|おはよう|こんばんは|ありがとう)|\b(hafızanda|neleri hatırlıyorsun|beni hatırlıyor musun|hafızan var mı|dinliyor musun|burada mısın|cevap verecek misin)\b)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex RoutineDesktopIndicators = new(
-        @"\b(tıkla\w*|click\w*|yaz\w*|type|çiz\w*|çizgi|çizim|ekle\w*|işaretle\w*|belirt\w*|draw|mark|sil\w*|delete|seç\w*|select|kaydet\w*|save|klasör\w*|folder|dosya\w*|file|not defteri|notepad|tarayıcı\w*|browser|sekme\w*|tab|ara|arat\w*|araştır\w*|search|scroll|kaydır\w*|aşağı\s+in\w*|indir\w*|yukarı\s+çık\w*|yorumlar\w*|pencere\w*|window|büyüt\w*|küçült\w*|kopyala\w*|copy|yapıştır\w*|paste|aç|açar\s*mısın|açıyor\s*musun|açıp|open|kapat\w*|close|gönder\w*|send|mail|e-posta|mesaj\w*|message|beğen\w*|profil\w*|chrome|brave|youtube|chess|tradingview|gocharting|gir\w*|geç\w*|gelir\s*misin|sürükle\w*|taşı\w*|doldur\w*|düzenle\w*|güncelle\w*|değiştir\w*|sırala\w*|filtrele\w*|bas\w*|başla\w*|oluştur\w*|kur\w*|yükle\w*|devam\s+et\w*|devam\s+eder\s*misin|tamamla\w*|bitir\w*|tekrar\s+dene\w*|oyna\w*|kazan\w*|hamle|daha\s+hızlı|hızlan\w*|dur\s+diyene\s+kadar|tüm\s+testler\w*|bütün\s+testler\w*|hepsini\s+yap\w*|testleri\s+yap\w*|testi\s+yap\w*|bu\s+testi|yapar\s*mısın|çöz\w*|kontrol\s+et\w*|bizzat\s+bak\w*|masaüstü\w*|visual\s+studio|vscode|siteye\s+gir\w*|play|win|continue|create|move|finish|upload|edit|update|sort|filter)\b",
+        @"(?:\b(tıkla\w*|click\w*|yaz\w*|type|çiz\w*|çizgi|çizim|ekle\w*|işaretle\w*|belirt\w*|draw|mark|sil\w*|delete|seç\w*|select|kaydet\w*|save|klasör\w*|folder|dosya\w*|file|not defteri|notepad|tarayıcı\w*|browser|sekme\w*|tab|ara|arat\w*|araştır\w*|search|scroll|kaydır\w*|aşağı\s+in\w*|indir\w*|yukarı\s+çık\w*|yorumlar\w*|pencere\w*|window|büyüt\w*|küçült\w*|kopyala\w*|copy|yapıştır\w*|paste|aç|açar\s*mısın|açıyor\s*musun|açıp|open|kapat\w*|close|gönder\w*|send|mail|e-posta|mesaj\w*|message|beğen\w*|profil\w*|chrome|brave|firefox|youtube|chess|tradingview|gocharting|gir\w*|geç\w*|gelir\s*misin|sürükle\w*|taşı\w*|doldur\w*|düzenle\w*|güncelle\w*|değiştir\w*|sırala\w*|filtrele\w*|bas\w*|başla\w*|oluştur\w*|kur\w*|yükle\w*|devam\s+et\w*|devam\s+eder\s*misin|tamamla\w*|bitir\w*|tekrar\s+dene\w*|oyna\w*|kazan\w*|hamle|daha\s+hızlı|hızlan\w*|dur\s+diyene\s+kadar|tüm\s+testler\w*|bütün\s+testler\w*|hepsini\s+yap\w*|testleri\s+yap\w*|testi\s+yap\w*|bu\s+testi|yapar\s*mısın|çöz\w*|kontrol\s+et\w*|bizzat\s+bak\w*|masaüstü\w*|visual\s+studio|vscode|siteye\s+gir\w*|play|win|continue|create|move|finish|upload|edit|update|sort|filter|öffne\w*|schließ\w*|klick\w*|such\w*|ouvre|ouvrez|ferme|fermez|clique|cliquez|cherche|abre|cierra|busca|apri|chiudi|cerca|abra|feche|pesquis\w*|открой|закрой|нажми|найди|բացիր|փակիր|սեղմիր|փնտրիր)\b|افتح|أغلق|انقر|ابحث|مرر|打开|关闭|点击|搜索|滚动|输入|复制|粘贴|保存|删除|開いて|開く|閉じて|閉じる|クリック|検索|スクロール|入力|コピー|貼り付け)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex AffirmativeContinuationRegex = new(
@@ -68,7 +68,7 @@ public sealed class AdaptiveModelRouter
     // Mid-task frustrated objection to an unwanted or repeated action ("Ya niye bir daha basıyorsun?", "Brev niye kapatıyorsun?", "Yanlış bastın!")
     // -> MUST immediately halt the faulty action loop and acknowledge naturally instead of echoing "Anlaşıldı, hemen uyguluyorum"!
     private static readonly Regex MidTaskFrustrationStopRegex = new(
-        @"(?i)(?:\b(?:niye|neden)\s+(?:bir\s*daha|birdaha|tekrar|yine|hâlâ|hala|sürekli|hep)\s+(?:bas\w*|tıkla\w*|aç\w*|kapat\w*|kaydır\w*|sil\w*|yap\w*)\b|\b(?:niye|neden)\s+(?:basıyorsun|tıklıyorsun|açtın|kapattın|kapatıyorsun|sildin|böyle\s+yapıyorsun)\b|\b(?:yanlış\s+(?:bastın|tıkladın|açtın|kapattın|yere\s+bastın|yaptın)|saçmalıyorsun|kafayı\s+yedin|sapıtıyorsun|ne\s+saçmalıyorsun)\b|\b(?:why\s+are\s+you\s+(?:clicking|pressing|closing|opening)\s+(?:again|that)|stop\s+(?:clicking|pressing)|wrong\s+(?:button|window|tab))\b)",
+        @"(?i)(?:\b(?:niye|neden)\s+(?:bir\s*daha|birdaha|tekrar|yine|hâlâ|hala|sürekli|hep)\s+(?:bas\w*|tıkla\w*|aç\w*|kapat\w*|kaydır\w*|sil\w*|yap\w*)\b|\b(?:niye|neden)\s+(?:basıyorsun|tıklıyorsun|açtın|kapattın|kapatıyorsun|sildin|böyle\s+yapıyorsun)\b|\b(?:yanlış\s+(?:bastın|tıkladın|açtın|kapattın|yere\s+bastın|yaptın)|saçmalıyorsun|kafayı\s+yedin|sapıtıyorsun|ne\s+saçmalıyorsun)\b|\b(?:why\s+are\s+you\s+(?:clicking|pressing|closing|opening)\s+(?:again|that)|stop\s+(?:clicking|pressing)|wrong\s+(?:button|window|tab)|warum\s+klickst|falscher\s+knopf|pourquoi\s+tu\s+cliques|mauvais\s+bouton|por\s+qu[eé]\s+haces\s+clic|bot[oó]n\s+equivocado|perch[eé]\s+clicchi|por\s+que\s+voc[eê]\s+clica|почему\s+ты\s+нажимаешь|не\s+туда|ինչու\s+ես\s+սեղմում)\b|لماذا\s+تنقر|为什么点|点错了|なんで押す|間違えた)",
         RegexOptions.Compiled);
 
     internal static bool IsMidTaskFrustrationStop(string? text)
@@ -205,8 +205,39 @@ public sealed class AdaptiveModelRouter
         _memory = memory;
     }
 
+    /// <summary>
+    /// Script-aware semantic word counter so non-space-delimited CJK languages (Chinese, Japanese)
+    /// receive the exact same Option-A fast-routing behavior as space-delimited languages.
+    /// </summary>
+    internal static int CountEffectiveSemanticWords(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return 0;
+        int cjkChars = 0;
+        var nonCjk = new System.Text.StringBuilder(text.Length);
+        foreach (char ch in text)
+        {
+            bool isCjk = (ch >= '\u4E00' && ch <= '\u9FFF') ||
+                         (ch >= '\u3400' && ch <= '\u4DBF') ||
+                         (ch >= '\u3040' && ch <= '\u309F') ||
+                         (ch >= '\u30A0' && ch <= '\u30FF');
+            if (isCjk)
+            {
+                cjkChars++;
+                nonCjk.Append(' ');
+            }
+            else
+            {
+                nonCjk.Append(ch);
+            }
+        }
+        int spacedWords = nonCjk.ToString().Split(' ', StringSplitOptions.RemoveEmptyEntries).Length;
+        int cjkWords = cjkChars == 0 ? 0 : (cjkChars + 1) / 2;
+        return spacedWords + cjkWords;
+    }
+
     private static readonly Regex InstantMidTaskSwitchRegex = new(
-        @"\b(boş\s*ver|boşver|bunu\s+bırak|neyse\s+çık|çık\s+oradan|oradan\s+çık|buradan\s+çık|kapat\s+orayı|bunu\s+kapat|zip'?i\s+kapat|winrar'?ı\s+kapat|vazgeç\s+.*(aç|kapat|çık|git)|forget\s+it|never\s*mind|close\s+that)\b" +
+        @"\b(boş\s*ver|boşver|bunu\s+bırak|neyse\s+çık|çık\s+oradan|oradan\s+çık|buradan\s+çık|kapat\s+orayı|bunu\s+kapat|zip'?i\s+kapat|winrar'?ı\s+kapat|vazgeç\s+.*(aç|kapat|çık|git)|forget\s+it|never\s*mind|close\s+that|vergiss\s+es|schließ\s+das|laisse\s+tomber|ferme\s+ça|olvídalo|cierra\s+eso|lascia\s+perdere|chiudi\s+quello|esquece|fecha\s+isso|забудь|закрой\s+это|մոռացիր|փակիր\s+սա)\b" +
+        @"|انسى\s+الأمر|أغلق\s+هذا|算了|关掉这个|忘れて" +
         @"|\b[a-zçğıöşü0-9]{2,}(?:'?(?:dan|den|tan|ten))\s+çık(?:ar\s*mısın|abilir\s*misin|sana)?\b" +
         @"|\b(?:şimdi\s+)?(?:en\s+(?:aşağı\w*|alt\w*|yukarı\w*|üst\w*)\s+(?:in\w*|çık\w*|git\w*|kaydır\w*)|sayfanın\s+en\s+(?:alt\w*|üst\w*)\s+(?:in\w*|çık\w*)|scroll\s+to\s+(?:bottom|top))\b" +
         @"|^neyse[, ]+\S+|^(?:tam\s+ekran(?:a|a\s+al|\s+yap)?|ekranı\s+büyüt(?:ür\s+müsün)?|pencereyi\s+büyüt|büyüt)[.!? ]*$",
@@ -437,7 +468,7 @@ public sealed class AdaptiveModelRouter
         }
 
         // Path C: Clearly phrased routine desktop command (require at least 2 words for voice so single stray words hit Decisions noise gate!)
-        int wordCount = userCommand.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length;
+        int wordCount = CountEffectiveSemanticWords(userCommand);
         if (hasRoutineSignal && (isText || wordCount >= 2) &&
             !Regex.IsMatch(userCommand, @"(?i)\b(neden|ne yazmak|nasıl yapılır|ne görüyorsun|ne düşünüyorsun|yapabilir misin diye|what is|how do I)\b"))
         {

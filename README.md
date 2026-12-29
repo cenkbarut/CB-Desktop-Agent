@@ -1,9 +1,16 @@
-# CB Desktop Agent v2.0.0
+# CB Desktop Agent v2.0.1
 
 **Developed by Cenk Barut**  
 Target Platform: Windows 10 (Build 19041+) & Windows 11 x64 (.NET 10 / WPF)
 
 Modern, multilingual, economical, adaptive Windows AI Computer Use Agent powered by your own OpenAI API key (BYOK), with **text-only animated streaming responses** (AI voice output / TTS permanently disabled).
+
+## What's New in v2.0.1
+
+- **Voice Action Confirmation Fix & 30 s Auto-Expire (P1):** Speaking or typing an affirmation (`"Evet, onayla"`, `"Yes"`, `"Ja"`, `"Oui"`, `"Sí"`, `"Да"`, `"نعم"`, `"确认"`, `"はい"`) while an `ActionSafetyPolicy` confirmation card is awaiting approval now cleanly approves the pending action and restores target window focus instead of cancelling the task; rejections decline immediately, and self-shutdown / PC power confirmation cards auto-expire cleanly after 30 s.
+- **Full 12-Language Parity & Zero Turkish Leak (P2):** Expanded all 12 locale bundles (`TR, EN, DE, FR, ES, IT, PT, RU, HY, AR [RTL], ZH, JA`) from 64 to **109 native keys** covering runtime messages, friendly network errors, localized safety confirmation reasons, all 12 Settings tabs, History drawer (with Arabic RTL), overlay context menus, all tooltips, and dynamic assembly version badges (eliminating stale `v1.0` strings). Removed Turkish bias from `auto` STT prompts, added CJK space-free semantic word counting (`CountEffectiveSemanticWords`) for Option-A zero-Decisions routing plus CJK bigram/LIKE `MemoryStore` recall, and added 12-language `<1 ms` Stop / Self-Shutdown / PC Power / Takeover / Play recognition and `<10 ms / $0` `LocalFastPath` shortcuts (including Brave & Firefox).
+- **Audio, Clipboard, Mid-Task Stream & Prompt Resilience (P3–P4):** Added live microphone device hot-switching (`forceRestart`), active-device fallback + `1s → 2s → 4s → 8s` exponential recovery on USB/Bluetooth mic disconnect, and honest `STT ✓ / STT ⚠` live status telemetry; added automatic mid-task SSE / `previous_response_id` stream self-healing (up to 2 clean chain resets preserving `USER GOAL` + `TASK_SCRATCHPAD`); fixed comma-separated prohibition + follow-up extraction (`"Hayır bunu açma, YouTube'u aç."`, `"Silme, kopyala."`), added trailing coaching fragment filtering (`"daha hızlı"`, `"sola"`) after task completion, and increased atomic clipboard paste settle delay `65 ms → 150 ms` for busy Chromium/Electron/Office apps.
+- **Global Silent Command Hotkey & Clean Elevation Handoff (P5):** Added global `Ctrl + Alt + Space` hotkey to summon and focus the written command box anywhere in Windows without triggering Takeover, plus clean `--standard-session` single-instance handoff and full resource shutdown (`ShutdownCleanlyAsync`) when switching between Elevated and Standard modes.
 
 ## What's New in v2.0.0
 
