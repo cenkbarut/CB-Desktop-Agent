@@ -40,6 +40,8 @@ public sealed class RealtimeClient : IDisposable
     public event Action? ServerSpeechStopped;
     public event Action? ResponseStarted;
     public event Action<string>? UserTranscriptCompleted;
+    public event Action<string?>? TranscriptionFailedOrEmpty;
+    public event Action? Disconnected;
     public event Action<string>? AssistantTextDelta;
     public event Action<string>? AssistantTextCompleted;
     public event Action<RealtimeToolInvocation>? ToolCallReceived;
@@ -258,8 +260,11 @@ public sealed class RealtimeClient : IDisposable
 
     internal static JsonObject BuildTranscriptOnlySession(AppSettings settings)
     {
-        var transcription = new JsonObject { ["model"] = "gpt-transcribe" };
-        var primary = settings.AiCommandLanguage.Split('-', '_')[0].ToLowerInvariant();
+        string transcribeModel = string.IsNullOrWhiteSpace(settings.TranscribeModelId)
+            ? "gpt-transcribe"
+            : settings.TranscribeModelId.Trim();
+        var transcription = new JsonObject { ["model"] = transcribeModel };
+        var primary = (settings.AiCommandLanguage ?? "auto").Trim().Split('-', '_')[0].ToLowerInvariant();
         if (primary.Length == 2 && primary.All(char.IsAsciiLetter))
             transcription["language"] = primary;
 
@@ -366,7 +371,10 @@ public sealed class RealtimeClient : IDisposable
         var recentInputItemIds = new Queue<string>();
         var buffer = new byte[32768];
         var currentText = new StringBuilder();
+        bool unexpectedDisconnect = false;
 
+        try
+        {
         while (!ct.IsCancellationRequested && _ws?.State == WebSocketState.Open)
         {
             try
@@ -379,6 +387,7 @@ public sealed class RealtimeClient : IDisposable
                     if (result.MessageType == WebSocketMessageType.Close)
                     {
                         _connected = false;
+                        unexpectedDisconnect = !ct.IsCancellationRequested;
                         StatusChanged?.Invoke("Realtime closed");
                         return;
                     }
@@ -421,12 +430,13 @@ public sealed class RealtimeClient : IDisposable
                             if (recentInputItemIds.Count > 64) recentInputItemIds.Dequeue();
                             if (evt["usage"]?["seconds"]?.GetValue<double>() is > 0 and var seconds)
                             {
+                                string trModel = string.IsNullOrWhiteSpace(_settings.TranscribeModelId) ? "gpt-transcribe" : _settings.TranscribeModelId.Trim();
                                 _budget.RecordUsage(new UsageRecord
                                 {
-                                    ModelId = "gpt-transcribe",
+                                    ModelId = trModel,
                                     Endpoint = "/v1/realtime/transcription",
                                     TaskId = itemId,
-                                    EstimatedCostUsd = OpenAiPricingCatalog.EstimateTranscriptionCostUsd(seconds)
+                                    EstimatedCostUsd = OpenAiPricingCatalog.EstimateTranscriptionCostUsd(seconds, trModel)
                                 });
                             }
                         }
@@ -434,6 +444,17 @@ public sealed class RealtimeClient : IDisposable
                         var transcript = evt["transcript"]?.GetValue<string>()?.Trim();
                         if (!string.IsNullOrEmpty(transcript))
                             UserTranscriptCompleted?.Invoke(transcript);
+                        else
+                            TranscriptionFailedOrEmpty?.Invoke(null);
+                        break;
+                    }
+
+                    case "conversation.item.input_audio_transcription.failed":
+                    {
+                        var reason = evt["error"]?["message"]?.GetValue<string>() ?? "Realtime transcription failed";
+                        var safeReason = DpapiSecretStore.RedactSecrets(reason);
+                        ErrorOccurred?.Invoke(safeReason);
+                        TranscriptionFailedOrEmpty?.Invoke(safeReason);
                         break;
                     }
 
@@ -539,10 +560,20 @@ public sealed class RealtimeClient : IDisposable
             catch (Exception ex)
             {
                 _connected = false;
+                unexpectedDisconnect = !ct.IsCancellationRequested;
                 StatusChanged?.Invoke("Realtime disconnected");
                 ErrorOccurred?.Invoke($"Realtime disconnected: {DpapiSecretStore.RedactSecrets(ex.Message)}");
                 break;
             }
+        }
+        }
+        finally
+        {
+            _connected = false;
+            Interlocked.Exchange(ref _microphoneQueue, null)?.Writer.TryComplete();
+            _toolSessions.Clear();
+            if (unexpectedDisconnect)
+                Disconnected?.Invoke();
         }
     }
 
@@ -592,7 +623,7 @@ public sealed class RealtimeClient : IDisposable
 
     public void Dispose()
     {
-        try { DisconnectAsync().GetAwaiter().GetResult(); } catch { }
+        try { Task.Run(DisconnectAsync).Wait(1500); } catch { }
         _sendLock.Dispose();
         _connectionGate.Dispose();
     }

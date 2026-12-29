@@ -61,13 +61,29 @@ public partial class SettingsWindow : Window
         _onSetWindowsStartup = onSetWindowsStartup;
         _onRequestShutdown = onRequestShutdown ?? (() => System.Windows.Application.Current.Shutdown());
 
+        _loc.LanguageChanged += OnLanguageChanged;
+        Closed += (_, _) => _loc.LanguageChanged -= OnLanguageChanged;
         LoadIntoUi();
+    }
+
+    private void OnLanguageChanged(string _)
+    {
+        if (!IsLoaded) return;
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (IsLoaded) LoadIntoUi();
+        });
+    }
+
+    public void ReloadFromSettings()
+    {
+        if (IsLoaded) LoadIntoUi();
     }
 
     private static string GetAppVersionString()
     {
         var v = typeof(SettingsWindow).Assembly.GetName().Version;
-        return v != null ? $"{v.Major}.{v.Minor}.{Math.Max(0, v.Build)}" : "2.1.0";
+        return v != null ? $"{v.Major}.{v.Minor}.{Math.Max(0, v.Build)}" : "2.2.0";
     }
 
     private void ApplySettingsLocalization()
@@ -163,22 +179,34 @@ public partial class SettingsWindow : Window
 
         LblAboutDev.Text = _loc["set_about_dev"];
 
+        CmbVoiceTranscribe.Content = _loc["set_opt_voice_transcribe"];
+        CmbVoiceRealtime.Content = _loc["set_opt_voice_realtime"];
+        CmbMouseFast.Content = _loc["set_opt_mouse_fast"];
+        CmbMouseNatural.Content = _loc["set_opt_mouse_natural"];
+        CmbMouseInstant.Content = _loc["set_opt_mouse_instant"];
+        TxtMemTopic.ToolTip = _loc["set_tip_mem_topic"];
+        TxtMemContent.ToolTip = _loc["set_tip_mem_content"];
+        ColMemCategory.Header = _loc["set_col_category"];
+        ColMemTopic.Header = _loc["set_col_topic"];
+        ColMemContent.Header = _loc["set_col_content"];
+        ColMemUpdated.Header = _loc["set_col_updated"];
+        ColTaskTime.Header = _loc["set_col_time"];
+        ColTaskCommand.Header = _loc["set_col_command"];
+        ColTaskModel.Header = _loc["set_col_model"];
+        ColTaskResult.Header = _loc["set_col_result"];
+
         bool elevated = _elevation.IsCurrentProcessElevated();
         LblElevatedStatus.Text = elevated ? _loc["elevated_active"] : _loc["elevated_standard"];
 
-        bool isTurkish = string.Equals(_settings.UiLanguage, "tr", StringComparison.OrdinalIgnoreCase);
-        LblAboutArch.Text = isTurkish
-            ? "Mimari: .NET 10 / WPF / Windows UI Automation (1:1 Koordinat) / Win32 SendInput / Adaptif Ekran Yakalama + Yerel OCR / WASAPI Uygulama Bazlı & Adaptif Ses / SQLite FTS5 Hafıza / Windows DPAPI Şifreleme.\nModeller: gpt-transcribe (STT), Decisions API (/v1/decisions), GPT-6 Luna Medium (Ana Motor), GPT-6.1 Terra Medium (Esnek Engel Aşma)."
-            : "Architecture: .NET 10 / WPF / Windows UI Automation (1:1 Coordinates) / Win32 SendInput / Adaptive Screen Capture + Local OCR / WASAPI Per-App & Adaptive Audio / SQLite FTS5 Memory / Windows DPAPI Encryption.\nModels: gpt-transcribe (STT), Decisions API (/v1/decisions), GPT-6 Luna Medium (Primary Engine), GPT-6.1 Terra Medium (Elastic Obstacle Escalation).";
-        TxtModelSpecs.Text = isTurkish
-            ? $"• Ses Algılama (STT): {_settings.TranscribeModelId} ($0.0045/dk — 12 dil, varsayılan)\n" +
-              $"• Karar & Yönlendirme: {_settings.DecisionsModelId} -> /v1/decisions ($0.10/M in, $0.01/M cache)\n" +
-              $"• Ana Bilgisayar Kontrolü: {_settings.DefaultComputerUseModelId} (Reasoning: {_settings.ReasoningEffort}, 12 aksiyon/tur, adaptif görsel)\n" +
-              $"• Esnek Zor Engel Yükseltmesi: {_settings.AdvancedComputerUseModelId} (yalnızca 3+ gerçek engelde geçici; 2 temiz adımda Luna'ya döner)"
-            : $"• Speech Recognition (STT): {_settings.TranscribeModelId} ($0.0045/min — 12 languages, default)\n" +
-              $"• Routing & Noise Gate: {_settings.DecisionsModelId} -> /v1/decisions ($0.10/M in, $0.01/M cache)\n" +
-              $"• Primary Computer Control: {_settings.DefaultComputerUseModelId} (Reasoning: {_settings.ReasoningEffort}, 12 actions/turn, adaptive vision)\n" +
-              $"• Elastic Obstacle Escalation: {_settings.AdvancedComputerUseModelId} (temporary after 3+ real obstacles; returns to Luna after 2 clean steps)";
+        LblAboutArch.Text = _loc["set_about_arch"];
+        TxtModelSpecs.Text = LocalizationService.FormatForLanguage(
+            _loc.CurrentLanguageCode,
+            "set_model_specs_fmt",
+            _settings.TranscribeModelId,
+            _settings.DecisionsModelId,
+            _settings.DefaultComputerUseModelId,
+            _settings.ReasoningEffort,
+            _settings.AdvancedComputerUseModelId);
     }
 
     private void LoadIntoUi()
@@ -191,7 +219,7 @@ public partial class SettingsWindow : Window
 
         CmbSetUiLang.Items.Clear();
         CmbSetAiLang.Items.Clear();
-        CmbSetAiLang.Items.Add(new ComboBoxItem { Content = "Auto", Tag = "auto" });
+        CmbSetAiLang.Items.Add(new ComboBoxItem { Content = _loc["set_opt_auto"], Tag = "auto" });
         foreach (var l in LocalizationService.SupportedLanguages)
         {
             var ui = new ComboBoxItem { Content = $"{l.NativeName} ({l.EnglishName})", Tag = l.Code };
@@ -206,7 +234,9 @@ public partial class SettingsWindow : Window
         if (CmbSetAiLang.SelectedIndex < 0) CmbSetAiLang.SelectedIndex = 0;
 
         var masked = _secrets.GetMaskedPreview();
-        LblCurrentKeyMask.Text = string.IsNullOrEmpty(masked) ? "Stored Key: (Not configured)" : $"Stored Key (DPAPI Encrypted): {masked}";
+        LblCurrentKeyMask.Text = string.IsNullOrEmpty(masked)
+            ? _loc["set_key_none"]
+            : LocalizationService.FormatForLanguage(_loc.CurrentLanguageCode, "set_key_stored_fmt", masked);
 
         ChkSetMic.IsChecked = _settings.MicrophoneEnabled;
         CmbVoiceEngine.SelectedIndex = _settings.VoiceEngine == VoiceEngineMode.RealtimeMini ? 1 : 0;
@@ -216,7 +246,7 @@ public partial class SettingsWindow : Window
         SldVadThreshold.Value = Math.Clamp(_settings.VadEnergyThreshold, 0.005, 0.08);
         _mics = WasapiAudioEngine.ListMicrophoneDevices();
         CmbSetMic.Items.Clear();
-        CmbSetMic.Items.Add("System Default");
+        CmbSetMic.Items.Add(_loc["set_opt_sys_default"]);
         int selMic = 0;
         for (int i = 0; i < _mics.Count; i++)
         {
@@ -229,9 +259,15 @@ public partial class SettingsWindow : Window
         ChkLocalOcr.IsChecked = _settings.EnableLocalOcr;
         ChkExcludeOverlay.IsChecked = _settings.ExcludeOverlayFromCapture;
         CmbMonitor.Items.Clear();
-        CmbMonitor.Items.Add("Auto (Active Foreground Monitor)");
+        CmbMonitor.Items.Add(_loc["set_opt_monitor_auto"]);
         foreach (var mon in ScreenCaptureEngine.ListMonitors())
-            CmbMonitor.Items.Add($"Monitor {mon.Index + 1}: {mon.Bounds.Width}x{mon.Bounds.Height} {(mon.IsPrimary ? "(Primary)" : "")}");
+            CmbMonitor.Items.Add(LocalizationService.FormatForLanguage(
+                _loc.CurrentLanguageCode,
+                "set_opt_monitor_fmt",
+                mon.Index + 1,
+                mon.Bounds.Width,
+                mon.Bounds.Height,
+                mon.IsPrimary ? _loc["set_opt_monitor_primary"] : string.Empty).Trim());
         CmbMonitor.SelectedIndex = _settings.SelectedMonitorIndex >= 0 &&
             _settings.SelectedMonitorIndex < CmbMonitor.Items.Count - 1 ? _settings.SelectedMonitorIndex + 1 : 0;
         TxtIdleFps.Text = _settings.IdleFps.ToString();
@@ -265,21 +301,22 @@ public partial class SettingsWindow : Window
     private void RefreshMemoryGrid()
     {
         GridMemories.ItemsSource = _memory.GetAllMemories(200);
-        LblMemPath.Text = $"Memory folder: {_memory.MemoryDirectory}";
+        LblMemPath.Text = LocalizationService.FormatForLanguage(_loc.CurrentLanguageCode, "set_mem_folder_fmt", _memory.MemoryDirectory);
     }
 
     private void RefreshBudgetView()
     {
         var snap = _budget.GetBudgetSnapshot();
+        var lang = _loc.CurrentLanguageCode;
         var sb = new StringBuilder();
-        sb.AppendLine($"Today Spend: ${snap.TodayCostUsd:F4} / ${snap.DailyLimitUsd:F2}");
-        sb.AppendLine($"Month Spend: ${snap.MonthCostUsd:F4} / ${snap.MonthlyLimitUsd:F2}");
-        sb.AppendLine($"Prompt Cache Hit Rate: {snap.CacheHitRate * 100:F1}%");
+        sb.AppendLine(LocalizationService.FormatForLanguage(lang, "set_budget_today_fmt", snap.TodayCostUsd, snap.DailyLimitUsd));
+        sb.AppendLine(LocalizationService.FormatForLanguage(lang, "set_budget_month_fmt", snap.MonthCostUsd, snap.MonthlyLimitUsd));
+        sb.AppendLine(LocalizationService.FormatForLanguage(lang, "set_budget_cache_fmt", snap.CacheHitRate * 100));
         if (snap.CostByModelMonth.Count > 0)
         {
-            sb.AppendLine("Per-Model Month Breakdown:");
+            sb.AppendLine(_loc["set_budget_breakdown"]);
             foreach (var kv in snap.CostByModelMonth)
-                sb.AppendLine($"  • {kv.Key}: ${kv.Value:F4} ({snap.RequestsByModelMonth.GetValueOrDefault(kv.Key)} requests)");
+                sb.AppendLine(LocalizationService.FormatForLanguage(lang, "set_budget_req_fmt", kv.Key, kv.Value, snap.RequestsByModelMonth.GetValueOrDefault(kv.Key)));
         }
         TxtBudgetStats.Text = sb.ToString().Trim();
         TxtSetDailyBudget.Text = _settings.DailyBudgetUsd.ToString("F2", CultureInfo.InvariantCulture);
@@ -289,28 +326,29 @@ public partial class SettingsWindow : Window
 
     private void RefreshDiagnostics()
     {
+        var lang = _loc.CurrentLanguageCode;
         var (wsMb, privMb, cpu) = MetricsCollector.CaptureProcessResources();
-        TxtResourcesSummary.Text = $"RAM: {wsMb:F1} MB (Private {privMb:F1} MB) | CPU Time: {cpu.TotalSeconds:F1}s | Capture FPS: {_screen.CurrentMeasuredFps:F1}";
+        TxtResourcesSummary.Text = LocalizationService.FormatForLanguage(lang, "set_diag_res_fmt", wsMb, privMb, cpu.TotalSeconds, _screen.CurrentMeasuredFps);
 
         var sb = new StringBuilder();
-        sb.AppendLine($"=== CB Desktop Agent v{GetAppVersionString()} — Live Telemetry ===");
-        sb.AppendLine($"Tasks Completed: {_orchestrator.Metrics.TotalTasks} | Success Rate: {_orchestrator.Metrics.TaskSuccessRate * 100:F1}%");
-        sb.AppendLine($"Escalations to Terra: {_orchestrator.Metrics.EscalationsToTerra} | Takeover Events: {_orchestrator.Metrics.TakeoverEvents} | Recoveries: {_orchestrator.Metrics.Recoveries}");
+        sb.AppendLine(LocalizationService.FormatForLanguage(lang, "set_diag_header_fmt", GetAppVersionString()));
+        sb.AppendLine(LocalizationService.FormatForLanguage(lang, "set_diag_tasks_fmt", _orchestrator.Metrics.TotalTasks, _orchestrator.Metrics.TaskSuccessRate * 100));
+        sb.AppendLine(LocalizationService.FormatForLanguage(lang, "set_diag_events_fmt", _orchestrator.Metrics.EscalationsToTerra, _orchestrator.Metrics.TakeoverEvents, _orchestrator.Metrics.Recoveries));
         sb.AppendLine();
-        sb.AppendLine("Latency Metrics (Mean / Median / P95 ms):");
+        sb.AppendLine(_loc["set_diag_latency_hdr"]);
         var stats = _orchestrator.Metrics.GetAllStats();
         if (stats.Count == 0)
-            sb.AppendLine("  (No samples recorded yet in this session.)");
+            sb.AppendLine(_loc["set_diag_no_samples"]);
         else
             foreach (var s in stats)
                 sb.AppendLine($"  - {s.MetricName} (n={s.SampleCount}): mean={s.MeanMs}ms, median={s.MedianMs}ms, p95={s.P95Ms}ms");
 
         sb.AppendLine();
-        sb.AppendLine($"Realtime WebSocket Connected: {_orchestrator.IsRealtimeConnected}");
-        sb.AppendLine("Recent Diagnostics Log:");
+        sb.AppendLine(LocalizationService.FormatForLanguage(lang, "set_diag_ws_fmt", _orchestrator.IsRealtimeConnected));
+        sb.AppendLine(_loc["set_diag_log_hdr"]);
         var diagLines = _orchestrator.GetRecentDiagnostics();
         if (diagLines.Count == 0)
-            sb.AppendLine("  (No diagnostic events yet.)");
+            sb.AppendLine(_loc["set_diag_no_events"]);
         else
             foreach (var line in diagLines.TakeLast(30))
                 sb.AppendLine("  " + line);
@@ -321,26 +359,39 @@ public partial class SettingsWindow : Window
     private void BtnSaveKey_Click(object sender, RoutedEventArgs e)
     {
         var k = PwdNewApiKey.Password.Trim();
-        if (string.IsNullOrEmpty(k)) { TxtKeyTestResult.Text = "Enter an API key first."; return; }
+        if (string.IsNullOrEmpty(k)) { TxtKeyTestResult.Text = _loc["set_key_enter_first"]; return; }
         _secrets.SaveApiKey(k);
         PwdNewApiKey.Clear();
-        LblCurrentKeyMask.Text = $"Stored Key (DPAPI Encrypted): {_secrets.GetMaskedPreview()}";
-        TxtKeyTestResult.Text = "API key encrypted and saved with Windows DPAPI.";
+        LblCurrentKeyMask.Text = LocalizationService.FormatForLanguage(_loc.CurrentLanguageCode, "set_key_stored_fmt", _secrets.GetMaskedPreview());
+        TxtKeyTestResult.Text = _loc["set_key_saved"];
     }
 
     private async void BtnTestKey_Click(object sender, RoutedEventArgs e)
     {
-        var k = string.IsNullOrWhiteSpace(PwdNewApiKey.Password) ? (_secrets.LoadApiKey() ?? "") : PwdNewApiKey.Password.Trim();
-        TxtKeyTestResult.Text = "Testing OpenAI API connection...";
-        var res = await _validator.ValidateAsync(k);
-        TxtKeyTestResult.Text = res.KeyValid ? "✓ " + res.Summary : "✗ " + res.ErrorMessage;
+        BtnTestKey.IsEnabled = false;
+        try
+        {
+            var k = string.IsNullOrWhiteSpace(PwdNewApiKey.Password) ? (_secrets.LoadApiKey() ?? "") : PwdNewApiKey.Password.Trim();
+            TxtKeyTestResult.Text = _loc["set_key_testing"];
+            var res = await _validator.ValidateAsync(k);
+            if (IsLoaded)
+                TxtKeyTestResult.Text = res.KeyValid ? "✓ " + res.Summary : "✗ " + res.ErrorMessage;
+        }
+        catch (Exception ex)
+        {
+            if (IsLoaded) TxtKeyTestResult.Text = "✗ " + ex.Message;
+        }
+        finally
+        {
+            if (IsLoaded) BtnTestKey.IsEnabled = true;
+        }
     }
 
     private void BtnDeleteKey_Click(object sender, RoutedEventArgs e)
     {
         _secrets.DeleteApiKey();
-        LblCurrentKeyMask.Text = "Stored Key: (Not configured)";
-        TxtKeyTestResult.Text = "Stored API key removed.";
+        LblCurrentKeyMask.Text = _loc["set_key_none"];
+        TxtKeyTestResult.Text = _loc["set_key_deleted"];
     }
 
     private void BtnEnableElevated_Click(object sender, RoutedEventArgs e)
@@ -348,7 +399,7 @@ public partial class SettingsWindow : Window
         if (_elevation.RequestElevatedRelaunch())
             _onRequestShutdown();
         else
-            System.Windows.MessageBox.Show("UAC elevation was cancelled or unavailable.", "CB Desktop Agent", MessageBoxButton.OK, MessageBoxImage.Information);
+            System.Windows.MessageBox.Show(_loc["set_uac_cancelled"], "CB Desktop Agent", MessageBoxButton.OK, MessageBoxImage.Information);
     }
 
     private void BtnRevokeElevated_Click(object sender, RoutedEventArgs e)
@@ -363,7 +414,7 @@ public partial class SettingsWindow : Window
         _settings.OverlayTop = -1;
         _settings.Save();
         _onSettingsApplied();
-        TxtSaveStatus.Text = "Overlay position reset.";
+        TxtSaveStatus.Text = _loc["set_pos_reset"];
     }
 
     private void BtnAddMem_Click(object sender, RoutedEventArgs e)
@@ -397,12 +448,19 @@ public partial class SettingsWindow : Window
         var dlg = new Microsoft.Win32.SaveFileDialog
         {
             FileName = $"cb_desktop_agent_memory_{DateTime.Now:yyyyMMdd}.json",
-            Filter = "JSON Files (*.json)|*.json"
+            Filter = _loc["set_mem_export_filter"]
         };
         if (dlg.ShowDialog() == true)
         {
-            File.WriteAllText(dlg.FileName, _memory.ExportAllToJson(), Encoding.UTF8);
-            TxtSaveStatus.Text = $"Memory exported to {dlg.FileName}";
+            try
+            {
+                File.WriteAllText(dlg.FileName, _memory.ExportAllToJson(), Encoding.UTF8);
+                TxtSaveStatus.Text = LocalizationService.FormatForLanguage(_loc.CurrentLanguageCode, "set_mem_exported_fmt", dlg.FileName);
+            }
+            catch (Exception ex)
+            {
+                TxtSaveStatus.Text = ex.Message;
+            }
         }
     }
 

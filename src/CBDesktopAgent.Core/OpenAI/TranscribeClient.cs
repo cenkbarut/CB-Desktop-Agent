@@ -78,7 +78,7 @@ public sealed class TranscribeClient
             return new TranscriptionResult(false, "", 0, 0, 0, "OpenAI API key is not configured.");
 
         double durationSec = pcm24kMonoBytes.Length / (24000.0 * 2.0);
-        decimal estCost = OpenAiPricingCatalog.EstimateTranscriptionCostUsd(durationSec);
+        decimal estCost = OpenAiPricingCatalog.EstimateTranscriptionCostUsd(durationSec, _settings.TranscribeModelId);
 
         using var reservation = _budget.TryReserve(estCost, out var budgetErr);
         if (reservation == null)
@@ -102,17 +102,18 @@ public sealed class TranscribeClient
         if (!primary.Success)
             return new TranscriptionResult(false, "", durationSec, sw.ElapsedMilliseconds, 0, primary.Error);
 
+        decimal actualCost = OpenAiPricingCatalog.EstimateTranscriptionCostUsd(durationSec, primary.ModelUsed);
         _budget.RecordUsage(new UsageRecord
         {
             ModelId = primary.ModelUsed,
             Endpoint = "/v1/audio/transcriptions",
             TaskId = taskId,
             AudioInputTokens = (long)Math.Ceiling(durationSec * 16.0), // approx telemetry count
-            EstimatedCostUsd = estCost,
+            EstimatedCostUsd = actualCost,
             LatencyMs = sw.ElapsedMilliseconds
         });
 
-        return new TranscriptionResult(true, primary.Text, durationSec, sw.ElapsedMilliseconds, estCost);
+        return new TranscriptionResult(true, primary.Text, durationSec, sw.ElapsedMilliseconds, actualCost);
     }
 
     public static string BuildEffectivePrompt(string? dynamicContextHints, string? languageCode = "auto")
@@ -127,43 +128,78 @@ public sealed class TranscribeClient
     private async Task<(bool Success, string Text, string ModelUsed, int HttpCode, string? Error)> SendTranscribeRequestAsync(
         string apiKey, string modelId, byte[] wavBytes, double durationSec, string? languageOverride, string promptHint, CancellationToken ct)
     {
-        try
+        const int maxAttempts = 2;
+        for (int attempt = 0; attempt < maxAttempts; attempt++)
         {
-            using var form = new MultipartFormDataContent();
-            var audioContent = new ByteArrayContent(wavBytes);
-            audioContent.Headers.ContentType = new MediaTypeHeaderValue("audio/wav");
-            form.Add(audioContent, "file", "speech.wav");
-            form.Add(new StringContent(modelId), "model");
-            form.Add(new StringContent("json"), "response_format");
-            form.Add(new StringContent(promptHint), "prompt");
+            try
+            {
+                using var form = new MultipartFormDataContent();
+                var audioContent = new ByteArrayContent(wavBytes);
+                audioContent.Headers.ContentType = new MediaTypeHeaderValue("audio/wav");
+                form.Add(audioContent, "file", "speech.wav");
+                form.Add(new StringContent(modelId), "model");
+                form.Add(new StringContent("json"), "response_format");
+                form.Add(new StringContent(promptHint), "prompt");
 
-            string lang = !string.IsNullOrWhiteSpace(languageOverride)
-                ? languageOverride
-                : (_settings.AiCommandLanguage != "auto" ? _settings.AiCommandLanguage : string.Empty);
+                string lang = !string.IsNullOrWhiteSpace(languageOverride)
+                    ? languageOverride
+                    : (_settings.AiCommandLanguage != "auto" ? _settings.AiCommandLanguage : string.Empty);
 
-            string primaryLanguage = lang.Trim().Split('-', '_')[0].ToLowerInvariant();
-            if (primaryLanguage.Length == 2 && primaryLanguage.All(char.IsAsciiLetter))
-                form.Add(new StringContent(primaryLanguage), "language");
+                string primaryLanguage = lang.Trim().Split('-', '_')[0].ToLowerInvariant();
+                if (primaryLanguage.Length == 2 && primaryLanguage.All(char.IsAsciiLetter))
+                    form.Add(new StringContent(primaryLanguage), "language");
 
-            using var req = new HttpRequestMessage(HttpMethod.Post, $"{_settings.OpenAiBaseUrl.TrimEnd('/')}/audio/transcriptions");
-            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
-            req.Content = form;
+                using var req = new HttpRequestMessage(HttpMethod.Post, $"{_settings.OpenAiBaseUrl.TrimEnd('/')}/audio/transcriptions");
+                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
+                req.Content = form;
 
-            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            deadline.CancelAfter(TimeSpan.FromSeconds(15));
-            using var resp = await _http.SendAsync(req, deadline.Token).ConfigureAwait(false);
-            var body = await resp.Content.ReadAsStringAsync(deadline.Token).ConfigureAwait(false);
-            if (!resp.IsSuccessStatusCode)
-                return (false, "", modelId, (int)resp.StatusCode, $"STT HTTP {(int)resp.StatusCode}: {DpapiSecretStore.RedactSecrets(body)}");
+                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                deadline.CancelAfter(TimeSpan.FromSeconds(15));
+                using var resp = await _http.SendAsync(req, deadline.Token).ConfigureAwait(false);
+                var body = await resp.Content.ReadAsStringAsync(deadline.Token).ConfigureAwait(false);
+                int statusCode = (int)resp.StatusCode;
+                if (!resp.IsSuccessStatusCode)
+                {
+                    if ((statusCode == 429 || statusCode >= 500) && attempt + 1 < maxAttempts)
+                    {
+                        await Task.Delay(350, ct).ConfigureAwait(false);
+                        continue;
+                    }
+                    return (false, "", modelId, statusCode, $"STT HTTP {statusCode}: {DpapiSecretStore.RedactSecrets(body)}");
+                }
 
-            var node = JsonNode.Parse(body);
-            string text = node?["text"]?.GetValue<string>()?.Trim() ?? string.Empty;
-            return (true, text, modelId, 200, null);
+                var node = JsonNode.Parse(body);
+                string text = node?["text"]?.GetValue<string>()?.Trim() ?? string.Empty;
+                return (true, text, modelId, 200, null);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                return (false, "", modelId, 0, "Transcription canceled.");
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                if (attempt + 1 < maxAttempts)
+                {
+                    await Task.Delay(350, ct).ConfigureAwait(false);
+                    continue;
+                }
+                return (false, "", modelId, 0, Localization.LocalizationService.GetForLanguage(_settings.UiLanguage, "msg_net_timeout"));
+            }
+            catch (Exception ex) when (ex is HttpRequestException or IOException)
+            {
+                if (attempt + 1 < maxAttempts)
+                {
+                    await Task.Delay(350, ct).ConfigureAwait(false);
+                    continue;
+                }
+                return (false, "", modelId, 0, DpapiSecretStore.RedactSecrets(ex.Message));
+            }
+            catch (Exception ex)
+            {
+                return (false, "", modelId, 0, DpapiSecretStore.RedactSecrets(ex.Message));
+            }
         }
-        catch (Exception ex)
-        {
-            return (false, "", modelId, 0, DpapiSecretStore.RedactSecrets(ex.Message));
-        }
+        return (false, "", modelId, 0, "STT request failed.");
     }
 
     public static byte[] BuildWav24kMono16(byte[] pcmBytes)

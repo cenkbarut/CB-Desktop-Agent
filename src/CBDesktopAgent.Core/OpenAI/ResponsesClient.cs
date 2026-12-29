@@ -391,24 +391,74 @@ public sealed class ResponsesClient
                         {
                             responseId = respNode?["id"]?.GetValue<string>() ?? string.Empty;
                             if (respNode?["output"] is JsonArray outArr)
+                            {
                                 foreach (var item in outArr)
+                                {
                                     if (item?["call_id"]?.GetValue<string>() is string id) items[id] = item;
+                                    // Fallback text extraction if server batched message output without text deltas
+                                    if (textBuilder.Length == 0 && item?["type"]?.GetValue<string>() == "message" &&
+                                        item["content"] is JsonArray cArr)
+                                    {
+                                        foreach (var part in cArr)
+                                        {
+                                            var txt = part?["text"]?.GetValue<string>();
+                                            if (!string.IsNullOrEmpty(txt))
+                                            {
+                                                if (firstTokenMs == 0) firstTokenMs = sw.ElapsedMilliseconds;
+                                                textBuilder.Append(txt);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             break;
                         }
 
-                        string? reason = (respNode?["incomplete_details"] as JsonObject)?["reason"]?.GetValue<string>();
-                        string key = reason switch
+                        if (evtType == "response.incomplete")
                         {
-                            "content_filter" => "msg_response_filtered",
-                            "max_output_tokens" => "msg_response_token_limit",
-                            _ => "msg_response_interrupted"
-                        };
+                            string? reason = (respNode?["incomplete_details"] as JsonObject)?["reason"]?.GetValue<string>();
+                            string key = reason switch
+                            {
+                                "content_filter" => "msg_response_filtered",
+                                "max_output_tokens" => "msg_response_token_limit",
+                                _ => "msg_response_interrupted"
+                            };
+                            return new ResponsesTurnResult
+                            {
+                                Success = false,
+                                TotalLatencyMs = sw.ElapsedMilliseconds,
+                                Usage = usageRecord,
+                                ErrorMessage = Localization.LocalizationService.GetForLanguage(responseLanguage ?? _settings.UiLanguage, key)
+                            };
+                        }
+
+                        // Preserve real redacted failure diagnostics for response.failed / error events
+                        // and mark transient server/chain errors as recoverable so AgentOrchestrator can self-heal!
+                        var errObj = (respNode?["error"] as JsonObject) ?? (evt["error"] as JsonObject);
+                        string errCode = errObj?["code"]?.GetValue<string>() ?? string.Empty;
+                        string errMsg = errObj?["message"]?.GetValue<string>() ?? string.Empty;
+                        string safeErr = DpapiSecretStore.RedactSecrets(
+                            !string.IsNullOrWhiteSpace(errMsg)
+                                ? (string.IsNullOrWhiteSpace(errCode) ? errMsg : $"{errCode}: {errMsg}")
+                                : Localization.LocalizationService.GetForLanguage(responseLanguage ?? _settings.UiLanguage, "msg_response_interrupted"));
+
+                        bool isRecoverable =
+                            errCode.Contains("server", StringComparison.OrdinalIgnoreCase) ||
+                            errCode.Contains("timeout", StringComparison.OrdinalIgnoreCase) ||
+                            errCode.Contains("not_found", StringComparison.OrdinalIgnoreCase) ||
+                            errCode.Contains("previous_response", StringComparison.OrdinalIgnoreCase) ||
+                            errMsg.Contains("previous_response_id", StringComparison.OrdinalIgnoreCase) ||
+                            errMsg.Contains("server error", StringComparison.OrdinalIgnoreCase) ||
+                            errMsg.Contains("incomplete", StringComparison.OrdinalIgnoreCase) ||
+                            string.IsNullOrWhiteSpace(errMsg);
+
                         return new ResponsesTurnResult
                         {
                             Success = false,
                             TotalLatencyMs = sw.ElapsedMilliseconds,
                             Usage = usageRecord,
-                            ErrorMessage = Localization.LocalizationService.GetForLanguage(responseLanguage ?? _settings.UiLanguage, key)
+                            TransportInterrupted = isRecoverable,
+                            ErrorMessage = Truncate(safeErr, 280)
                         };
                     }
                 }
@@ -499,7 +549,8 @@ public sealed class ResponsesClient
                 {
                     Success = false,
                     TotalLatencyMs = sw.ElapsedMilliseconds,
-                    ErrorMessage = FormatFriendlyNetworkError("Request timed out.", _settings.UiLanguage)
+                    TransportInterrupted = true,
+                    ErrorMessage = FormatFriendlyNetworkError("Request timed out.", responseLanguage ?? _settings.UiLanguage)
                 };
             }
             catch (Exception ex) when (!receivedSuccessfulHeaders && attempt < maxRetries &&

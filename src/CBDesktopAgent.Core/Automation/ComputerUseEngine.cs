@@ -285,10 +285,11 @@ public sealed class ComputerUseEngine
                         action.SourceImageHeight = actionSnap.Height;
                     }
                     var (px, py) = _input.MapImageToScreen(x, y, actionSnap);
+                    double guardDpi = actionSnap?.DpiScale ?? 1.0;
                     if (action.Type is "click" or "double_click" or "right_click" &&
                         UiAutomationEngine.TryGetWindowBounds(fgHwnd, out int wLeft, out int wTop, out int wWidth, out _))
                     {
-                        if (IsAccidentalBrowserTabStripClick(fgProc, px, py, wLeft, wTop, wWidth, userTaskContext, action.TargetName))
+                        if (IsAccidentalBrowserTabStripClick(fgProc, px, py, wLeft, wTop, wWidth, userTaskContext, action.TargetName, guardDpi))
                         {
                             results.Add(new()
                             {
@@ -297,7 +298,7 @@ public sealed class ComputerUseEngine
                             });
                             break;
                         }
-                        if (IsAccidentalBrowserToolbarClick(fgProc, px, py, wLeft, wTop, wWidth, userTaskContext, action.TargetName))
+                        if (IsAccidentalBrowserToolbarClick(fgProc, px, py, wLeft, wTop, wWidth, userTaskContext, action.TargetName, guardDpi))
                         {
                             results.Add(new()
                             {
@@ -309,7 +310,7 @@ public sealed class ComputerUseEngine
                     }
                     if (action.Type is "click" or "double_click" or "right_click" &&
                         actionSnap != null &&
-                        IsAccidentalWindowsTaskbarClick(fgProc, fgTitle, py, actionSnap.VirtualTop, actionSnap.VirtualHeight, userTaskContext, action.TargetName))
+                        IsAccidentalWindowsTaskbarClick(fgProc, fgTitle, py, actionSnap.VirtualTop, actionSnap.VirtualHeight, userTaskContext, action.TargetName, guardDpi, px))
                     {
                         results.Add(new()
                         {
@@ -505,16 +506,21 @@ public sealed class ComputerUseEngine
         int winTop,
         int winWidth,
         string? userTaskContext,
-        string? targetName)
+        string? targetName,
+        double dpiScale = 1.0)
     {
         if (!UiAutomationEngine.IsBrowserProcess(activeProcess)) return false;
+        double scale = Math.Clamp(dpiScale, 1.0, 3.0);
         int relX = screenX - winLeft;
         int relY = screenY - winTop;
+        int cornerBand = (int)Math.Round(4 * scale);
+        int tabBand = (int)Math.Round(40 * scale);
+        int captionWidth = (int)Math.Round(155 * scale);
         // Always guard accidental (0,0) corner clicks on browser Tab #1!
-        if (relX >= 0 && relX <= 4 && relY >= 0 && relY <= 4)
+        if (relX >= 0 && relX <= cornerBand && relY >= 0 && relY <= cornerBand)
             return true;
         // Top browser tab strip band (excluding top-right Minimize/Maximize/Close buttons)
-        if (relY < 0 || relY >= 40 || relX < 0 || relX >= Math.Max(120, winWidth - 155))
+        if (relY < 0 || relY >= tabBand || relX < 0 || relX >= Math.Max((int)Math.Round(120 * scale), winWidth - captionWidth))
             return false;
 
         var goal = userTaskContext ?? string.Empty;
@@ -532,7 +538,7 @@ public sealed class ComputerUseEngine
 
     /// <summary>
     /// Prevents accidental off-task clicks into a browser's top-right toolbar/extensions/profile/menu chrome
-    /// (relY 40..94, e.g. Brave Uzantılar/Shields/Kenar Çubuğu/Profil/Ayarlar) during normal in-page tasks.
+    /// (DPI-scaled relY 40..94, e.g. Brave Uzantılar/Shields/Kenar Çubuğu/Profil/Ayarlar) during normal in-page tasks.
     /// </summary>
     internal static bool IsAccidentalBrowserToolbarClick(
         string? activeProcess,
@@ -542,16 +548,21 @@ public sealed class ComputerUseEngine
         int winTop,
         int winWidth,
         string? userTaskContext,
-        string? targetName)
+        string? targetName,
+        double dpiScale = 1.0)
     {
         if (!UiAutomationEngine.IsBrowserProcess(activeProcess)) return false;
+        double scale = Math.Clamp(dpiScale, 1.0, 3.0);
         int relX = screenX - winLeft;
         int relY = screenY - winTop;
-        if (relY < 40 || relY > 94 || relX < 0 || relX > winWidth)
+        int barTop = (int)Math.Round(40 * scale);
+        int barBottom = (int)Math.Round(94 * scale);
+        int rightCluster = (int)Math.Round(360 * scale);
+        if (relY < barTop || relY > barBottom || relX < 0 || relX > winWidth)
             return false;
 
         // Protect the right-hand Extensions / Shields / Side Panel / Profile / Settings chrome cluster
-        bool inRightChromeCluster = relX >= Math.Max(200, winWidth - 360);
+        bool inRightChromeCluster = relX >= Math.Max((int)Math.Round(200 * scale), winWidth - rightCluster);
         if (!inRightChromeCluster)
             return false;
 
@@ -568,7 +579,7 @@ public sealed class ComputerUseEngine
     }
 
     /// <summary>
-    /// Prevents accidental clicks on the bottom Windows Taskbar (bottom 44px) during in-app or fullscreen game tasks
+    /// Prevents accidental clicks on the Windows Taskbar (DPI-scaled &amp; monitor WorkingArea aware) during in-app or fullscreen game tasks
     /// unless the user explicitly asked to use the taskbar, Start menu, clock, tray, or switch applications.
     /// </summary>
     internal static bool IsAccidentalWindowsTaskbarClick(
@@ -578,10 +589,25 @@ public sealed class ComputerUseEngine
         int virtualTop,
         int virtualHeight,
         string? userTaskContext,
-        string? targetName)
+        string? targetName,
+        double dpiScale = 1.0,
+        int? screenX = null)
     {
         if (virtualHeight < 400) return false;
-        if (screenY < virtualTop + virtualHeight - 44) return false;
+        double scale = Math.Clamp(dpiScale, 1.0, 3.0);
+        int scaledBand = (int)Math.Round(44 * scale);
+        bool inTaskbarBand = screenY >= virtualTop + virtualHeight - scaledBand;
+        if (!inTaskbarBand && screenX.HasValue)
+        {
+            try
+            {
+                var scr = System.Windows.Forms.Screen.FromPoint(new System.Drawing.Point(screenX.Value, screenY));
+                if (scr.Bounds.Contains(screenX.Value, screenY) && !scr.WorkingArea.Contains(screenX.Value, screenY))
+                    inTaskbarBand = true;
+            }
+            catch { }
+        }
+        if (!inTaskbarBand) return false;
 
         var proc = (activeProcess ?? string.Empty).Trim().ToLowerInvariant();
         if (proc is "explorer" or "shellexperiencehost" or "startmenuexperiencehost" or "searchhost")
@@ -897,14 +923,11 @@ public sealed class ComputerUseEngine
             {
                 case "ui_invoke":
                 {
-                    var (ok, msg) = _uia.TryInvokeControl(action.TargetName, action.TargetAutomationId, action.TargetControlType);
-                    if (ok)
+                    var (invoked, foundBounds, cx, cy, msg) = _uia.TryInvokeOrLocate(action.TargetName, action.TargetAutomationId, action.TargetControlType);
+                    if (invoked)
                         return new ActionExecutionResult { Success = true, LayerUsed = ActionExecutionLayer.UiAutomation, Message = msg };
 
-                    // Silent resilient recovery for Chromium/React COM HRESULT exceptions and controls without InvokePattern:
-                    // fall back cleanly to UIA bounding-box click (or explicit action X/Y coordinates if supplied)!
-                    var (found, cx, cy) = _uia.TryGetElementCenter(action.TargetName, action.TargetAutomationId);
-                    if (found)
+                    if (foundBounds && (cx != 0 || cy != 0))
                     {
                         using (EnterOverlayClickThrough())
                         {
@@ -1248,29 +1271,15 @@ public sealed class ComputerUseEngine
                 {
                     var textToType = action.Text ?? string.Empty;
                     bool forceKeys = string.Equals(action.Mode, "keystrokes", StringComparison.OrdinalIgnoreCase);
-                    if (forceKeys)
+                    await _input.TypeUnicodeTextAsync(textToType, ct, forceKeystrokes: forceKeys).ConfigureAwait(false);
+                    return new ActionExecutionResult
                     {
-                        await _input.TypeUnicodeTextAsync(textToType, ct, forceKeystrokes: true).ConfigureAwait(false);
-                        return new ActionExecutionResult { Success = true, LayerUsed = ActionExecutionLayer.NativeSendInput, Message = $"Typed {textToType.Length} chars (physical keystrokes)." };
-                    }
-
-                    // For long texts (>=80 chars), attempt fast atomic paste first, then verify visual change;
-                    // if the target web app/game/terminal blocked Ctrl+V paste (e.g. Typing Test), auto-fallback to physical keystrokes!
-                    ScreenSnapshot? prePasteSnap = (textToType.Length >= 80 && _settings.ScreenTrackingEnabled)
-                        ? (snapshot ?? _screen.LatestSnapshot)
-                        : null;
-                    await _input.TypeUnicodeTextAsync(textToType, ct, forceKeystrokes: false).ConfigureAwait(false);
-                    if (prePasteSnap != null)
-                    {
-                        await Task.Delay(75, ct).ConfigureAwait(false);
-                        var postPasteSnap = await _screen.CaptureNowAsync(includeOcr: false, ct: ct).ConfigureAwait(false);
-                        if (postPasteSnap != null && !ScreenCaptureEngine.HasChanged(prePasteSnap, postPasteSnap, []))
-                        {
-                            await _input.TypeUnicodeTextAsync(textToType, ct, forceKeystrokes: true).ConfigureAwait(false);
-                            return new ActionExecutionResult { Success = true, LayerUsed = ActionExecutionLayer.NativeSendInput, Message = $"Paste ignored by target; typed {textToType.Length} chars via physical keystrokes." };
-                        }
-                    }
-                    return new ActionExecutionResult { Success = true, LayerUsed = ActionExecutionLayer.NativeSendInput, Message = $"Typed {textToType.Length} chars." };
+                        Success = true,
+                        LayerUsed = ActionExecutionLayer.NativeSendInput,
+                        Message = forceKeys
+                            ? $"Typed {textToType.Length} chars (physical keystrokes)."
+                            : $"Typed {textToType.Length} chars."
+                    };
                 }
 
                 case "hotkey":
@@ -1428,11 +1437,18 @@ public sealed class ComputerUseEngine
                         return new ActionExecutionResult { Success = true, LayerUsed = ActionExecutionLayer.UiAutomation, Message = $"Focused running window: {runningTitle}" };
                     }
 
-                    Process.Start(new ProcessStartInfo
+                    if (!ActionSafetyPolicy.TryVerifyLaunchExecutableHandle(target, userTaskContext, out var verifiedTarget, out var launchErr))
+                        return new ActionExecutionResult { Blocked = true, Message = launchErr };
+                    target = verifiedTarget;
+                    bool directExeNoArgs = !isWeb && string.IsNullOrWhiteSpace(action.Arguments) &&
+                                           Path.IsPathFullyQualified(target) &&
+                                           target.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) &&
+                                           File.Exists(target);
+                    using var launchedProc = Process.Start(new ProcessStartInfo
                     {
                         FileName = target,
                         Arguments = action.Arguments ?? string.Empty,
-                        UseShellExecute = true
+                        UseShellExecute = !directExeNoArgs
                     });
                     var watch = Stopwatch.StartNew();
                     string baseName = Path.GetFileNameWithoutExtension(target);
@@ -1560,7 +1576,7 @@ public sealed class ComputerUseEngine
                         await Task.Delay(25, ct).ConfigureAwait(false);
                     }
 
-                    await _input.TypeUnicodeTextAsync(finalUrl, ct, forceKeystrokes: true).ConfigureAwait(false);
+                    await _input.TypeUnicodeTextAsync(finalUrl, ct, forceKeystrokes: false).ConfigureAwait(false);
                     await Task.Delay(35, ct).ConfigureAwait(false);
                     await _input.PressHotkeyAsync(new[] { "Enter" }, ct).ConfigureAwait(false);
 
@@ -1691,10 +1707,37 @@ public sealed class ComputerUseEngine
                                     ct: ct, expectedWindow: curHwnd, turbo: true, middleClick: true).ConfigureAwait(false);
                             }
 
-                            await Task.Delay(70, ct).ConfigureAwait(false);
-                            var observed = _uia.EnumerateBrowserTabs(curHwnd);
-                            var expectedTitles = remaining.Where(t => t.Index != tab.Index).Select(t => t.Title);
-                            if (!expectedTitles.SequenceEqual(observed.Select(t => t.Title), StringComparer.OrdinalIgnoreCase))
+                            var observed = remaining;
+                            bool closedThis = false;
+                            for (int poll = 0; poll < 4; poll++)
+                            {
+                                await Task.Delay(55, ct).ConfigureAwait(false);
+                                observed = _uia.EnumerateBrowserTabs(curHwnd);
+                                if (observed.Count == remaining.Count - 1)
+                                {
+                                    closedThis = true;
+                                    break;
+                                }
+                            }
+                            if (!closedThis && tab.CloseButtonX.HasValue && tab.CloseButtonY.HasValue &&
+                                ScreenCaptureEngine.GetActiveWindowInfo().Hwnd == curHwnd)
+                            {
+                                using (EnterOverlayClickThrough())
+                                {
+                                    await _input.ClickAsync(tab.CloseButtonX.Value, tab.CloseButtonY.Value, MouseSpeedMode.Instant,
+                                        ct: ct, expectedWindow: curHwnd, turbo: true).ConfigureAwait(false);
+                                }
+                                await Task.Delay(75, ct).ConfigureAwait(false);
+                                observed = _uia.EnumerateBrowserTabs(curHwnd);
+                                closedThis = observed.Count == remaining.Count - 1;
+                            }
+
+                            var expectedNorm = remaining.Where(t => t.Index != tab.Index).Select(t => NormalizeTitleForStaleCheck(t.Title)).ToList();
+                            var observedNorm = observed.Select(t => NormalizeTitleForStaleCheck(t.Title)).ToList();
+                            bool keptSafe = !keepOnly || (queries.Count > 0 && queries.All(q =>
+                                observed.Any(t => UiAutomationEngine.DoesBrowserTabMatchQuery(t.Title, q))));
+                            if (!closedThis || !keptSafe ||
+                                (expectedNorm.Count == observedNorm.Count && !expectedNorm.SequenceEqual(observedNorm, StringComparer.OrdinalIgnoreCase) && !keepOnly))
                             {
                                 remaining = observed;
                                 break;
@@ -2191,7 +2234,16 @@ public sealed class ComputerUseEngine
                 if (File.Exists(builtIn)) known = builtIn;
             }
 
-            if (known != null) return known;
+            if (known != null)
+            {
+                expectedTokens = new[]
+                {
+                    Path.GetFileNameWithoutExtension(known),
+                    expanded,
+                    Path.GetFileNameWithoutExtension(expanded)
+                };
+                return known;
+            }
         }
 
         // Fix common model username typo (e.g. C:\Users\cenk\Downloads\foo.html -> C:\Users\cenkb\Downloads\foo.html if actual exists!)
@@ -2385,7 +2437,11 @@ public sealed class ComputerUseEngine
                                    (lower.Length >= 5 && name.Contains(lower, StringComparison.OrdinalIgnoreCase));
                         });
                     if (!string.IsNullOrWhiteSpace(match) && File.Exists(match))
-                        return match;
+                    {
+                        var resolvedLnkExe = TryResolveSafeShortcutExeTarget(match);
+                        if (!string.IsNullOrWhiteSpace(resolvedLnkExe))
+                            return resolvedLnkExe;
+                    }
                 }
                 catch { }
             }
@@ -2664,10 +2720,8 @@ public sealed class ComputerUseEngine
 
     internal static (bool Success, string Message) ListUserDirectorySafely(string rawDirPath)
     {
-        if (!ActionSafetyPolicy.IsSafeUserFilePath(rawDirPath, forWrite: false, out var dirPath, out var err))
+        if (!ActionSafetyPolicy.TryVerifyDirectoryHandle(rawDirPath, out var dirPath, out var err))
             return (false, err);
-        if (!Directory.Exists(dirPath))
-            return (false, $"Directory not found: '{dirPath}'.");
 
         try
         {
@@ -2690,40 +2744,58 @@ public sealed class ComputerUseEngine
 
     internal static (bool Success, string Message) ReadUserTextFileSafely(string rawPath, int startLine = 1, int maxLines = 220)
     {
-        if (!ActionSafetyPolicy.IsSafeUserFilePath(rawPath, forWrite: false, out var fullPath, out var err))
-            return (false, err);
-        if (!File.Exists(fullPath))
+        const long maxFileBytes = 4L * 1024 * 1024;
+        if (!ActionSafetyPolicy.TryOpenVerifiedUserFileForRead(rawPath, maxFileBytes, out var stream, out var fullPath, out var err))
         {
-            // Retry with resolved path (handles Desktop/Downloads user typo cleanly)
+            // Retry once with Desktop/Downloads username typo resolution only if initial path didn't exist
             var resolved = ResolveAppOrPathTarget(rawPath, out _);
-            if (!File.Exists(resolved) || !ActionSafetyPolicy.IsSafeUserFilePath(resolved, forWrite: false, out fullPath, out err))
-                return (false, $"File not found: '{fullPath}'.");
+            if (string.Equals(resolved, rawPath, StringComparison.OrdinalIgnoreCase) ||
+                !ActionSafetyPolicy.TryOpenVerifiedUserFileForRead(resolved, maxFileBytes, out stream, out fullPath, out var err2))
+                return (false, err);
         }
 
         try
         {
-            var fi = new FileInfo(fullPath);
-            if (fi.Length > 4 * 1024 * 1024)
-                return (false, $"File '{fi.Name}' is larger than 4 MB ({fi.Length} bytes); inspect a narrower tool or smaller file.");
-
-            var allLines = File.ReadAllLines(fullPath, System.Text.Encoding.UTF8);
-            int start = Math.Clamp(startLine, 1, Math.Max(1, allLines.Length));
-            int count = Math.Clamp(maxLines, 1, 400);
-            var sb = new System.Text.StringBuilder();
-            sb.AppendLine($"FILE '{fullPath}' (lines {start}-{Math.Min(allLines.Length, start + count - 1)} of {allLines.Length}):");
-            int chars = 0;
-            for (int i = start - 1; i < allLines.Length && i < start - 1 + count; i++)
+            using (stream!)
+            using (var reader = new StreamReader(stream!, System.Text.Encoding.UTF8, detectEncodingFromByteOrderMarks: true))
             {
-                var safeLine = DpapiSecretStore.RedactSecrets(allLines[i]);
-                if (chars + safeLine.Length > 14000)
+                int start = Math.Max(1, startLine);
+                int count = Math.Clamp(maxLines, 1, 400);
+                var captured = new List<string>(Math.Min(count, 256));
+                int totalLines = 0;
+                int chars = 0;
+                bool truncatedByChars = false;
+                int truncatedAtLine = 0;
+
+                string? line;
+                while ((line = reader.ReadLine()) != null)
                 {
-                    sb.AppendLine($"... [truncated at line {i + 1} due to 14000-char limit; call read_text_file with start_line={i + 1}]");
-                    break;
+                    totalLines++;
+                    if (totalLines < start) continue;
+                    if (captured.Count >= count) continue; // count remaining lines cheaply without retaining them
+                    if (truncatedByChars) continue;
+
+                    var safeLine = DpapiSecretStore.RedactSecrets(line);
+                    if (chars + safeLine.Length > 14000)
+                    {
+                        truncatedByChars = true;
+                        truncatedAtLine = totalLines;
+                        continue;
+                    }
+                    captured.Add($"{totalLines}: {safeLine}");
+                    chars += safeLine.Length;
                 }
-                sb.AppendLine($"{i + 1}: {safeLine}");
-                chars += safeLine.Length;
+
+                int effectiveStart = Math.Min(start, Math.Max(1, totalLines));
+                int effectiveEnd = captured.Count > 0 ? effectiveStart + captured.Count - 1 : effectiveStart;
+                var sb = new System.Text.StringBuilder();
+                sb.AppendLine($"FILE '{fullPath}' (lines {effectiveStart}-{effectiveEnd} of {totalLines}):");
+                foreach (var item in captured)
+                    sb.AppendLine(item);
+                if (truncatedByChars)
+                    sb.AppendLine($"... [truncated at line {truncatedAtLine} due to 14000-char limit; call read_text_file with start_line={truncatedAtLine}]");
+                return (true, sb.ToString());
             }
-            return (true, sb.ToString());
         }
         catch (Exception ex)
         {
@@ -2737,31 +2809,47 @@ public sealed class ComputerUseEngine
         string? mode = null,
         string? findText = null)
     {
+        const long maxExistingBytes = 4L * 1024 * 1024;
         if (!ActionSafetyPolicy.IsSafeUserFilePath(rawPath, forWrite: true, out var fullPath, out var err))
             return (false, err, string.Empty);
 
         try
         {
             var dir = Path.GetDirectoryName(fullPath);
-            if (!string.IsNullOrEmpty(dir))
-                Directory.CreateDirectory(dir);
+            if (string.IsNullOrEmpty(dir))
+                return (false, "Invalid target directory.", string.Empty);
+            Directory.CreateDirectory(dir);
+            if (!ActionSafetyPolicy.TryVerifyDirectoryHandle(dir, out var canonicalDir, out var dirErr))
+                return (false, dirErr, string.Empty);
+            fullPath = Path.Combine(canonicalDir, Path.GetFileName(fullPath));
 
             var normMode = (mode ?? (string.IsNullOrEmpty(findText) ? "overwrite" : "replace")).Trim().ToLowerInvariant();
             string finalContent;
 
             if (normMode == "append")
             {
-                string existing = File.Exists(fullPath) ? File.ReadAllText(fullPath, System.Text.Encoding.UTF8) : string.Empty;
+                string existing = string.Empty;
+                if (File.Exists(fullPath))
+                {
+                    if (!ActionSafetyPolicy.TryOpenVerifiedUserFileForRead(fullPath, maxExistingBytes, out var existingStream, out _, out var readErr, forWriteValidation: true))
+                        return (false, readErr, string.Empty);
+                    using (existingStream!)
+                    using (var sr = new StreamReader(existingStream!, System.Text.Encoding.UTF8, detectEncodingFromByteOrderMarks: true))
+                        existing = sr.ReadToEnd();
+                }
                 string sep = existing.Length > 0 && !existing.EndsWith('\n') ? Environment.NewLine : string.Empty;
                 finalContent = existing + sep + content;
             }
             else if (normMode == "replace")
             {
-                if (!File.Exists(fullPath))
-                    return (false, $"Cannot replace in missing file '{fullPath}'.", string.Empty);
                 if (string.IsNullOrEmpty(findText))
                     return (false, "replace mode requires non-empty find_text.", string.Empty);
-                string existing = File.ReadAllText(fullPath, System.Text.Encoding.UTF8);
+                if (!ActionSafetyPolicy.TryOpenVerifiedUserFileForRead(fullPath, maxExistingBytes, out var existingStream, out _, out var readErr, forWriteValidation: true))
+                    return (false, readErr, string.Empty);
+                string existing;
+                using (existingStream!)
+                using (var sr = new StreamReader(existingStream!, System.Text.Encoding.UTF8, detectEncodingFromByteOrderMarks: true))
+                    existing = sr.ReadToEnd();
                 int idx = existing.IndexOf(findText, StringComparison.Ordinal);
                 if (idx < 0)
                     return (false, $"find_text not found in '{Path.GetFileName(fullPath)}'. Call read_text_file first to verify exact text.", string.Empty);
@@ -2769,6 +2857,8 @@ public sealed class ComputerUseEngine
             }
             else if (normMode is "create" or "overwrite")
             {
+                if (normMode == "overwrite" && !ActionSafetyPolicy.TryVerifyExistingFileForOverwrite(fullPath, out var existErr))
+                    return (false, existErr, string.Empty);
                 finalContent = content;
             }
             else
@@ -2776,17 +2866,33 @@ public sealed class ComputerUseEngine
                 return (false, "Unsupported write mode.", string.Empty);
             }
 
-            string tmp = Path.Combine(dir!, $".cbagent-{Guid.NewGuid():N}.tmp");
+            if (normMode == "create")
+            {
+                if (!ActionSafetyPolicy.TryCreateVerifiedNewFileStream(fullPath, forWriteValidation: true, out var createStream, out var createdCanonical, out var createErr))
+                    return (false, createErr, string.Empty);
+                using (createStream!)
+                using (var writer = new StreamWriter(createStream!, new System.Text.UTF8Encoding(false)))
+                    writer.Write(finalContent);
+                return (true, $"Wrote '{createdCanonical}' (mode={normMode}, {finalContent.Length} chars).", createdCanonical);
+            }
+
+            string tmp = Path.Combine(canonicalDir, $".cbagent-{Guid.NewGuid():N}.tmp");
             try
             {
-                using (var stream = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                using (var writer = new StreamWriter(stream, new System.Text.UTF8Encoding(false)))
+                if (!ActionSafetyPolicy.TryCreateVerifiedNewFileStream(tmp, forWriteValidation: false, out var tmpStream, out var tmpCanonical, out var tmpErr))
+                    return (false, tmpErr, string.Empty);
+                using (tmpStream!)
+                using (var writer = new StreamWriter(tmpStream!, new System.Text.UTF8Encoding(false)))
                     writer.Write(finalContent);
-                File.Move(tmp, fullPath, overwrite: normMode != "create");
+
+                if (!ActionSafetyPolicy.TryVerifyExistingFileForOverwrite(fullPath, out var preMoveErr))
+                    return (false, preMoveErr, string.Empty);
+
+                File.Move(tmpCanonical, fullPath, overwrite: true);
             }
             finally
             {
-                File.Delete(tmp);
+                if (File.Exists(tmp)) try { File.Delete(tmp); } catch { }
             }
 
             return (true, $"Wrote '{fullPath}' (mode={normMode}, {finalContent.Length} chars).", fullPath);
@@ -2799,13 +2905,14 @@ public sealed class ComputerUseEngine
 
     internal static (bool Success, string Message) CopyLatestDownloadSafely(string destinationHint, string? extensionFilter = null, string? downloadsOverride = null)
     {
+        const long maxCopyBytes = 256L * 1024 * 1024;
         try
         {
-            var downloadsDir = !string.IsNullOrWhiteSpace(downloadsOverride)
+            var rawDownloadsDir = !string.IsNullOrWhiteSpace(downloadsOverride)
                 ? downloadsOverride
                 : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
-            if (!Directory.Exists(downloadsDir))
-                return (false, "Downloads folder not found.");
+            if (!ActionSafetyPolicy.TryVerifyDirectoryHandle(rawDownloadsDir, out var downloadsDir, out var dlErr))
+                return (false, dlErr);
 
             var ext = (extensionFilter ?? string.Empty).Trim();
             if (ext.Length > 0 && !ext.StartsWith('.')) ext = "." + ext;
@@ -2823,41 +2930,128 @@ public sealed class ComputerUseEngine
             if (latest == null)
                 return (false, $"No completed downloaded file found{(ext.Length > 0 ? $" matching '{ext}'" : "")} in Downloads.");
 
-            string destDir;
-            var hint = (destinationHint ?? "desktop").Trim();
-            var hintLower = hint.ToLowerInvariant();
-            if (hintLower is "desktop" or "masaüstü" or "masaustu" or "")
-                destDir = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
-            else if (hintLower is "documents" or "belgeler")
-                destDir = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
-            else if (Directory.Exists(hint))
+            if (!ActionSafetyPolicy.TryOpenVerifiedUserFileForRead(latest.FullName, maxCopyBytes, out var srcStream, out var srcCanonical, out var srcErr))
+                return (false, srcErr);
+
+            using (srcStream!)
             {
-                // Restrict explicit directory paths to inside user profile so nothing touches system directories
-                var fullDest = Path.GetFullPath(hint);
-                var profileRoot = Path.GetFullPath(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
-                if (!fullDest.StartsWith(profileRoot, StringComparison.OrdinalIgnoreCase) &&
-                    !fullDest.StartsWith(Path.GetFullPath(Path.GetTempPath()), StringComparison.OrdinalIgnoreCase))
-                    return (false, "Destination folder must be inside user profile.");
-                destDir = fullDest;
+                string rawDestDir;
+                var hint = (destinationHint ?? "desktop").Trim();
+                var hintLower = hint.ToLowerInvariant();
+                if (hintLower is "desktop" or "masaüstü" or "masaustu" or "")
+                    rawDestDir = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+                else if (hintLower is "documents" or "belgeler")
+                    rawDestDir = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+                else if (Path.IsPathFullyQualified(hint) || hint.Contains('\\') || hint.Contains('/'))
+                {
+                    if (!ActionSafetyPolicy.IsSafeUserFilePath(hint, forWrite: false, out rawDestDir, out var destErr))
+                        return (false, destErr);
+                }
+                else
+                    rawDestDir = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+
+                Directory.CreateDirectory(rawDestDir);
+                if (!ActionSafetyPolicy.TryVerifyDirectoryHandle(rawDestDir, out var destDir, out var destDirErr))
+                    return (false, destDirErr);
+
+                string srcFileName = Path.GetFileName(srcCanonical);
+                string baseName = Path.GetFileNameWithoutExtension(srcFileName);
+                string fileExt = Path.GetExtension(srcFileName);
+                FileStream? destStream = null;
+                string destCanonical = string.Empty;
+                string lastErr = "Unable to allocate destination file.";
+                for (int suffix = 0; suffix < 100; suffix++)
+                {
+                    string candidate = suffix == 0
+                        ? Path.Combine(destDir, srcFileName)
+                        : Path.Combine(destDir, $"{baseName} ({suffix}){fileExt}");
+                    if (ActionSafetyPolicy.TryCreateVerifiedNewFileStream(candidate, forWriteValidation: false, out destStream, out destCanonical, out lastErr))
+                        break;
+                    if (!File.Exists(candidate))
+                        return (false, lastErr);
+                }
+                if (destStream == null)
+                    return (false, lastErr);
+
+                using (destStream)
+                    srcStream!.CopyTo(destStream);
+                return (true, $"Copied '{srcFileName}' -> '{destCanonical}' safely.");
             }
-            else
-                destDir = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
-
-            Directory.CreateDirectory(destDir);
-            string baseName = Path.GetFileNameWithoutExtension(latest.Name);
-            string fileExt = latest.Extension;
-            string destPath = Path.Combine(destDir, latest.Name);
-            int suffix = 1;
-            while (File.Exists(destPath) && suffix < 100)
-                destPath = Path.Combine(destDir, $"{baseName} ({suffix++}){fileExt}");
-
-            File.Copy(latest.FullName, destPath, overwrite: false);
-            return (true, $"Copied '{latest.Name}' -> '{destPath}' safely.");
         }
         catch (Exception ex)
         {
             return (false, $"CopyLatestDownload error: {ex.Message}");
         }
+    }
+
+    private static string? TryResolveSafeShortcutExeTarget(string lnkPath)
+    {
+        try
+        {
+            var shellLinkObj = Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("00021401-0000-0000-C000-000000000046"))!);
+            if (shellLinkObj is not IShellLinkW shellLink) return null;
+            try
+            {
+                ((IPersistFile)shellLink).Load(lnkPath, 0);
+                var argsBuf = new System.Text.StringBuilder(260);
+                shellLink.GetArguments(argsBuf, argsBuf.Capacity);
+                if (!string.IsNullOrWhiteSpace(argsBuf.ToString()))
+                    return null; // Reject shortcuts carrying hidden command-line arguments
+
+                var targetBuf = new System.Text.StringBuilder(520);
+                shellLink.GetPath(targetBuf, targetBuf.Capacity, IntPtr.Zero, 0);
+                var target = targetBuf.ToString().Trim();
+                if (!string.IsNullOrWhiteSpace(target) &&
+                    target.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) &&
+                    File.Exists(target) &&
+                    ActionSafetyPolicy.IsSafeLaunchTarget(target, null, null))
+                    return target;
+            }
+            finally
+            {
+                System.Runtime.InteropServices.Marshal.FinalReleaseComObject(shellLink);
+            }
+        }
+        catch { }
+        return null;
+    }
+
+    [System.Runtime.InteropServices.ComImport]
+    [System.Runtime.InteropServices.InterfaceType(System.Runtime.InteropServices.ComInterfaceType.InterfaceIsIUnknown)]
+    [System.Runtime.InteropServices.Guid("000214F9-0000-0000-C000-000000000046")]
+    private interface IShellLinkW
+    {
+        void GetPath([System.Runtime.InteropServices.Out, System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPWStr)] System.Text.StringBuilder pszFile, int cchMaxPath, IntPtr pfd, uint fFlags);
+        void GetIDList(out IntPtr ppidl);
+        void SetIDList(IntPtr pidl);
+        void GetDescription([System.Runtime.InteropServices.Out, System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPWStr)] System.Text.StringBuilder pszName, int cchMaxName);
+        void SetDescription([System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPWStr)] string pszName);
+        void GetWorkingDirectory([System.Runtime.InteropServices.Out, System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPWStr)] System.Text.StringBuilder pszDir, int cchMaxPath);
+        void SetWorkingDirectory([System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPWStr)] string pszDir);
+        void GetArguments([System.Runtime.InteropServices.Out, System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPWStr)] System.Text.StringBuilder pszArgs, int cchMaxPath);
+        void SetArguments([System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPWStr)] string pszArgs);
+        void GetHotkey(out short pwHotkey);
+        void SetHotkey(short wHotkey);
+        void GetShowCmd(out int piShowCmd);
+        void SetShowCmd(int iShowCmd);
+        void GetIconLocation([System.Runtime.InteropServices.Out, System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPWStr)] System.Text.StringBuilder pszIconPath, int cchIconPath, out int piIcon);
+        void SetIconLocation([System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPWStr)] string pszIconPath, int iIcon);
+        void SetRelativePath([System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPWStr)] string pszPathRel, uint dwReserved);
+        void Resolve(IntPtr hwnd, uint fFlags);
+        void SetPath([System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPWStr)] string pszFile);
+    }
+
+    [System.Runtime.InteropServices.ComImport]
+    [System.Runtime.InteropServices.InterfaceType(System.Runtime.InteropServices.ComInterfaceType.InterfaceIsIUnknown)]
+    [System.Runtime.InteropServices.Guid("0000010b-0000-0000-C000-000000000046")]
+    private interface IPersistFile
+    {
+        void GetClassID(out Guid pClassID);
+        void IsDirty();
+        void Load([System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPWStr)] string pszFileName, uint dwMode);
+        void Save([System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPWStr)] string pszFileName, [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)] bool fRemember);
+        void SaveCompleted([System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPWStr)] string pszFileName);
+        void GetCurFile([System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPWStr)] out string ppszFileName);
     }
 
     internal readonly record struct ReflexFrameDecision(bool ShouldClick, int LocalX, int LocalY, bool IsPageTransitionStop);
@@ -2878,38 +3072,33 @@ public sealed class ComputerUseEngine
             return new ReflexFrameDecision(ready, probe.Width / 2, probe.Height / 2, false);
         }
 
-        var cluster = ScreenCaptureEngine.AnalyzeDominantDiffCluster(
+        bool allowInnerFallbacks = lastLocalClickX.HasValue && elapsedSinceLastClickMs >= 85;
+        var tiered = ScreenCaptureEngine.AnalyzeDominantDiffClusterTiered(
             baseline, probe,
             pixelDeltaThreshold: 26,
             sampleStep: 4,
             excludeX: lastLocalClickX,
             excludeY: lastLocalClickY,
-            excludeRadiusPx: 62);
+            outerRadiusPx: 62,
+            innerRadiusPx: allowInnerFallbacks ? 38 : 0,
+            includeUnmasked: allowInnerFallbacks);
 
         // Full-page / results-screen transition after at least 1 hit -> stop cleanly so we never click random result buttons!
-        if (clicksDone >= 1 && cluster.GlobalDiffRatio >= 0.30)
+        if (clicksDone >= 1 && tiered.GlobalDiffRatio >= 0.30)
             return new ReflexFrameDecision(false, 0, 0, true);
 
-        if (cluster.Changed && cluster.ClusterChangedSamples >= 8 && cluster.BoxW >= 10 && cluster.BoxH >= 10)
-            return new ReflexFrameDecision(true, cluster.CenterX, cluster.CenterY, false);
+        if (tiered.Outer.Changed && tiered.Outer.ClusterChangedSamples >= 8 && tiered.Outer.BoxW >= 10 && tiered.Outer.BoxH >= 10)
+            return new ReflexFrameDecision(true, tiered.Outer.CenterX, tiered.Outer.CenterY, false);
 
-        // Fallback if a new target spawned overlapping/adjacent to the previous click circle (after 85ms wait)
-        if (lastLocalClickX.HasValue && elapsedSinceLastClickMs >= 85)
+        // Fallback if a new target spawned overlapping/adjacent to the previous click circle (after 85ms wait) — ZERO extra LockBits scans!
+        if (allowInnerFallbacks)
         {
-            var tight = ScreenCaptureEngine.AnalyzeDominantDiffCluster(
-                baseline, probe, pixelDeltaThreshold: 26, sampleStep: 4,
-                excludeX: lastLocalClickX, excludeY: lastLocalClickY, excludeRadiusPx: 38);
-            if (clicksDone >= 1 && tight.GlobalDiffRatio >= 0.30)
-                return new ReflexFrameDecision(false, 0, 0, true);
-            if (tight.Changed && tight.ClusterChangedSamples >= 10 && tight.BoxW >= 10 && tight.BoxH >= 10)
-                return new ReflexFrameDecision(true, tight.CenterX, tight.CenterY, false);
+            if (tiered.Inner.Changed && tiered.Inner.ClusterChangedSamples >= 10 && tiered.Inner.BoxW >= 10 && tiered.Inner.BoxH >= 10)
+                return new ReflexFrameDecision(true, tiered.Inner.CenterX, tiered.Inner.CenterY, false);
 
-            var overlap = ScreenCaptureEngine.AnalyzeDominantDiffCluster(baseline, probe, pixelDeltaThreshold: 26, sampleStep: 4);
-            if (clicksDone >= 1 && overlap.GlobalDiffRatio >= 0.30)
-                return new ReflexFrameDecision(false, 0, 0, true);
-            if (overlap.Changed && overlap.ClusterChangedSamples >= 10 && overlap.BoxW >= 12 && overlap.BoxH >= 12 &&
-                double.Hypot(overlap.CenterX - lastLocalClickX.Value, overlap.CenterY - (lastLocalClickY ?? 0)) >= 24)
-                return new ReflexFrameDecision(true, overlap.CenterX, overlap.CenterY, false);
+            if (tiered.All.Changed && tiered.All.ClusterChangedSamples >= 10 && tiered.All.BoxW >= 12 && tiered.All.BoxH >= 12 &&
+                double.Hypot(tiered.All.CenterX - lastLocalClickX!.Value, tiered.All.CenterY - (lastLocalClickY ?? 0)) >= 24)
+                return new ReflexFrameDecision(true, tiered.All.CenterX, tiered.All.CenterY, false);
         }
 
         return new ReflexFrameDecision(false, 0, 0, false);

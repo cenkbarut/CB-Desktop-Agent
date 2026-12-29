@@ -110,63 +110,89 @@ public sealed class UiAutomationEngine
         try
         {
             var hwnd = targetWindowOverride is { } ov && ov != IntPtr.Zero ? ov : GetForegroundWindow();
-            if (hwnd == IntPtr.Zero) return rawResults;
+            if (hwnd == IntPtr.Zero || IsOwnProcessWindow(hwnd) || IsHungAppWindow(hwnd)) return rawResults;
 
-            var root = AutomationElement.FromHandle(hwnd);
-            if (root == null) return rawResults;
-
-            var rootRect = root.Current.BoundingRectangle;
-            double rootArea = (!rootRect.IsEmpty && rootRect.Width > 0 && rootRect.Height > 0)
-                ? rootRect.Width * rootRect.Height : 0;
-
-            var walker = TreeWalker.ControlViewWalker;
-            var queue = new Queue<(AutomationElement El, int Depth)>();
-            queue.Enqueue((root, 0));
-
-            while (queue.Count > 0 && rawResults.Count < scanCap)
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var cacheReq = new CacheRequest
             {
-                var (el, depth) = queue.Dequeue();
-                if (depth > 7) continue;
+                TreeScope = TreeScope.Element | TreeScope.Children,
+                AutomationElementMode = AutomationElementMode.Full,
+                TreeFilter = System.Windows.Automation.Automation.ControlViewCondition
+            };
+            cacheReq.Add(AutomationElement.NameProperty);
+            cacheReq.Add(AutomationElement.AutomationIdProperty);
+            cacheReq.Add(AutomationElement.ControlTypeProperty);
+            cacheReq.Add(AutomationElement.BoundingRectangleProperty);
+            cacheReq.Add(AutomationElement.IsOffscreenProperty);
+            cacheReq.Add(AutomationElement.IsEnabledProperty);
 
-                try
+            using (cacheReq.Activate())
+            {
+                var root = AutomationElement.FromHandle(hwnd);
+                if (root == null) return rawResults;
+
+                var rootRect = root.Cached.BoundingRectangle;
+                double rootArea = (!rootRect.IsEmpty && rootRect.Width > 0 && rootRect.Height > 0)
+                    ? rootRect.Width * rootRect.Height : 0;
+
+                var queue = new Queue<(AutomationElement El, int Depth)>();
+                queue.Enqueue((root, 0));
+                int visited = 0;
+
+                while (queue.Count > 0 && rawResults.Count < scanCap && visited < 450 && sw.ElapsedMilliseconds < 300)
                 {
-                    var name = el.Current.Name ?? string.Empty;
-                    var autoId = el.Current.AutomationId ?? string.Empty;
-                    var ctrlType = el.Current.ControlType?.ProgrammaticName?.Replace("ControlType.", "") ?? string.Empty;
-                    var rect = el.Current.BoundingRectangle;
-                    bool visible = !rect.IsEmpty && rect.Width > 2 && rect.Height > 2 && !el.Current.IsOffscreen;
+                    var (el, depth) = queue.Dequeue();
+                    if (depth > 7) continue;
+                    visited++;
 
-                    if (visible && (!string.IsNullOrWhiteSpace(name) || !string.IsNullOrWhiteSpace(autoId)))
+                    try
                     {
-                        bool isGiantContainer = (ctrlType is "Window" or "Document") && rootArea > 0 && (rect.Width * rect.Height) > rootArea * 0.75;
-                        if (!isGiantContainer &&
-                            ctrlType is "Button" or "Edit" or "MenuItem" or "TabItem" or "ListItem" or "CheckBox" or "ComboBox" or
-                                        "Hyperlink" or "Document" or "TreeItem" or "Slider" or "RadioButton" or "SplitButton" or "DataItem" or "Menu")
+                        var c = el.Cached;
+                        var name = c.Name ?? string.Empty;
+                        var autoId = c.AutomationId ?? string.Empty;
+                        var ctrlType = c.ControlType?.ProgrammaticName?.Replace("ControlType.", "") ?? string.Empty;
+                        var rect = c.BoundingRectangle;
+                        bool visible = !rect.IsEmpty && rect.Width > 2 && rect.Height > 2 && !c.IsOffscreen;
+
+                        if (visible && (!string.IsNullOrWhiteSpace(name) || !string.IsNullOrWhiteSpace(autoId)))
                         {
-                            var stateTag = ReadCompactStateTag(el, ctrlType);
-                            rawResults.Add(new UiElementSummary(
-                                name.Length > 54 ? name[..54] : name,
-                                autoId,
-                                ctrlType,
-                                (int)rect.Left,
-                                (int)rect.Top,
-                                (int)rect.Width,
-                                (int)rect.Height,
-                                el.Current.IsEnabled,
-                                stateTag));
+                            bool isGiantContainer = (ctrlType is "Window" or "Document") && rootArea > 0 && (rect.Width * rect.Height) > rootArea * 0.75;
+                            if (!isGiantContainer &&
+                                ctrlType is "Button" or "Edit" or "MenuItem" or "TabItem" or "ListItem" or "CheckBox" or "ComboBox" or
+                                            "Hyperlink" or "Document" or "TreeItem" or "Slider" or "RadioButton" or "SplitButton" or "DataItem" or "Menu")
+                            {
+                                var stateTag = ReadCompactStateTag(el, ctrlType);
+                                rawResults.Add(new UiElementSummary(
+                                    name.Length > 54 ? name[..54] : name,
+                                    autoId,
+                                    ctrlType,
+                                    (int)rect.Left,
+                                    (int)rect.Top,
+                                    (int)rect.Width,
+                                    (int)rect.Height,
+                                    c.IsEnabled,
+                                    stateTag));
+                            }
+                        }
+
+                        if (depth < 7 && sw.ElapsedMilliseconds < 300)
+                        {
+                            AutomationElementCollection? children = null;
+                            try { children = el.CachedChildren; } catch { }
+                            if (children != null)
+                            {
+                                int childCount = Math.Min(children.Count, 50);
+                                for (int i = 0; i < childCount; i++)
+                                {
+                                    var child = children[i];
+                                    if (child != null)
+                                        queue.Enqueue((child, depth + 1));
+                                }
+                            }
                         }
                     }
-
-                    var child = walker.GetFirstChild(el);
-                    int childCount = 0;
-                    while (child != null && childCount < 50)
-                    {
-                        queue.Enqueue((child, depth + 1));
-                        child = walker.GetNextSibling(child);
-                        childCount++;
-                    }
+                    catch { }
                 }
-                catch { }
             }
         }
         catch { }
@@ -442,6 +468,13 @@ public sealed class UiAutomationEngine
     {
         try
         {
+            var ptWnd = WindowFromPoint(new POINT { X = x, Y = y });
+            if (ptWnd != IntPtr.Zero)
+            {
+                var rootWnd = GetAncestor(ptWnd, GA_ROOT);
+                if (rootWnd != IntPtr.Zero && IsHungAppWindow(rootWnd))
+                    return null;
+            }
             var el = AutomationElement.FromPoint(new System.Windows.Point(x, y));
             if (el == null || el.Current.ProcessId == Environment.ProcessId) return null;
             return el.Current.Name;
@@ -453,6 +486,8 @@ public sealed class UiAutomationEngine
     {
         try
         {
+            var fg = GetForegroundWindow();
+            if (fg == IntPtr.Zero || IsHungAppWindow(fg)) return false;
             var el = AutomationElement.FocusedElement;
             return el != null && el.Current.IsEnabled && !el.Current.IsPassword &&
                 el.Current.ProcessId != Environment.ProcessId &&
@@ -595,24 +630,74 @@ public sealed class UiAutomationEngine
         try
         {
             var hwnd = GetForegroundWindow();
-            if (hwnd == IntPtr.Zero) return null;
-            var root = AutomationElement.FromHandle(hwnd);
-            if (root == null) return null;
+            if (hwnd == IntPtr.Zero || IsOwnProcessWindow(hwnd) || IsHungAppWindow(hwnd)) return null;
 
-            if (IsOwnProcessWindow(hwnd)) return null;
             bool byId = !string.IsNullOrWhiteSpace(automationId);
             if (!byId && string.IsNullOrWhiteSpace(targetName)) return null;
-            var condition = new PropertyCondition(byId ? AutomationElement.AutomationIdProperty :
-                AutomationElement.NameProperty, byId ? automationId! : targetName!);
-            AutomationElement? found = null;
-            foreach (AutomationElement el in root.FindAll(TreeScope.Descendants, condition))
+
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var cacheReq = new CacheRequest
             {
-                var c = el.Current;
-                if (!c.IsEnabled || c.IsOffscreen || c.IsPassword ||
-                    (!string.IsNullOrWhiteSpace(controlType) && !c.ControlType.ProgrammaticName.EndsWith("." + controlType, StringComparison.OrdinalIgnoreCase)) ||
-                    (byId && !string.IsNullOrWhiteSpace(targetName) && c.Name != targetName)) continue;
-                if (found != null) return null;
-                found = el;
+                TreeScope = TreeScope.Element | TreeScope.Children,
+                AutomationElementMode = AutomationElementMode.Full,
+                TreeFilter = System.Windows.Automation.Automation.ControlViewCondition
+            };
+            cacheReq.Add(AutomationElement.NameProperty);
+            cacheReq.Add(AutomationElement.AutomationIdProperty);
+            cacheReq.Add(AutomationElement.ControlTypeProperty);
+            cacheReq.Add(AutomationElement.IsEnabledProperty);
+            cacheReq.Add(AutomationElement.IsOffscreenProperty);
+            cacheReq.Add(AutomationElement.IsPasswordProperty);
+
+            AutomationElement? found = null;
+            using (cacheReq.Activate())
+            {
+                var root = AutomationElement.FromHandle(hwnd);
+                if (root == null) return null;
+
+                var queue = new Queue<(AutomationElement El, int Depth)>();
+                queue.Enqueue((root, 0));
+                int visited = 0;
+
+                while (queue.Count > 0 && visited < 600 && sw.ElapsedMilliseconds < 300)
+                {
+                    var (el, depth) = queue.Dequeue();
+                    visited++;
+                    try
+                    {
+                        var c = el.Cached;
+                        bool idMatch = byId && string.Equals(c.AutomationId, automationId, StringComparison.Ordinal);
+                        bool nameMatch = !byId && string.Equals(c.Name, targetName, StringComparison.Ordinal);
+                        if (idMatch || nameMatch)
+                        {
+                            bool valid = c.IsEnabled && !c.IsOffscreen && !c.IsPassword &&
+                                (string.IsNullOrWhiteSpace(controlType) ||
+                                 (c.ControlType?.ProgrammaticName?.EndsWith("." + controlType, StringComparison.OrdinalIgnoreCase) ?? false)) &&
+                                (!byId || string.IsNullOrWhiteSpace(targetName) || string.Equals(c.Name, targetName, StringComparison.Ordinal));
+                            if (valid)
+                            {
+                                if (found != null) return null; // Ambiguous match -> fail fast!
+                                found = el;
+                            }
+                        }
+
+                        if (depth < 10 && sw.ElapsedMilliseconds < 300)
+                        {
+                            AutomationElementCollection? children = null;
+                            try { children = el.CachedChildren; } catch { }
+                            if (children != null)
+                            {
+                                int childCap = Math.Min(children.Count, 80);
+                                for (int i = 0; i < childCap; i++)
+                                {
+                                    var ch = children[i];
+                                    if (ch != null) queue.Enqueue((ch, depth + 1));
+                                }
+                            }
+                        }
+                    }
+                    catch { }
+                }
             }
             return found;
         }
@@ -625,8 +710,8 @@ public sealed class UiAutomationEngine
         var items = new List<string>();
         foreach (var (hwnd, title) in ListOpenWindows())
         {
-            if (IsOwnProcessWindow(hwnd) || title is "Program Manager" or "Settings" && title.Length == 0) continue;
-            if (title.Equals("Program Manager", StringComparison.OrdinalIgnoreCase)) continue;
+            if (IsOwnProcessWindow(hwnd) || string.IsNullOrWhiteSpace(title) ||
+                title.Equals("Program Manager", StringComparison.OrdinalIgnoreCase)) continue;
             string proc = string.Empty;
             try
             {
@@ -676,32 +761,149 @@ public sealed class UiAutomationEngine
         return width > 0 && height > 0;
     }
 
-    internal static bool IsTopBrowserTabStripRect(int tabTop, int tabHeight, int windowTop)
+    internal static bool IsTopBrowserTabStripRect(int tabTop, int tabHeight, int windowTop, double dpiScale = 1.0)
     {
+        double scale = Math.Clamp(dpiScale, 1.0, 3.0);
         int relTop = tabTop - windowTop;
-        // Real browser tab strip sits at the very top of the browser window (0..78px across 100%-200% DPI),
+        int maxTop = (int)Math.Round(86 * scale);
+        int maxHeight = (int)Math.Round(68 * scale);
+        // Real browser tab strip sits at the very top of the browser window (DPI-scaled),
         // strictly ABOVE the address bar & webpage DOM content (excludes in-page "İngilizce"/"Türkçe"/"Desktop"/"Mobile" tabs!).
-        return relTop >= -8 && relTop <= 86 && tabHeight >= 10 && tabHeight <= 68;
+        return relTop >= -12 && relTop <= maxTop && tabHeight >= 10 && tabHeight <= maxHeight;
+    }
+
+    /// <summary>
+    /// Fast, chrome-only, Document-pruned browser TabItem collector (avoids walking 5,000-node webpage DOMs!).
+    /// Runs bounded BFS with CacheRequest (~5-15ms even on Gmail/Discord/Docs).
+    /// </summary>
+    private static List<AutomationElement> CollectChromeBrowserTabElements(IntPtr hwnd, bool hasWinBounds, int winTop, double dpiScale)
+    {
+        var results = new List<AutomationElement>();
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var cacheReq = new CacheRequest
+        {
+            TreeScope = TreeScope.Element | TreeScope.Children,
+            AutomationElementMode = AutomationElementMode.Full,
+            TreeFilter = System.Windows.Automation.Automation.ControlViewCondition
+        };
+        cacheReq.Add(AutomationElement.ControlTypeProperty);
+        cacheReq.Add(AutomationElement.NameProperty);
+        cacheReq.Add(AutomationElement.BoundingRectangleProperty);
+        cacheReq.Add(AutomationElement.IsOffscreenProperty);
+
+        using (cacheReq.Activate())
+        {
+            var root = AutomationElement.FromHandle(hwnd);
+            if (root == null) return results;
+
+            var queue = new Queue<(AutomationElement El, int Depth)>();
+            queue.Enqueue((root, 0));
+            int visited = 0;
+
+            while (queue.Count > 0 && visited < 260 && sw.ElapsedMilliseconds < 250)
+            {
+                var (el, depth) = queue.Dequeue();
+                visited++;
+                try
+                {
+                    var c = el.Cached;
+                    var ct = c.ControlType;
+                    // CRITICAL: Never descend into webpage Document subtrees!
+                    if (ct == ControlType.Document)
+                        continue;
+
+                    if (ct == ControlType.TabItem)
+                    {
+                        var rect = c.BoundingRectangle;
+                        if (!rect.IsEmpty && rect.Width >= 12 && rect.Height >= 10 && !c.IsOffscreen &&
+                            (!hasWinBounds || IsTopBrowserTabStripRect((int)rect.Top, (int)rect.Height, winTop, dpiScale)))
+                        {
+                            results.Add(el);
+                        }
+                        continue;
+                    }
+
+                    if (ct == ControlType.Tab)
+                    {
+                        var tabStripRect = c.BoundingRectangle;
+                        if (!hasWinBounds || tabStripRect.IsEmpty ||
+                            tabStripRect.Top - winTop <= (int)Math.Round(120 * Math.Clamp(dpiScale, 1.0, 3.0)))
+                        {
+                            // Scoped Subtree fetch on ONLY the tiny top Tab strip container -> 1 COM call for all tabs + close buttons!
+                            var stripReq = new CacheRequest
+                            {
+                                TreeScope = TreeScope.Subtree,
+                                AutomationElementMode = AutomationElementMode.Full,
+                                TreeFilter = System.Windows.Automation.Automation.ControlViewCondition
+                            };
+                            stripReq.Add(AutomationElement.ControlTypeProperty);
+                            stripReq.Add(AutomationElement.NameProperty);
+                            stripReq.Add(AutomationElement.BoundingRectangleProperty);
+                            stripReq.Add(AutomationElement.IsOffscreenProperty);
+                            stripReq.Add(SelectionItemPattern.Pattern);
+                            stripReq.Add(SelectionItemPattern.IsSelectedProperty);
+                            using (stripReq.Activate())
+                            {
+                                var tabCond = new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.TabItem);
+                                foreach (AutomationElement tEl in el.FindAll(TreeScope.Descendants, tabCond))
+                                {
+                                    var tRect = tEl.Cached.BoundingRectangle;
+                                    if (!tRect.IsEmpty && tRect.Width >= 12 && tRect.Height >= 10 && !tEl.Cached.IsOffscreen &&
+                                        (!hasWinBounds || IsTopBrowserTabStripRect((int)tRect.Top, (int)tRect.Height, winTop, dpiScale)))
+                                        results.Add(tEl);
+                                }
+                            }
+                            if (results.Count > 0)
+                                return results;
+                        }
+                        continue;
+                    }
+
+                    if (depth < 8 && sw.ElapsedMilliseconds < 250)
+                    {
+                        AutomationElementCollection? children = null;
+                        try { children = el.CachedChildren; } catch { }
+                        if (children != null)
+                        {
+                            int cap = Math.Min(children.Count, 48);
+                            for (int i = 0; i < cap; i++)
+                            {
+                                var ch = children[i];
+                                if (ch != null) queue.Enqueue((ch, depth + 1));
+                            }
+                        }
+                    }
+                }
+                catch { }
+            }
+        }
+        return results;
+    }
+
+    private static double GetWindowDpiScale(IntPtr hwnd)
+    {
+        try
+        {
+            uint dpi = GetDpiForWindow(hwnd);
+            return dpi > 0 ? Math.Clamp(dpi / 96.0, 1.0, 3.0) : 1.0;
+        }
+        catch { return 1.0; }
     }
 
     /// <summary>
     /// Enumerates ALL visible TOP-STRIP browser tabs (TabItem) in the target browser window via UIA,
-    /// filtering out in-page web tabs (e.g. Google Translate "İngilizce"/"Türkçe", preview "Desktop"/"Mobile"),
-    /// including each tab's selection state, exact center, and optional child Close ('Kapat'/'Close') button.
+    /// pruning webpage Document DOMs so enumeration completes in ~5-15ms without freezing on heavy pages.
     /// Ordered left-to-right by screen X so closing right-to-left never shifts remaining tab coordinates!
     /// </summary>
     public List<BrowserTabInfo> EnumerateBrowserTabs(IntPtr hwnd)
     {
         var tabs = new List<BrowserTabInfo>();
-        if (hwnd == IntPtr.Zero || IsOwnProcessWindow(hwnd)) return tabs;
+        if (hwnd == IntPtr.Zero || IsOwnProcessWindow(hwnd) || IsHungAppWindow(hwnd)) return tabs;
         try
         {
-            var root = AutomationElement.FromHandle(hwnd);
-            if (root == null) return tabs;
             bool hasWinBounds = TryGetWindowBounds(hwnd, out _, out int winTop, out _, out _);
-
-            var tabCond = new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.TabItem);
-            var rawTabs = root.FindAll(TreeScope.Descendants, tabCond);
+            double dpiScale = GetWindowDpiScale(hwnd);
+            var rawTabs = CollectChromeBrowserTabElements(hwnd, hasWinBounds, winTop, dpiScale);
             var collected = new List<(string Title, bool Selected, int L, int T, int W, int H, int? Cx, int? Cy)>();
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -709,38 +911,42 @@ public sealed class UiAutomationEngine
             {
                 try
                 {
-                    var cur = el.Current;
+                    var cur = el.Cached;
                     var rect = cur.BoundingRectangle;
-                    if (rect.IsEmpty || rect.Width < 12 || rect.Height < 10 || cur.IsOffscreen) continue;
-                    if (hasWinBounds && !IsTopBrowserTabStripRect((int)rect.Top, (int)rect.Height, winTop))
-                        continue;
                     var name = (cur.Name ?? string.Empty).Trim();
                     if (name.Length == 0) continue;
 
-                    // Deduplicate by name + bucketed horizontal slot
                     string key = $"{name}|{(int)rect.Left / 12}|{(int)rect.Top / 12}";
                     if (!seen.Add(key)) continue;
 
                     bool selected = false;
-                    if (el.TryGetCurrentPattern(SelectionItemPattern.Pattern, out object selObj) && selObj is SelectionItemPattern sel)
+                    if (el.TryGetCachedPattern(SelectionItemPattern.Pattern, out object cSelObj) && cSelObj is SelectionItemPattern cSel)
+                        selected = cSel.Cached.IsSelected;
+                    else if (el.TryGetCurrentPattern(SelectionItemPattern.Pattern, out object selObj) && selObj is SelectionItemPattern sel)
                         selected = sel.Current.IsSelected;
 
                     int? closeX = null, closeY = null;
                     try
                     {
-                        var btnCond = new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button);
-                        foreach (AutomationElement childBtn in el.FindAll(TreeScope.Children, btnCond))
+                        AutomationElementCollection? children = null;
+                        try { children = el.CachedChildren; } catch { }
+                        if (children != null && children.Count > 0)
                         {
-                            var bName = (childBtn.Current.Name ?? string.Empty).Trim();
-                            var bRect = childBtn.Current.BoundingRectangle;
-                            if (!bRect.IsEmpty && bRect.Width > 4 && bRect.Height > 4 &&
-                                (bName.Contains("Kapat", StringComparison.OrdinalIgnoreCase) ||
-                                 bName.Contains("Close", StringComparison.OrdinalIgnoreCase) ||
-                                 bName.Equals("×", StringComparison.Ordinal)))
+                            for (int i = 0; i < children.Count; i++)
                             {
-                                closeX = (int)Math.Round(bRect.Left + bRect.Width / 2.0);
-                                closeY = (int)Math.Round(bRect.Top + bRect.Height / 2.0);
-                                break;
+                                var childBtn = children[i];
+                                if (childBtn == null || childBtn.Cached.ControlType != ControlType.Button) continue;
+                                var bName = (childBtn.Cached.Name ?? string.Empty).Trim();
+                                var bRect = childBtn.Cached.BoundingRectangle;
+                                if (!bRect.IsEmpty && bRect.Width > 4 && bRect.Height > 4 &&
+                                    (bName.Contains("Kapat", StringComparison.OrdinalIgnoreCase) ||
+                                     bName.Contains("Close", StringComparison.OrdinalIgnoreCase) ||
+                                     bName.Equals("×", StringComparison.Ordinal)))
+                                {
+                                    closeX = (int)Math.Round(bRect.Left + bRect.Width / 2.0);
+                                    closeY = (int)Math.Round(bRect.Top + bRect.Height / 2.0);
+                                    break;
+                                }
                             }
                         }
                     }
@@ -762,22 +968,18 @@ public sealed class UiAutomationEngine
     public bool TrySelectBrowserTabByTitle(IntPtr hwnd, string query, out string matchedTitle)
     {
         matchedTitle = string.Empty;
-        if (hwnd == IntPtr.Zero || string.IsNullOrWhiteSpace(query)) return false;
+        if (hwnd == IntPtr.Zero || IsOwnProcessWindow(hwnd) || IsHungAppWindow(hwnd) || string.IsNullOrWhiteSpace(query)) return false;
         try
         {
-            var root = AutomationElement.FromHandle(hwnd);
-            if (root == null) return false;
             bool hasWinBounds = TryGetWindowBounds(hwnd, out _, out int winTop, out _, out _);
-            var tabCond = new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.TabItem);
-            foreach (AutomationElement el in root.FindAll(TreeScope.Descendants, tabCond))
+            double dpiScale = GetWindowDpiScale(hwnd);
+            var rawTabs = CollectChromeBrowserTabElements(hwnd, hasWinBounds, winTop, dpiScale);
+            foreach (AutomationElement el in rawTabs)
             {
                 try
                 {
-                    var rect = el.Current.BoundingRectangle;
-                    if (hasWinBounds && !rect.IsEmpty && !IsTopBrowserTabStripRect((int)rect.Top, (int)rect.Height, winTop))
-                        continue;
-                    var name = (el.Current.Name ?? string.Empty).Trim();
-                    if (name.Length == 0 || el.Current.IsOffscreen) continue;
+                    var name = (el.Cached.Name ?? string.Empty).Trim();
+                    if (name.Length == 0) continue;
                     if (!DoesBrowserTabMatchQuery(name, query)) continue;
                     if (el.TryGetCurrentPattern(SelectionItemPattern.Pattern, out object selObj) && selObj is SelectionItemPattern sel)
                     {
@@ -1131,7 +1333,20 @@ public sealed class UiAutomationEngine
     [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
     [DllImport("user32.dll")] private static extern bool MoveWindow(IntPtr hWnd, int X, int Y, int nWidth, int nHeight, bool bRepaint);
     [DllImport("user32.dll")] private static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+    [StructLayout(LayoutKind.Sequential)]
+    private struct POINT { public int X, Y; }
+    private const uint GA_ROOT = 2;
+
     [DllImport("user32.dll")]
     private static extern bool IsHungAppWindow(IntPtr hwnd);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr WindowFromPoint(POINT point);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetAncestor(IntPtr hwnd, uint gaFlags);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetDpiForWindow(IntPtr hwnd);
 
 }

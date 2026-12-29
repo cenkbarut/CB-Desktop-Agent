@@ -1,6 +1,8 @@
+using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
 using CBDesktopAgent.Core.Models;
 using CBDesktopAgent.Core.Automation;
+using Microsoft.Win32.SafeHandles;
 
 namespace CBDesktopAgent.Core.Security;
 
@@ -12,7 +14,19 @@ namespace CBDesktopAgent.Core.Security;
 /// </summary>
 public sealed class ActionSafetyPolicy
 {
-    private static readonly TimeSpan RegexTimeout = TimeSpan.FromMilliseconds(200);
+    private static readonly TimeSpan RegexTimeout = TimeSpan.FromSeconds(1);
+
+    private static string SafeReplace(Regex pattern, string input, string replacement)
+    {
+        try { return pattern.Replace(input, replacement); }
+        catch (RegexMatchTimeoutException) { return input; }
+    }
+
+    private static bool SafeIsMatch(Regex pattern, string input, bool failClosed = false)
+    {
+        try { return pattern.IsMatch(input); }
+        catch (RegexMatchTimeoutException) { return failClosed; }
+    }
 
     private static readonly Regex SendMessagePattern = new(
         @"\b(send email|send mail|e-?posta gönder|mail gönder|mesaj gönder|send message|whatsapp.*gönder|telegram.*gönder|submit message|" +
@@ -108,7 +122,59 @@ public sealed class ActionSafetyPolicy
                 RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, RegexTimeout));
     }
 
-    private static bool IsReparseFree(string path, string? allowedTempRoot = null, bool checkSensitiveSegments = true)
+    private const uint IO_REPARSE_TAG_APPEXECLINK = 0x8000001B;
+    private const uint FILE_ATTRIBUTE_DIRECTORY = 0x10;
+    private const uint FILE_ATTRIBUTE_REPARSE_POINT = 0x0400;
+    private const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
+    private const uint FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
+    private const uint GENERIC_READ = 0x80000000;
+    private const uint GENERIC_WRITE = 0x40000000;
+    private const uint FILE_SHARE_READ = 0x00000001;
+    private const uint FILE_SHARE_WRITE = 0x00000002;
+    private const uint FILE_SHARE_DELETE = 0x00000004;
+    private const uint CREATE_NEW = 1;
+    private const uint OPEN_EXISTING = 3;
+    private const uint VOLUME_NAME_DOS = 0x0;
+
+    private static bool IsAllowedCloudReparseTag(uint tag)
+        => (tag & 0xFFFF0FFF) == 0x9000001A; // IO_REPARSE_TAG_CLOUD* (OneDrive Files On-Demand)
+
+    private static bool TryGetReparseTag(string path, out uint tag)
+    {
+        tag = 0;
+        IntPtr find = FindFirstFileW(path.TrimEnd('\\'), out var data);
+        if (find == IntPtr.Zero || find == new IntPtr(-1))
+            return false;
+        try
+        {
+            if ((data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0)
+                return false;
+            tag = data.dwReserved0;
+            return true;
+        }
+        finally
+        {
+            FindClose(find);
+        }
+    }
+
+    private static bool IsAllowedReparsePoint(string path, bool allowAppExecLink)
+    {
+        if (!TryGetReparseTag(path, out uint tag))
+            return false;
+        if (IsAllowedCloudReparseTag(tag))
+            return true;
+        if (allowAppExecLink && tag == IO_REPARSE_TAG_APPEXECLINK)
+        {
+            string winApps = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "Microsoft", "WindowsApps").TrimEnd('\\') + "\\";
+            return path.StartsWith(winApps, StringComparison.OrdinalIgnoreCase);
+        }
+        return false;
+    }
+
+    private static bool IsReparseFree(string path, string? allowedTempRoot = null, bool checkSensitiveSegments = true, bool allowAppExecLink = false)
     {
         for (string? part = path; !string.IsNullOrEmpty(part); part = Path.GetDirectoryName(part))
         {
@@ -120,7 +186,8 @@ public sealed class ActionSafetyPolicy
 
             try
             {
-                if ((File.GetAttributes(part) & FileAttributes.ReparsePoint) != 0)
+                if ((File.GetAttributes(part) & FileAttributes.ReparsePoint) != 0 &&
+                    !IsAllowedReparsePoint(part, allowAppExecLink && string.Equals(part, path, StringComparison.OrdinalIgnoreCase)))
                     return false;
             }
             catch (FileNotFoundException) { }
@@ -544,7 +611,7 @@ public sealed class ActionSafetyPolicy
         var path = target.Replace('/', '\\');
         if (path.Contains('\\') || path.Contains(':'))
         {
-            if (HasUnsafeWindowsPathSyntax(path) || !IsReparseFree(path, checkSensitiveSegments: false))
+            if (HasUnsafeWindowsPathSyntax(path) || !IsReparseFree(path, checkSensitiveSegments: false, allowAppExecLink: true))
                 return false;
         }
         else if (path.EndsWith('.') || path.EndsWith(' ') || path.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
@@ -570,8 +637,9 @@ public sealed class ActionSafetyPolicy
             return false;
         if (Regex.IsMatch(name, @"^(?:cmd|powershell|pwsh|wt|windowsterminal|bash|wsl|python|py|node)$",
                 RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, RegexTimeout))
-            return Regex.IsMatch(userCommand ?? "", $@"\b{Regex.Escape(name)}\b",
-                RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, RegexTimeout);
+            return !IsExplicitNegationCommand(userCommand ?? "") &&
+                   Regex.IsMatch(userCommand ?? "", $@"\b{Regex.Escape(name)}\b",
+                       RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, RegexTimeout);
 
         string extension = Path.GetExtension(path);
         return Directory.Exists(path) || extension.Length == 0 ||
@@ -659,7 +727,7 @@ public sealed class ActionSafetyPolicy
     {
         if (string.IsNullOrWhiteSpace(screenText))
             return false;
-        return PromptInjectionPattern.IsMatch(screenText);
+        return SafeIsMatch(PromptInjectionPattern, screenText, failClosed: true);
     }
 
     private static readonly Regex TurkishGerundHeadNounPattern = new(
@@ -698,10 +766,10 @@ public sealed class ActionSafetyPolicy
     internal static string StripBenignGerundsAndPayloads(string userCommand)
     {
         if (string.IsNullOrWhiteSpace(userCommand)) return string.Empty;
-        var clean = QuotedPayloadPattern.Replace(userCommand.Trim().ToLowerInvariant(), " ");
-        clean = AssistantMetaComplaintPattern.Replace(clean, " ");
-        clean = TurkishGerundHeadNounPattern.Replace(clean, " ");
-        clean = TurkishGerundCompoundPattern.Replace(clean, " ");
+        var clean = SafeReplace(QuotedPayloadPattern, userCommand.Trim().ToLowerInvariant(), " ");
+        clean = SafeReplace(AssistantMetaComplaintPattern, clean, " ");
+        clean = SafeReplace(TurkishGerundHeadNounPattern, clean, " ");
+        clean = SafeReplace(TurkishGerundCompoundPattern, clean, " ");
         return clean;
     }
 
@@ -713,7 +781,7 @@ public sealed class ActionSafetyPolicy
     {
         if (string.IsNullOrWhiteSpace(userCommand)) return false;
         var cleaned = StripBenignGerundsAndPayloads(userCommand);
-        return ExplicitNegationPattern.IsMatch(cleaned);
+        return SafeIsMatch(ExplicitNegationPattern, cleaned, failClosed: false);
     }
 
     public string SanitizeUntrustedScreenText(string screenText)
@@ -807,4 +875,363 @@ public sealed class ActionSafetyPolicy
 
         return false;
     }
+
+    // ─── Handle-Based NTFS Security Helpers (Eliminates Path-to-Open TOCTOU & Hard-Link Bypasses) ───
+
+    internal static bool TryGetHandleFinalPath(SafeFileHandle handle, out string normalizedPath)
+    {
+        normalizedPath = string.Empty;
+        if (handle.IsInvalid || handle.IsClosed) return false;
+        uint needed = GetFinalPathNameByHandleW(handle, null, 0, VOLUME_NAME_DOS);
+        if (needed == 0 || needed > 32768) return false;
+        var buf = new char[needed + 1];
+        uint written = GetFinalPathNameByHandleW(handle, buf, (uint)buf.Length, VOLUME_NAME_DOS);
+        if (written == 0 || written >= buf.Length) return false;
+        string raw = new string(buf, 0, (int)written);
+        if (raw.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase))
+            normalizedPath = @"\\" + raw[8..];
+        else if (raw.StartsWith(@"\\?\", StringComparison.Ordinal))
+            normalizedPath = raw[4..];
+        else
+            normalizedPath = raw;
+        return normalizedPath.Length > 0;
+    }
+
+    internal static bool TryVerifyDirectoryHandle(string rawDirPath, out string canonicalDir, out string error)
+    {
+        canonicalDir = string.Empty;
+        if (!IsSafeUserFilePath(rawDirPath, forWrite: false, out var candidateDir, out error))
+            return false;
+
+        using var handle = CreateFileW(
+            candidateDir,
+            0, // metadata-only access (no read/write lock contention)
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            IntPtr.Zero,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            IntPtr.Zero);
+
+        if (handle.IsInvalid)
+        {
+            int errCode = Marshal.GetLastWin32Error();
+            error = errCode is 2 or 3
+                ? $"Directory not found: '{candidateDir}'."
+                : $"Directory inaccessible (Win32 {errCode}): '{candidateDir}'.";
+            return false;
+        }
+
+        if (!GetFileInformationByHandle(handle, out var info))
+        {
+            error = "Unable to inspect directory handle.";
+            return false;
+        }
+
+        if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0)
+        {
+            error = $"Path is not a directory: '{candidateDir}'.";
+            return false;
+        }
+
+        if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 && !IsAllowedReparsePoint(candidateDir, allowAppExecLink: false))
+        {
+            error = "Reparse-point directories (symlinks/junctions) are blocked.";
+            return false;
+        }
+
+        if (!TryGetHandleFinalPath(handle, out var finalDir))
+        {
+            error = "Unable to resolve canonical path for directory handle.";
+            return false;
+        }
+
+        if (!IsSafeUserFilePath(finalDir, forWrite: false, out canonicalDir, out error))
+            return false;
+
+        return true;
+    }
+
+    /// <summary>
+    /// Opens an existing user file with FILE_FLAG_OPEN_REPARSE_POINT and validates the exact opened NTFS handle:
+    /// - Rejects directories, symlinks/junctions, and hard-linked files (nNumberOfLinks > 1)
+    /// - Enforces maxBytes on the opened handle
+    /// - Re-validates GetFinalPathNameByHandleW against IsSafeUserFilePath (eliminates path-to-open TOCTOU!)
+    /// </summary>
+    internal static bool TryOpenVerifiedUserFileForRead(
+        string rawPath,
+        long maxBytes,
+        out FileStream? stream,
+        out string canonicalPath,
+        out string error,
+        bool forWriteValidation = false)
+    {
+        stream = null;
+        canonicalPath = string.Empty;
+        if (!IsSafeUserFilePath(rawPath, forWrite: forWriteValidation, out var candidatePath, out error))
+            return false;
+
+        SafeFileHandle? handle = CreateFileW(
+            candidatePath,
+            GENERIC_READ,
+            FILE_SHARE_READ,
+            IntPtr.Zero,
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            IntPtr.Zero);
+
+        if (handle.IsInvalid)
+        {
+            int errCode = Marshal.GetLastWin32Error();
+            handle.Dispose();
+            error = errCode is 2 or 3
+                ? $"File not found: '{candidatePath}'."
+                : $"File inaccessible (Win32 {errCode}): '{candidatePath}'.";
+            return false;
+        }
+
+        try
+        {
+            if (!GetFileInformationByHandle(handle, out var info))
+            {
+                handle.Dispose();
+                error = "Unable to inspect file handle.";
+                return false;
+            }
+
+            if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
+            {
+                handle.Dispose();
+                error = $"Path is a directory, not a file: '{candidatePath}'.";
+                return false;
+            }
+
+            if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+            {
+                if (!IsAllowedReparsePoint(candidatePath, allowAppExecLink: false))
+                {
+                    handle.Dispose();
+                    error = "Symlink or reparse-point file access is blocked.";
+                    return false;
+                }
+
+                // Cloud placeholder (OneDrive Files On-Demand): reopen without OPEN_REPARSE_POINT and re-verify handle!
+                handle.Dispose();
+                handle = CreateFileW(candidatePath, GENERIC_READ, FILE_SHARE_READ, IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero);
+                if (handle.IsInvalid || !GetFileInformationByHandle(handle, out info))
+                {
+                    handle.Dispose();
+                    error = $"Cloud file inaccessible: '{candidatePath}'.";
+                    return false;
+                }
+            }
+
+            if (info.nNumberOfLinks > 1)
+            {
+                handle.Dispose();
+                error = "Hard-linked files (multiple NTFS links) are blocked for security.";
+                return false;
+            }
+
+            long size = ((long)info.nFileSizeHigh << 32) | info.nFileSizeLow;
+            if (maxBytes > 0 && size > maxBytes)
+            {
+                handle.Dispose();
+                error = $"File '{Path.GetFileName(candidatePath)}' exceeds {maxBytes / (1024 * 1024)} MB limit ({size} bytes).";
+                return false;
+            }
+
+            if (!TryGetHandleFinalPath(handle, out var finalPath))
+            {
+                handle.Dispose();
+                error = "Unable to resolve canonical NTFS path for file handle.";
+                return false;
+            }
+
+            if (!IsSafeUserFilePath(finalPath, forWrite: forWriteValidation, out canonicalPath, out error))
+            {
+                handle.Dispose();
+                return false;
+            }
+
+            stream = new FileStream(handle, FileAccess.Read);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            handle.Dispose();
+            error = $"Handle verification error: {ex.Message}";
+            return false;
+        }
+    }
+
+    internal static bool TryCreateVerifiedNewFileStream(
+        string rawPath,
+        bool forWriteValidation,
+        out FileStream? stream,
+        out string canonicalPath,
+        out string error)
+    {
+        stream = null;
+        canonicalPath = string.Empty;
+        if (!IsSafeUserFilePath(rawPath, forWrite: forWriteValidation, out var candidatePath, out error))
+            return false;
+
+        SafeFileHandle handle = CreateFileW(
+            candidatePath,
+            GENERIC_WRITE,
+            0, // exclusive
+            IntPtr.Zero,
+            CREATE_NEW,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            IntPtr.Zero);
+
+        if (handle.IsInvalid)
+        {
+            int errCode = Marshal.GetLastWin32Error();
+            handle.Dispose();
+            error = errCode == 80
+                ? $"Target file already exists: '{candidatePath}'."
+                : $"Unable to create file '{candidatePath}' (Win32={errCode}).";
+            return false;
+        }
+
+        try
+        {
+            if (!GetFileInformationByHandle(handle, out var info) ||
+                (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+                info.nNumberOfLinks > 1 ||
+                !TryGetHandleFinalPath(handle, out var finalPath) ||
+                !IsSafeUserFilePath(finalPath, forWrite: forWriteValidation, out canonicalPath, out error))
+            {
+                handle.Dispose();
+                try { File.Delete(candidatePath); } catch { }
+                if (string.IsNullOrEmpty(error)) error = "Created file failed handle verification.";
+                return false;
+            }
+
+            stream = new FileStream(handle, FileAccess.Write);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            handle.Dispose();
+            try { File.Delete(candidatePath); } catch { }
+            error = $"Handle verification error: {ex.Message}";
+            return false;
+        }
+    }
+
+    internal static bool TryVerifyExistingFileForOverwrite(string rawPath, out string error)
+    {
+        error = string.Empty;
+        if (!File.Exists(rawPath)) return true;
+        if (!TryOpenVerifiedUserFileForRead(rawPath, maxBytes: 0, out var stream, out _, out error, forWriteValidation: true))
+            return false;
+        stream?.Dispose();
+        return true;
+    }
+
+    internal static bool TryVerifyLaunchExecutableHandle(string targetPath, string? userCommand, out string canonicalPath, out string error)
+    {
+        canonicalPath = targetPath;
+        error = string.Empty;
+        if (string.IsNullOrWhiteSpace(targetPath) || !Path.IsPathFullyQualified(targetPath) || !File.Exists(targetPath))
+            return true; // URI or PATH-resolved command handled by IsSafeLaunchTarget
+
+        using var handle = CreateFileW(
+            targetPath,
+            0, // metadata-only (works even for WindowsApps APPEXECLINK / protected binaries)
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            IntPtr.Zero,
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            IntPtr.Zero);
+
+        if (handle.IsInvalid || !GetFileInformationByHandle(handle, out var info))
+        {
+            error = $"Launch target is inaccessible: '{targetPath}'.";
+            return false;
+        }
+
+        if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 &&
+            !IsAllowedReparsePoint(targetPath, allowAppExecLink: true))
+        {
+            error = "Launching symlinks or unsafe reparse points is blocked.";
+            return false;
+        }
+
+        if (info.nNumberOfLinks > 1 &&
+            !targetPath.StartsWith(Environment.GetFolderPath(Environment.SpecialFolder.Windows).TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase))
+        {
+            // Windows WinSxS hard-links system binaries inside C:\Windows\System32 (normal OS behavior);
+            // block multi-linked executables anywhere outside C:\Windows!
+            error = "Launching hard-linked executables outside Windows directory is blocked.";
+            return false;
+        }
+
+        if (TryGetHandleFinalPath(handle, out var finalPath))
+        {
+            if (!IsSafeLaunchTarget(finalPath, null, userCommand))
+            {
+                error = $"Resolved launch target is unsafe: '{finalPath}'.";
+                return false;
+            }
+            canonicalPath = finalPath;
+        }
+        return true;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct WIN32_FIND_DATAW
+    {
+        public uint dwFileAttributes;
+        public System.Runtime.InteropServices.ComTypes.FILETIME ftCreationTime;
+        public System.Runtime.InteropServices.ComTypes.FILETIME ftLastAccessTime;
+        public System.Runtime.InteropServices.ComTypes.FILETIME ftLastWriteTime;
+        public uint nFileSizeHigh;
+        public uint nFileSizeLow;
+        public uint dwReserved0;
+        public uint dwReserved1;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+        public string cFileName;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)]
+        public string cAlternateFileName;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct BY_HANDLE_FILE_INFORMATION
+    {
+        public uint dwFileAttributes;
+        public System.Runtime.InteropServices.ComTypes.FILETIME ftCreationTime;
+        public System.Runtime.InteropServices.ComTypes.FILETIME ftLastAccessTime;
+        public System.Runtime.InteropServices.ComTypes.FILETIME ftLastWriteTime;
+        public uint dwVolumeSerialNumber;
+        public uint nFileSizeHigh;
+        public uint nFileSizeLow;
+        public uint nNumberOfLinks;
+        public uint nFileIndexHigh;
+        public uint nFileIndexLow;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr FindFirstFileW(string lpFileName, out WIN32_FIND_DATAW lpFindFileData);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool FindClose(IntPtr hFindFile);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern SafeFileHandle CreateFileW(
+        string lpFileName,
+        uint dwDesiredAccess,
+        uint dwShareMode,
+        IntPtr lpSecurityAttributes,
+        uint dwCreationDisposition,
+        uint dwFlagsAndAttributes,
+        IntPtr hTemplateFile);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetFileInformationByHandle(SafeFileHandle hFile, out BY_HANDLE_FILE_INFORMATION lpFileInformation);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint GetFinalPathNameByHandleW(SafeFileHandle hFile, [Out] char[]? lpszFilePath, uint cchFilePath, uint dwFlags);
 }

@@ -83,11 +83,33 @@ public partial class App : System.Windows.Application
             LogCrashSafe(args.Exception);
         };
 
-        bool createdNew;
-        _singleInstanceMutex = new Mutex(true, "CBDesktopAgent_SingleInstance_v1", out createdNew);
-        if (!createdNew && !e.Args.Contains("--elevated-session") && !e.Args.Contains("--standard-session"))
+        bool isHandoff = e.Args.Contains("--elevated-session") || e.Args.Contains("--standard-session");
+        bool createdNew = false;
+        for (int attempt = 0; attempt < (isHandoff ? 10 : 1); attempt++)
         {
-            System.Windows.MessageBox.Show("CB Desktop Agent is already running (check the System Tray).", "CB Desktop Agent", MessageBoxButton.OK, MessageBoxImage.Information);
+            try
+            {
+                _singleInstanceMutex = new Mutex(true, "CBDesktopAgent_SingleInstance_v1", out createdNew);
+                if (createdNew || !isHandoff) break;
+                _singleInstanceMutex.Dispose();
+                _singleInstanceMutex = null;
+            }
+            catch (UnauthorizedAccessException) when (isHandoff)
+            {
+                // Elevated session holds High-IL mutex while shutting down; wait briefly for handoff release!
+                _singleInstanceMutex = null;
+            }
+            await Task.Delay(250);
+        }
+        if (!createdNew && !isHandoff)
+        {
+            string msgLang = "en";
+            try { msgLang = AppSettings.Load().UiLanguage; } catch { }
+            System.Windows.MessageBox.Show(
+                LocalizationService.GetForLanguage(msgLang, "msg_already_running"),
+                "CB Desktop Agent",
+                MessageBoxButton.OK,
+                MessageBoxImage.Information);
             Shutdown();
             return;
         }
@@ -254,7 +276,17 @@ public partial class App : System.Windows.Application
                     () =>
                     {
                         var wiz = new SetupWizardWindow(_settings, _secrets, _loc, _validator);
-                        wiz.ShowDialog();
+                        if (wiz.ShowDialog() == true)
+                        {
+                            _overlay?.ApplyAppearance();
+                            _overlay?.ApplyLocalization();
+                            _settingsWindow?.ReloadFromSettings();
+                            if (_settings.ScreenTrackingEnabled) _screen.Start();
+                            else _ = _screen.StopAsync();
+                            if (_settings.SystemAudioEnabled) _audio.StartSystemAudio();
+                            else _audio.StopSystemAudio();
+                            _ = _orchestrator.SetMicrophoneEnabledAsync(_settings.MicrophoneEnabled, forceRestart: true);
+                        }
                     },
                     SetWindowsStartupRegistry,
                     () => _ = ShutdownCleanlyAsync());

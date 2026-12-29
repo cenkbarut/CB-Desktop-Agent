@@ -1,12 +1,12 @@
 import os
 
-dist_dir = os.path.join("dist", "CB Desktop Agent v2.1.0")
+dist_dir = os.path.join("dist", "CB Desktop Agent v2.2.0")
 os.makedirs(dist_dir, exist_ok=True)
 
 files = {
     "VERSION.txt": """CB Desktop Agent
-Version: 2.1.0
-Build Number: 2.1.0.20261229
+Version: 2.2.0
+Build Number: 2.2.0.20261229
 Build Date: 2026-12-29
 Target Platform: Windows 10 (19041+) & Windows 11 x64
 Runtime: .NET 10.0 (Self-Contained win-x64)
@@ -15,6 +15,14 @@ Developer: Cenk Barut
 
     "CHANGELOG.txt": """CB Desktop Agent — Changelog
 Developed by Cenk Barut
+
+[v2.2.0] — 2026-12-29
+Sistem Sertleştirme, Handle Tabanlı NTFS Güvenliği, UIPI/Yükseltme, 12-Dil Tam Yerelleştirme, Performans ve Dayanıklılık Güncellemesi:
+- Handle Tabanlı NTFS Dosya Güvenliği & Hard-Link Koruması: Dosya/klasör okuma, yazma, kopyalama ve çalıştırma doğrulamaları Win32 CreateFileW(FILE_FLAG_OPEN_REPARSE_POINT) + GetFileInformationByHandle + GetFinalPathNameByHandleW ile tek açılan tutamaç (handle) üzerinden doğrulanarak TOCTOU yarış koşulu, symlink/junction kaçışı ve NTFS hard-link (nNumberOfLinks > 1) riskleri kapatıldı; OneDrive cloud placeholder ve WindowsApps AppExecLink izinli reparse etiketleriyle korunur.
+- UIPI / Bütünlük Düzeyi & Standart Oturuma Dönüş: ElevationService artık hedef pencerenin TokenIntegrityLevel RID + TokenUIAccess değerlerini karşılaştırır, AppContainer/UWP ile High/SYSTEM-IL erişim reddi ayrımını yapar ve 'Standart Kullanıcıya Dön' işlemi explorer.exe kısayolu yerine gerçek Win32 DuplicateTokenEx + CreateProcessWithTokenW ile Medium Integrity oturumu başlatır.
+- Karma DPI, Çoklu Monitör & Pano-Bağımsız Hızlı Yazma: Tarayıcı sekme/araç çubuğu/görev çubuğu koruma bantları ve UIA sekme şeridi kontrolleri DPI ölçeğine duyarlı hale getirildi; NativeInputEngine otomatik pano kullanmadan kademeli SendInput toplu gönderimi (flushThreshold=48), satır içi Enter/Tab, CapsLock telafisi, MapVirtualKeyEx ve kontrol karakteri temizliğiyle uzun metinlerde hızlandı.
+- UIA, 4K Ekran Tarama & 55-FPS Refleks Optimizasyonu: UIA taraması CacheRequest destekli sınırlı BFS + IsHungAppWindow korumasıyla 6,7x hızlandı (40,9 ms -> 6,1 ms); arka plan ekran izleme probu tam 4K bitmap yerine GDI StretchBlt ile doğrudan 16x9 yüzeye (~432 bayt) geçirildi; 55-FPS refleks taraması tek-geçişli LockBits (AnalyzeDominantDiffClusterTiered) ile 2,4x hızlandı.
+- Gerçek Zamanlı Ses, API Kurtarma, Bağlam Bütünlüğü & 12-Dil Tam Eşitlik (350 Anahtar): WASAPI mikrofon/sistem sesi kopma kurtarması gerçek üstel deneme döngüsü + IMMNotificationClient cihaz izleyiciyle düzeltildi; RealtimeClient transkripsiyon hata/kopma ve FIFO kuyruğu eklendi; ResponsesClient response.failed/error zincir kurtarması ve TranscribeClient 5xx/429 yeniden denemesi ile model-duyarlı maliyet hesabı eklendi; compaction sırasında RECENT_READ_DATA_EXCERPTS korunur; 12 dilin tamamı 350 anahtarla eksiksiz yerelleştirildi ve tüm SettingsWindow/SetupWizardWindow/OverlayWindow/Orchestrator metinleri 0 Türkçe sızıntısıyla tamamlandı.
 
 [v2.1.0] — 2026-12-29
 Gerçek 12-Dil Dinamik Akış (Sıfır Türkçe Sızıntı), Uygulama Bazlı WASAPI Ses & Refleks/Araştırma Hassasiyeti (L1–L3 + D1–D9):

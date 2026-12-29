@@ -6,47 +6,95 @@ namespace CBDesktopAgent.Core.Security;
 
 /// <summary>
 /// Manages optional session-based Elevated Execution Mode while strictly respecting Windows UAC,
-/// UIPI, and Secure Desktop boundaries. Never attempts to bypass UAC or silently auto-approve prompts.
+/// UIPI (Integrity Level + UIAccess), and Secure Desktop boundaries. Never attempts to bypass UAC
+/// or silently auto-approve prompts.
 /// </summary>
 public sealed class ElevationService
 {
-    public bool IsCurrentProcessElevated()
+    private const uint SECURITY_MANDATORY_MEDIUM_RID = 0x2000;
+    private const uint SECURITY_MANDATORY_HIGH_RID = 0x3000;
+
+    private static readonly Lazy<(bool IsElevated, uint IntegrityRid, bool HasUiAccess)> SelfSecurityInfo = new(() =>
     {
-        using var identity = WindowsIdentity.GetCurrent();
-        var principal = new WindowsPrincipal(identity);
-        return principal.IsInRole(WindowsBuiltInRole.Administrator);
-    }
+        bool isElevated = false;
+        try
+        {
+            using var identity = WindowsIdentity.GetCurrent();
+            var principal = new WindowsPrincipal(identity);
+            isElevated = principal.IsInRole(WindowsBuiltInRole.Administrator);
+        }
+        catch { }
+
+        uint rid = isElevated ? SECURITY_MANDATORY_HIGH_RID : SECURITY_MANDATORY_MEDIUM_RID;
+        bool uiAccess = false;
+        if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, out IntPtr hToken))
+        {
+            try
+            {
+                if (TryGetTokenIntegrityRid(hToken, out uint parsedRid))
+                    rid = parsedRid;
+                uiAccess = TryGetTokenUiAccess(hToken);
+            }
+            finally
+            {
+                CloseHandle(hToken);
+            }
+        }
+        return (isElevated, rid, uiAccess);
+    });
+
+    public bool IsCurrentProcessElevated() => SelfSecurityInfo.Value.IsElevated;
 
     /// <summary>
-    /// Checks if the foreground window belongs to a higher-integrity (elevated) process
+    /// Compares integrity levels &amp; UIAccess flags to determine whether UIPI blocks input from
+    /// current process into the target window (pure helper for deterministic unit tests).
+    /// </summary>
+    internal static bool IsUipiBlocked(uint selfIntegrityRid, bool selfUiAccess, uint targetIntegrityRid, bool targetUiAccess)
+        => targetIntegrityRid > selfIntegrityRid ||
+           (targetIntegrityRid == selfIntegrityRid && targetUiAccess && !selfUiAccess);
+
+    /// <summary>
+    /// Checks if the foreground window belongs to a higher-integrity (Elevated/SYSTEM) or UIAccess process
     /// than the current agent process (UIPI boundary check).
     /// </summary>
     public bool IsWindowElevatedBeyondCurrentProcess(IntPtr hwnd)
     {
-        if (hwnd == IntPtr.Zero || IsCurrentProcessElevated())
+        if (hwnd == IntPtr.Zero)
             return false;
 
         _ = GetWindowThreadProcessId(hwnd, out uint pid);
-        if (pid == 0)
+        if (pid == 0 || pid == (uint)Environment.ProcessId)
             return false;
+
+        var (_, selfRid, selfUiAccess) = SelfSecurityInfo.Value;
 
         IntPtr hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
         if (hProc == IntPtr.Zero)
         {
-            // Only treat ERROR_ACCESS_DENIED (5) as elevated; other errors (process exited, invalid handle) are not UIPI
+            // Only treat ERROR_ACCESS_DENIED (5) as elevated/PPL; other errors (process exited, invalid handle) are not UIPI
             return Marshal.GetLastWin32Error() == 5;
         }
 
         try
         {
             if (!OpenProcessToken(hProc, TOKEN_QUERY, out IntPtr hToken))
-                return false; // Sandboxed/AppContainer processes often deny TOKEN_QUERY while still accepting standard user input
+            {
+                int err = Marshal.GetLastWin32Error();
+                if (err != 5) return false;
+                // On Windows 10/11, Medium-IL OpenProcessToken(TOKEN_QUERY) returns ERROR_ACCESS_DENIED for BOTH
+                // AppContainer/UWP apps (which accept Medium-IL input) AND classic High/SYSTEM-IL processes (which block input).
+                // Distinguish them via IsImmersiveProcess so elevated Win32 windows never fail open!
+                return !IsImmersiveProcessSafe(hProc);
+            }
             try
             {
+                bool targetUiAccess = TryGetTokenUiAccess(hToken);
+                if (TryGetTokenIntegrityRid(hToken, out uint targetRid))
+                    return IsUipiBlocked(selfRid, selfUiAccess, targetRid, targetUiAccess);
+
                 int elevation = 0;
-                int size = sizeof(int);
-                if (GetTokenInformation(hToken, TokenElevation, ref elevation, size, out _))
-                    return elevation != 0;
+                if (GetTokenInformation(hToken, TokenElevation, ref elevation, sizeof(int), out _))
+                    return elevation != 0 && !SelfSecurityInfo.Value.IsElevated;
                 return false;
             }
             finally
@@ -82,19 +130,28 @@ public sealed class ElevationService
             return true;
 
         var exePath = Environment.ProcessPath;
-        if (string.IsNullOrEmpty(exePath))
+        if (string.IsNullOrEmpty(exePath) || !File.Exists(exePath))
             return false;
+
+        string safeExtra = string.Empty;
+        if (!string.IsNullOrWhiteSpace(extraArgs))
+        {
+            var trimmed = extraArgs.Trim();
+            if (trimmed.IndexOfAny(['\r', '\n', '"', '&', '|', ';', '<', '>']) >= 0)
+                return false;
+            safeExtra = " " + trimmed;
+        }
 
         try
         {
             var psi = new ProcessStartInfo
             {
                 FileName = exePath,
-                Arguments = string.IsNullOrWhiteSpace(extraArgs) ? "--elevated-session" : $"--elevated-session {extraArgs}",
+                Arguments = "--elevated-session" + safeExtra,
                 UseShellExecute = true,
                 Verb = "runas"
             };
-            var proc = Process.Start(psi);
+            using var proc = Process.Start(psi);
             return proc != null;
         }
         catch (System.ComponentModel.Win32Exception)
@@ -105,7 +162,8 @@ public sealed class ElevationService
     }
 
     /// <summary>
-    /// Revokes elevation by spawning a standard-privilege instance through explorer.exe and exiting the elevated session.
+    /// Revokes elevation by spawning a standard-privilege (Medium Integrity) instance using the interactive
+    /// shell's token via CreateProcessWithTokenW so "--standard-session" is preserved reliably.
     /// </summary>
     public bool DropElevationToStandardUser()
     {
@@ -113,33 +171,201 @@ public sealed class ElevationService
             return true;
 
         var exePath = Environment.ProcessPath;
-        if (string.IsNullOrEmpty(exePath))
+        if (string.IsNullOrEmpty(exePath) || !File.Exists(exePath))
             return false;
 
+        return TryLaunchWithShellMediumToken(exePath, "--standard-session");
+    }
+
+    internal static bool TryLaunchWithShellMediumToken(string exePath, string arguments)
+    {
+        IntPtr shellWnd = GetShellWindow();
+        if (shellWnd == IntPtr.Zero) return false;
+
+        _ = GetWindowThreadProcessId(shellWnd, out uint shellPid);
+        if (shellPid == 0) return false;
+
+        // Enable SeIncreaseQuotaPrivilege on current elevated token if present (best-effort)
+        TryEnablePrivilege("SeIncreaseQuotaPrivilege");
+
+        IntPtr hShellProc = OpenProcess(PROCESS_QUERY_INFORMATION, false, shellPid);
+        if (hShellProc == IntPtr.Zero)
+            hShellProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, shellPid);
+        if (hShellProc == IntPtr.Zero) return false;
+
+        IntPtr hShellToken = IntPtr.Zero;
+        IntPtr hPrimaryToken = IntPtr.Zero;
         try
         {
-            // Explorer runs at Medium Integrity for the interactive user; pass --standard-session so single-instance mutex handoff is seamless
-            Process.Start(new ProcessStartInfo
-            {
-                FileName = "explorer.exe",
-                Arguments = $"\"{exePath}\" --standard-session",
-                UseShellExecute = true
-            });
+            if (!OpenProcessToken(hShellProc, TOKEN_DUPLICATE, out hShellToken))
+                return false;
+
+            if (!DuplicateTokenEx(
+                    hShellToken,
+                    TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT | TOKEN_ADJUST_SESSIONID,
+                    IntPtr.Zero,
+                    SecurityImpersonation,
+                    TokenPrimary,
+                    out hPrimaryToken))
+                return false;
+
+            var si = new STARTUPINFO { cb = Marshal.SizeOf<STARTUPINFO>() };
+            string cmdLine = string.IsNullOrWhiteSpace(arguments)
+                ? $"\"{exePath}\""
+                : $"\"{exePath}\" {arguments}";
+            string? workDir = Path.GetDirectoryName(exePath);
+
+            if (!CreateProcessWithTokenW(
+                    hPrimaryToken,
+                    0,
+                    exePath,
+                    cmdLine,
+                    CREATE_UNICODE_ENVIRONMENT,
+                    IntPtr.Zero,
+                    workDir,
+                    ref si,
+                    out var pi))
+                return false;
+
+            if (pi.hThread != IntPtr.Zero) CloseHandle(pi.hThread);
+            if (pi.hProcess != IntPtr.Zero) CloseHandle(pi.hProcess);
             return true;
         }
         catch
         {
             return false;
         }
+        finally
+        {
+            if (hPrimaryToken != IntPtr.Zero) CloseHandle(hPrimaryToken);
+            if (hShellToken != IntPtr.Zero) CloseHandle(hShellToken);
+            CloseHandle(hShellProc);
+        }
     }
 
+    private static bool TryGetTokenIntegrityRid(IntPtr hToken, out uint rid)
+    {
+        rid = 0;
+        _ = GetTokenInformation(hToken, TokenIntegrityLevel, IntPtr.Zero, 0, out int len);
+        if (len <= 0 || len > 4096) return false;
+
+        IntPtr buffer = Marshal.AllocHGlobal(len);
+        try
+        {
+            if (!GetTokenInformation(hToken, TokenIntegrityLevel, buffer, len, out _))
+                return false;
+            IntPtr sidPtr = Marshal.ReadIntPtr(buffer); // TOKEN_MANDATORY_LABEL.Label.Sid
+            if (sidPtr == IntPtr.Zero) return false;
+            IntPtr countPtr = GetSidSubAuthorityCount(sidPtr);
+            if (countPtr == IntPtr.Zero) return false;
+            byte subAuthCount = Marshal.ReadByte(countPtr);
+            if (subAuthCount == 0) return false;
+            IntPtr ridPtr = GetSidSubAuthority(sidPtr, (uint)(subAuthCount - 1));
+            if (ridPtr == IntPtr.Zero) return false;
+            rid = (uint)Marshal.ReadInt32(ridPtr);
+            return true;
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(buffer);
+        }
+    }
+
+    private static bool TryGetTokenUiAccess(IntPtr hToken)
+    {
+        int uiAccess = 0;
+        return GetTokenInformation(hToken, TokenUIAccess, ref uiAccess, sizeof(int), out _) && uiAccess != 0;
+    }
+
+    private static bool IsImmersiveProcessSafe(IntPtr hProc)
+    {
+        try { return IsImmersiveProcess(hProc); }
+        catch { return false; }
+    }
+
+    private static void TryEnablePrivilege(string privilegeName)
+    {
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, out IntPtr hToken))
+            return;
+        try
+        {
+            if (!LookupPrivilegeValueW(null, privilegeName, out var luid))
+                return;
+            var tp = new TOKEN_PRIVILEGES
+            {
+                PrivilegeCount = 1,
+                Luid = luid,
+                Attributes = SE_PRIVILEGE_ENABLED
+            };
+            AdjustTokenPrivileges(hToken, false, ref tp, 0, IntPtr.Zero, IntPtr.Zero);
+        }
+        catch { }
+        finally
+        {
+            CloseHandle(hToken);
+        }
+    }
+
+    private const uint PROCESS_QUERY_INFORMATION = 0x0400;
     private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+    private const uint TOKEN_ASSIGN_PRIMARY = 0x0001;
+    private const uint TOKEN_DUPLICATE = 0x0002;
     private const uint TOKEN_QUERY = 0x0008;
+    private const uint TOKEN_ADJUST_PRIVILEGES = 0x0020;
+    private const uint TOKEN_ADJUST_DEFAULT = 0x0080;
+    private const uint TOKEN_ADJUST_SESSIONID = 0x0100;
     private const int TokenElevation = 20;
+    private const int TokenIntegrityLevel = 25;
+    private const int TokenUIAccess = 26;
+    private const int SecurityImpersonation = 2;
+    private const int TokenPrimary = 1;
+    private const uint CREATE_UNICODE_ENVIRONMENT = 0x00000400;
+    private const uint SE_PRIVILEGE_ENABLED = 0x00000002;
     private const uint DESKTOP_READOBJECTS = 0x0001;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct LUID { public uint LowPart; public int HighPart; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct TOKEN_PRIVILEGES
+    {
+        public uint PrivilegeCount;
+        public LUID Luid;
+        public uint Attributes;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct STARTUPINFO
+    {
+        public int cb;
+        public string? lpReserved;
+        public string? lpDesktop;
+        public string? lpTitle;
+        public int dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute, dwFlags;
+        public short wShowWindow, cbReserved2;
+        public IntPtr lpReserved2, hStdInput, hStdOutput, hStdError;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PROCESS_INFORMATION
+    {
+        public IntPtr hProcess;
+        public IntPtr hThread;
+        public uint dwProcessId;
+        public uint dwThreadId;
+    }
+
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GetCurrentProcess();
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetShellWindow();
 
     [DllImport("user32.dll")]
     private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsImmersiveProcess(IntPtr hProcess);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);
@@ -148,7 +374,33 @@ public sealed class ElevationService
     private static extern bool OpenProcessToken(IntPtr ProcessHandle, uint DesiredAccess, out IntPtr TokenHandle);
 
     [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool DuplicateTokenEx(
+        IntPtr hExistingToken, uint dwDesiredAccess, IntPtr lpTokenAttributes,
+        int ImpersonationLevel, int TokenType, out IntPtr phNewToken);
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool CreateProcessWithTokenW(
+        IntPtr hToken, uint dwLogonFlags, string? lpApplicationName, string? lpCommandLine,
+        uint dwCreationFlags, IntPtr lpEnvironment, string? lpCurrentDirectory,
+        ref STARTUPINFO lpStartupInfo, out PROCESS_INFORMATION lpProcessInformation);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
     private static extern bool GetTokenInformation(IntPtr TokenHandle, int TokenInformationClass, ref int TokenInformation, int TokenInformationLength, out int ReturnLength);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool GetTokenInformation(IntPtr TokenHandle, int TokenInformationClass, IntPtr TokenInformation, int TokenInformationLength, out int ReturnLength);
+
+    [DllImport("advapi32.dll")]
+    private static extern IntPtr GetSidSubAuthorityCount(IntPtr pSid);
+
+    [DllImport("advapi32.dll")]
+    private static extern IntPtr GetSidSubAuthority(IntPtr pSid, uint nSubAuthority);
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool LookupPrivilegeValueW(string? lpSystemName, string lpName, out LUID lpLuid);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool AdjustTokenPrivileges(IntPtr TokenHandle, bool DisableAllPrivileges, ref TOKEN_PRIVILEGES NewState, uint BufferLength, IntPtr PreviousState, IntPtr ReturnLength);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool CloseHandle(IntPtr hObject);

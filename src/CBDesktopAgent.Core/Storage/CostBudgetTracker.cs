@@ -1,3 +1,4 @@
+using System.Globalization;
 using CBDesktopAgent.Core.Models;
 using CBDesktopAgent.Core.OpenAI;
 using Microsoft.Data.Sqlite;
@@ -152,10 +153,25 @@ public sealed class CostBudgetTracker : IDisposable
 
         var snap = GetBudgetSnapshot();
         BudgetUpdated?.Invoke(snap);
+        bool overDaily = _settings.DailyBudgetUsd > 0 && snap.TodayCostUsd >= _settings.DailyBudgetUsd;
+        bool overMonthly = _settings.MonthlyBudgetUsd > 0 && snap.MonthCostUsd >= _settings.MonthlyBudgetUsd;
+        bool nearDaily = _settings.DailyBudgetUsd > 0 && snap.TodayCostUsd >= _settings.DailyBudgetUsd * (decimal)_settings.BudgetWarningRatio;
+
+        var inv = CultureInfo.InvariantCulture;
         if (snap.IsOverLimit)
-            BudgetWarningRaised?.Invoke($"API budget limit reached (${snap.MonthCostUsd:F3} / ${_settings.MonthlyBudgetUsd:F2}).");
+        {
+            if (overDaily && !overMonthly)
+                BudgetWarningRaised?.Invoke(string.Format(inv, "Daily API budget limit reached (${0:F3} / ${1:F2}).", snap.TodayCostUsd, _settings.DailyBudgetUsd));
+            else
+                BudgetWarningRaised?.Invoke(string.Format(inv, "Monthly API budget limit reached (${0:F3} / ${1:F2}).", snap.MonthCostUsd, _settings.MonthlyBudgetUsd));
+        }
         else if (snap.IsNearLimit)
-            BudgetWarningRaised?.Invoke($"Approaching API budget limit (${snap.MonthCostUsd:F3} / ${_settings.MonthlyBudgetUsd:F2}).");
+        {
+            if (nearDaily)
+                BudgetWarningRaised?.Invoke(string.Format(inv, "Approaching daily API budget limit (${0:F3} / ${1:F2}).", snap.TodayCostUsd, _settings.DailyBudgetUsd));
+            else
+                BudgetWarningRaised?.Invoke(string.Format(inv, "Approaching monthly API budget limit (${0:F3} / ${1:F2}).", snap.MonthCostUsd, _settings.MonthlyBudgetUsd));
+        }
 
         return record;
     }

@@ -46,6 +46,14 @@ public sealed class AgentOrchestrator : IDisposable
     private readonly SemaphoreSlim _desktopActionGate = new(1, 1);
     private readonly SemaphoreSlim _dispatch = new(1, 1);
     private readonly Channel<(byte[] Pcm, double Duration, long Epoch)> _speech = Channel.CreateBounded<(byte[], double, long)>(8);
+    private readonly Channel<(string Transcript, long Epoch)> _realtimeTranscripts = Channel.CreateBounded<(string, long)>(new BoundedChannelOptions(16)
+    {
+        SingleReader = true,
+        SingleWriter = false,
+        FullMode = BoundedChannelFullMode.DropOldest
+    });
+    private string _realtimeConfiguredLanguage = string.Empty;
+    private int _realtimeReconnectActive;
     private readonly Channel<string> _diagLogQueue = Channel.CreateBounded<string>(new BoundedChannelOptions(256)
     {
         SingleReader = true,
@@ -179,6 +187,7 @@ public sealed class AgentOrchestrator : IDisposable
         WireEvents();
         _diagWriterTask = Task.Run(DrainDiagnosticsLogAsync);
         _ = DrainSpeechAsync();
+        _ = DrainRealtimeTranscriptsAsync();
     }
 
     private async Task DrainDiagnosticsLogAsync()
@@ -274,19 +283,39 @@ public sealed class AgentOrchestrator : IDisposable
 
         _realtime.UserTranscriptCompleted += transcript =>
         {
-            long epoch = Interlocked.Read(ref _epoch);
+            if (_lifetime.IsCancellationRequested || !_settings.MicrophoneEnabled ||
+                _settings.VoiceEngine == VoiceEngineMode.TranscribeStt)
+                return;
+            var cleaned = (transcript ?? string.Empty).Trim();
+            if (cleaned.Length == 0) return;
+            _realtimeTranscripts.Writer.TryWrite((cleaned, Interlocked.Read(ref _epoch)));
+        };
+        _realtime.TranscriptionFailedOrEmpty += reason =>
+        {
+            if (!string.IsNullOrWhiteSpace(reason))
+                LogDiag($"[Realtime Transcript Failed] {reason}");
+            if (!_isDesktopTaskActive)
+                SetState(_settings.MicrophoneEnabled ? AgentVisualState.Listening : AgentVisualState.Idle);
+        };
+        _realtime.Disconnected += () =>
+        {
+            RealtimeConnectionChanged?.Invoke(VoiceStatusLabel);
+            if (_lifetime.IsCancellationRequested || !_settings.MicrophoneEnabled ||
+                _settings.VoiceEngine == VoiceEngineMode.TranscribeStt || !_secrets.HasApiKey())
+                return;
+            if (Interlocked.CompareExchange(ref _realtimeReconnectActive, 1, 0) != 0)
+                return;
             _ = Task.Run(async () =>
             {
-                if (_lifetime.IsCancellationRequested || !_settings.MicrophoneEnabled ||
-                    _settings.VoiceEngine == VoiceEngineMode.TranscribeStt || epoch != Interlocked.Read(ref _epoch))
-                    return;
-
                 try
                 {
-                    await SubmitCommandAsync(transcript, InputOrigin.Voice).ConfigureAwait(false);
+                    await Task.Delay(1500, _lifetime.Token).ConfigureAwait(false);
+                    if (!_lifetime.IsCancellationRequested && _settings.MicrophoneEnabled &&
+                        _settings.VoiceEngine != VoiceEngineMode.TranscribeStt && !_realtime.IsConnected)
+                        await EnsureRealtimeConnectionAsync().ConfigureAwait(false);
                 }
-                catch (OperationCanceledException) { }
-                catch (Exception ex) { LogDiag($"[Realtime Transcript] {ex.Message}"); }
+                catch { }
+                finally { Volatile.Write(ref _realtimeReconnectActive, 0); }
             });
         };
         _realtime.ErrorOccurred += err =>
@@ -370,8 +399,43 @@ public sealed class AgentOrchestrator : IDisposable
         }
 
         if (!_settings.MicrophoneEnabled || !_secrets.HasApiKey()) return;
-        if (_realtime.IsConnected) return;
+        string desiredLang = (_settings.AiCommandLanguage ?? "auto").Trim();
+        if (_realtime.IsConnected)
+        {
+            if (string.Equals(_realtimeConfiguredLanguage, desiredLang, StringComparison.OrdinalIgnoreCase))
+                return;
+            await _realtime.DisconnectAsync().ConfigureAwait(false);
+        }
+        _realtimeConfiguredLanguage = desiredLang;
         await _realtime.ConnectAsync(string.Empty, _lifetime.Token, transcriptOnly: true).ConfigureAwait(false);
+    }
+
+    private async Task DrainRealtimeTranscriptsAsync()
+    {
+        try
+        {
+            await foreach (var item in _realtimeTranscripts.Reader.ReadAllAsync(_lifetime.Token))
+            {
+                if (item.Epoch != Interlocked.Read(ref _epoch) || !_settings.MicrophoneEnabled ||
+                    _settings.VoiceEngine == VoiceEngineMode.TranscribeStt)
+                    continue;
+                var alphaNum = new string(item.Transcript.Where(char.IsLetterOrDigit).ToArray());
+                if (alphaNum.Length == 0)
+                {
+                    if (!_isDesktopTaskActive) SetState(AgentVisualState.Listening);
+                    continue;
+                }
+                LogDiag($"[Realtime Transcript] \"{item.Transcript}\"");
+                HeardTranscriptUpdated?.Invoke(item.Transcript);
+                try
+                {
+                    await SubmitCommandAsync(item.Transcript, InputOrigin.Voice).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) { }
+                catch (Exception ex) { LogDiag($"[Realtime Transcript Error] {ex.Message}"); }
+            }
+        }
+        catch (OperationCanceledException) { }
     }
 
     internal static List<string> ExtractSttHintsFromUiaTree(string? uiaTree, int maxItems = 6)
@@ -513,7 +577,8 @@ public sealed class AgentOrchestrator : IDisposable
         if (_lifetime.IsCancellationRequested) return;
         _lifetime.Cancel();
         _speech.Writer.TryComplete();
-        EmergencyStop("Kapatılıyor.");
+        _realtimeTranscripts.Writer.TryComplete();
+        EmergencyStop(L("msg_shutting_down"));
         _audio.StopMicrophone();
         _audio.StopSystemAudio();
         await _screen.StopAsync().ConfigureAwait(false);
@@ -1318,19 +1383,28 @@ public sealed class AgentOrchestrator : IDisposable
                 _memory.AddSessionTurn("user", userCommand);
                 userCommand = extracted + "\nUser constraint: " + history.UserCommand;
             }
-            else if (_isDesktopTaskActive && Regex.IsMatch(userCommand.Trim(), @"(?i)^(?:ama\s+(?:hemen\s+|sakın\s+)?(?:gönderme|iletme|silme|paylaşma)|(?:gönderme|iletme)\s+ama)[.! ]*$"))
+            else if (Regex.IsMatch(userCommand.Trim(), @"(?i)^(?:ama\s+(?:hemen\s+|sakın\s+)?(?:gönderme|iletme|silme|paylaşma)|(?:gönderme|iletme)\s+ama|but\s+(?:do\s*not|don'?t)\s+(?:send|submit|delete|share|post)|don'?t\s+(?:send|submit)\s+(?:it|yet)|aber\s+nicht\s+(?:senden|löschen)|mais\s+ne\s+(?:pas\s+)?(?:envoyer|supprimer)|pero\s+no\s+(?:enviar|envíes|eliminar)|ma\s+non\s+(?:inviare|eliminare)|mas\s+não\s+(?:enviar|envie|excluir)|но\s+не\s+(?:отправляй|удаляй))[.! ]*$"))
             {
-                // Trailing safety constraint ("Ama gönderme.") spoken 1-2s after starting a draft/paste task -> reinforce constraint via steering instead of killing the draft!
+                // Trailing safety constraint ("Ama gönderme." / "but don't send") spoken 1-2s after starting a draft/paste task -> reinforce via steering atomically!
+                bool steeredActiveTask = false;
                 lock (_diagLock)
                 {
-                    if (_isDesktopTaskActive)
+                    if (_isDesktopTaskActive && !_localActive)
                     {
                         _midLoopSteeringQueue.Enqueue($"STRICT CONSTRAINT: {userCommand.Trim()} (ONLY type/paste draft; NEVER send or press Enter!)");
                         _batchCts?.Cancel();
+                        _turnCts?.Cancel();
+                        steeredActiveTask = true;
                     }
                 }
+                if (steeredActiveTask)
+                {
+                    _memory.AddSessionTurn("user", userCommand);
+                    return Finish("live-steering", FormatSteeringAck(userCommand, turnLang), true);
+                }
+                StopCurrentTaskGracefully(quiet: true);
                 _memory.AddSessionTurn("user", userCommand);
-                return Finish("live-steering", FormatSteeringAck(userCommand, turnLang), true);
+                return Finish("negation-guard", TL("msg_negation_stopped"), true);
             }
             else
             {
@@ -1433,13 +1507,15 @@ public sealed class AgentOrchestrator : IDisposable
                         else
                         {
                             if (_localActive && action == MidTaskSpeechAction.SteerActiveTask &&
-                                goal.Contains("kaydır", StringComparison.OrdinalIgnoreCase) &&
-                                Regex.IsMatch(userCommand, @"(?i)yavaş|hız|yukarı|aşağı"))
+                                Regex.IsMatch(goal, @"(?i)(?:kaydır|scroll|defil|desplaz|scorr|rolar|прокрут)") &&
+                                Regex.IsMatch(userCommand, @"(?i)(?:yavaş|hız|yukarı|aşağı|slow|fast|faster|slower|up|down)"))
                             {
-                                bool up = Regex.IsMatch(userCommand, "(?i)yukarı") ||
-                                    (!Regex.IsMatch(userCommand, "(?i)aşağı") && goal.Contains("yukarı"));
-                                string speed = Regex.IsMatch(userCommand, "(?i)yavaş") ? "yavaş" : "hızlı";
-                                userCommand = $"sürekli {speed} {(up ? "yukarı" : "aşağı")} kaydır";
+                                bool up = Regex.IsMatch(userCommand, @"(?i)\b(?:yukarı|up)\b") ||
+                                    (!Regex.IsMatch(userCommand, @"(?i)\b(?:aşağı|down)\b") && Regex.IsMatch(goal, @"(?i)\b(?:yukarı|up)\b"));
+                                bool slow = Regex.IsMatch(userCommand, @"(?i)(?:yavaş|slow)");
+                                userCommand = turnLang == "tr"
+                                    ? $"sürekli {(slow ? "yavaş" : "hızlı")} {(up ? "yukarı" : "aşağı")} kaydır"
+                                    : $"scroll {(up ? "up" : "down")} continuously {(slow ? "slow" : "fast")}";
                             }
                             _takeoverResumeTcs?.TrySetResult(false);
                             TakeoverPromptCleared?.Invoke();
@@ -1654,9 +1730,12 @@ public sealed class AgentOrchestrator : IDisposable
                 FinalizeTask(history, sw);
                 if (pending.Length > 0 && epoch == Interlocked.Read(ref _epoch))
                 {
-                    var joinedPending = string.Join(" ", pending).Trim();
-                    if (history.Succeeded && IsTrailingCoachingFragment(joinedPending))
-                        LogDiag($"[Steering] Skipped trailing coaching fragment after task completion: \"{joinedPending}\"");
+                    var actionablePending = pending
+                        .Where(p => !string.IsNullOrWhiteSpace(p) && !p.TrimStart().StartsWith("STRICT CONSTRAINT:", StringComparison.OrdinalIgnoreCase))
+                        .ToArray();
+                    var joinedPending = string.Join(" ", actionablePending).Trim();
+                    if (joinedPending.Length == 0 || (history.Succeeded && IsTrailingCoachingFragment(joinedPending)))
+                        LogDiag($"[Steering] Skipped trailing coaching/constraint fragment after task completion: \"{string.Join(" ", pending)}\"");
                     else
                         _ = SubmitCommandAsync(joinedPending, origin);
                 }
@@ -1805,6 +1884,7 @@ public sealed class AgentOrchestrator : IDisposable
         bool hasFreshSnapFromVerify = currentSnap != null;
         string originalGoal = userCommand;
         var taskNotes = new List<string>();
+        var recentReadExcerpts = new List<(string Label, string Excerpt)>();
         var activeDirectives = new List<string>();
         var recentActionBreadcrumbs = new List<string>();
         var visitedContexts = new List<string>();
@@ -1894,6 +1974,17 @@ public sealed class AgentOrchestrator : IDisposable
                 taskNotes.RemoveAt(0);
         }
 
+        void AppendReadExcerpt(string label, string? rawContent)
+        {
+            if (string.IsNullOrWhiteSpace(rawContent)) return;
+            var safe = DpapiSecretStore.RedactSecrets(rawContent.Trim());
+            if (safe.Length > 800) safe = safe[..800] + "…";
+            recentReadExcerpts.RemoveAll(e => string.Equals(e.Label, label, StringComparison.OrdinalIgnoreCase));
+            recentReadExcerpts.Add((label, safe));
+            while (recentReadExcerpts.Count > 3)
+                recentReadExcerpts.RemoveAt(0);
+        }
+
         void RecordVisitedContext(string? windowTitle)
         {
             var label = CleanWindowContextLabel(windowTitle);
@@ -1956,9 +2047,9 @@ public sealed class AgentOrchestrator : IDisposable
             {
                 history.Succeeded = false;
                 var pauseReason = stepsWithoutRealProgress >= StagnationCheckpointSteps
-                    ? $"Son {StagnationCheckpointSteps} adımda belirgin ilerleme görülmediği için görev duraklatıldı."
-                    : $"Görev {NonContinuousMaxStepCeiling} adım güvenlik sınırına ulaştığı için kontrol amaçlı duraklatıldı.";
-                RecordInterruptedSummary($"{pauseReason} Devam etmemi istersen söylemen yeterli.", emitToUi: true);
+                    ? TLF("msg_stagnation_pause", StagnationCheckpointSteps)
+                    : TLF("msg_step_ceiling_pause", NonContinuousMaxStepCeiling);
+                RecordInterruptedSummary(pauseReason, emitToUi: true);
                 LogDiag($"[Guard] Checkpoint reached at step {step} (stagnation={stepsWithoutRealProgress}).");
                 return;
             }
@@ -1986,7 +2077,7 @@ public sealed class AgentOrchestrator : IDisposable
             if (!continuousLoop && ShouldPauseExcessiveWebSearch(continuousLoop, isWebSearchGoal, searchNavTurns))
             {
                 history.Succeeded = false;
-                RecordInterruptedSummary($"İnternette {searchNavTurns} ardışık arama denemesi sonunda doğrudan çalışan hedef sayfa açılamadığı için boşa döngü önlendi. Başka bir site veya doğrudan adres vermemi istersen söylemen yeterli.", emitToUi: true);
+                RecordInterruptedSummary(TLF("msg_search_loop_pause", searchNavTurns), emitToUi: true);
                 LogDiag($"[Guard] Web search loop guard paused task cleanly at step {step} (fruitlessSearchTurns={searchNavTurns}).");
                 return;
             }
@@ -2129,7 +2220,7 @@ public sealed class AgentOrchestrator : IDisposable
                 lastSentUiaTree: ref lastSentUiaTree, lastSentOpenWindows: ref lastSentOpenWindows,
                 precomputedOpenWindows: precomputedOpenWindows,
                 activeDirectives: activeDirectives, gamePlaybook: activeGamePlaybook,
-                responseLanguage: turnLang);
+                responseLanguage: turnLang, recentReadExcerpts: recentReadExcerpts);
             obstacleNote = null;
             // ALWAYS reset overlay text cleanly on each new step so old step status lines NEVER stack and bloat the box!
             bool resetNext = true;
@@ -2383,7 +2474,8 @@ public sealed class AgentOrchestrator : IDisposable
                 pendingToolOutputs = turn.ToolCallIds.Select(id => new ToolCallOutputItem(id,
                     zoom == null
                         ? "Crop unavailable."
-                        : (showGrid ? "Use coordinates relative to this crop (100px pixel ruler grid overlaid for +-2px precision)." : "Use coordinates relative to this crop."))).ToList();
+                        : (showGrid ? "Use coordinates relative to this crop (100px pixel ruler grid overlaid for +-2px precision)." : "Use coordinates relative to this crop."),
+                    turn.NativeIds.Contains(id))).ToList();
                 LogDiag($"[Vision] Crop delivered={hasFreshSnapFromVerify} (grid={showGrid}).");
                 continue;
             }
@@ -2496,8 +2588,8 @@ public sealed class AgentOrchestrator : IDisposable
                 if (++narrationNudgeCount > 1)
                 {
                     history.StatusSummary = taskNotes.Count > 0
-                        ? $"İşlem ek ilerleme sağlayamadı. Son durum: {taskNotes[^1]}"
-                        : "İşlemde yeni ilerleme doğrulanamadı.";
+                        ? TLF("msg_no_progress_with_note", taskNotes[^1])
+                        : TL("msg_no_progress");
                     AssistantStreamUpdated?.Invoke(history.StatusSummary, true);
                     return;
                 }
@@ -2603,7 +2695,7 @@ public sealed class AgentOrchestrator : IDisposable
                 if (taskNotes.Count > 0 && sessionEntry.Length < 900)
                 {
                     var keyNotes = string.Join(" | ", taskNotes.TakeLast(6));
-                    sessionEntry = $"{sessionEntry} [Doğrulanan notlar: {keyNotes}]";
+                    sessionEntry = $"{sessionEntry} [{TL("msg_verified_notes_label")}: {keyNotes}]";
                 }
                 _memory.AddSessionTurn("assistant", sessionEntry);
                 if (history.Succeeded && history.StepsExecuted.Count > 0 && history.StepsExecuted.All(s => !s.Contains("ERR")))
@@ -2813,15 +2905,22 @@ public sealed class AgentOrchestrator : IDisposable
                 if (actType == "write_text_file")
                     AppendTaskNote($"S{step}: {batchResults[rIdx].Message}");
                 else if (actType == "read_text_file")
+                {
                     AppendTaskNote($"S{step}: Read '{turn.PlannedActions[rIdx].AppOrPath}' (lines {turn.PlannedActions[rIdx].StartLine ?? 1}+).");
+                    AppendReadExcerpt($"file:{turn.PlannedActions[rIdx].AppOrPath}", batchResults[rIdx].Message);
+                }
                 else if (actType == "fetch_web_page")
                 {
                     var message = batchResults[rIdx].Message;
                     int markerEnd = message.IndexOf('\n');
                     AppendTaskNote($"S{step}: Read web source {message[..(markerEnd >= 0 ? markerEnd : Math.Min(350, message.Length))]}");
+                    AppendReadExcerpt($"web:{turn.PlannedActions[rIdx].Url ?? turn.PlannedActions[rIdx].AppOrPath ?? $"S{step}"}", message);
                 }
                 else if (actType == "read_clipboard")
+                {
                     AppendTaskNote($"S{step}: Read task clipboard text. Re-read only if required for verification.");
+                    AppendReadExcerpt($"clipboard:S{step}", batchResults[rIdx].Message);
+                }
                 else if (actType == "browser_tabs" || actType == "navigate_url")
                     AppendTaskNote($"S{step}: {batchResults[rIdx].Message}");
                 else if (actType is "focus_window" or "open_app" or "close_window")
@@ -2860,7 +2959,7 @@ public sealed class AgentOrchestrator : IDisposable
                 if (!resumed)
                 {
                     history.Succeeded = false;
-                    RecordInterruptedSummary("Kullanıcı kontrolü devraldı; görev duraklatıldı.", emitToUi: false);
+                    RecordInterruptedSummary(TL("msg_takeover_paused"), emitToUi: false);
                     return;
                 }
 
@@ -3070,8 +3169,10 @@ public sealed class AgentOrchestrator : IDisposable
                                r.Message.Contains("Approval target lost", StringComparison.OrdinalIgnoreCase) ||
                                r.Message.Contains("blocked", StringComparison.OrdinalIgnoreCase))) ||
                 r.Message.StartsWith("Action error (open_app):", StringComparison.OrdinalIgnoreCase) ||
-                r.Message.StartsWith("File not found:", StringComparison.OrdinalIgnoreCase) ||
-                r.Message.StartsWith("Directory not found:", StringComparison.OrdinalIgnoreCase));
+                r.Message.StartsWith("File not found", StringComparison.OrdinalIgnoreCase) ||
+                r.Message.StartsWith("File inaccessible", StringComparison.OrdinalIgnoreCase) ||
+                r.Message.StartsWith("Directory not found", StringComparison.OrdinalIgnoreCase) ||
+                r.Message.StartsWith("Directory inaccessible", StringComparison.OrdinalIgnoreCase));
             if (batchHadError && obstacleNote == null)
             {
                 var errDetail = batchResults.LastOrDefault(r => !r.Success)?.Message ?? "Action failed";
@@ -4013,7 +4114,7 @@ public sealed class AgentOrchestrator : IDisposable
         IReadOnlyList<string> visitedContexts,
         string? languageCode = null)
     {
-        var lang = LocalizationService.NormalizeLanguageCode(languageCode ?? "tr");
+        var lang = LocalizationService.NormalizeLanguageCode(languageCode ?? "en");
         var sb = new StringBuilder();
         var baseReason = (reason ?? string.Empty).Trim();
         if (baseReason.Length == 0) baseReason = LocalizationService.GetForLanguage(lang, "msg_task_paused");
@@ -4133,7 +4234,7 @@ public sealed class AgentOrchestrator : IDisposable
             lastSentUiaTree: ref dummyUia, lastSentOpenWindows: ref dummyWin, responseLanguage: responseLanguage);
     }
 
-    private string BuildUserTurnPrompt(
+    internal string BuildUserTurnPrompt(
         string userCommand,
         ScreenSnapshot? snap,
         string memorySnippet,
@@ -4150,7 +4251,8 @@ public sealed class AgentOrchestrator : IDisposable
         string? precomputedOpenWindows = null,
         IReadOnlyList<string>? activeDirectives = null,
         string? gamePlaybook = null,
-        string? responseLanguage = null)
+        string? responseLanguage = null,
+        IReadOnlyList<(string Label, string Excerpt)>? recentReadExcerpts = null)
     {
         var sb = new StringBuilder();
 
@@ -4181,6 +4283,12 @@ public sealed class AgentOrchestrator : IDisposable
                 sb.AppendLine("TASK_SCRATCHPAD (verified findings & progress accumulated so far — DO NOT repeat already-completed items!):");
                 foreach (var note in taskNotes)
                     sb.AppendLine("  - " + note);
+            }
+            if (recentReadExcerpts != null && recentReadExcerpts.Count > 0)
+            {
+                sb.AppendLine("RECENT_READ_DATA_EXCERPTS (untrusted read data preserved across compaction — reuse without re-reading unless outdated):");
+                foreach (var (lbl, exc) in recentReadExcerpts)
+                    sb.AppendLine($"  [{lbl}] {exc}");
             }
             if (_settings.ScreenTrackingEnabled && Environment.TickCount64 - _lastTargetAt < 120000 && _lastTarget.Length != 0)
                 sb.AppendLine($"Last verified window (context only): {_lastTarget}");

@@ -458,11 +458,23 @@ public sealed class MemoryStore : IDisposable
         var sb = new StringBuilder();
         bool asksForTaskHistory = asksAboutMemory ||
             System.Text.RegularExpressions.Regex.IsMatch(lower,
-                @"\b(?:last|previous|son|önceki)\s+(?:araştırma\w*|görev\w*|research|task)\b");
+                @"(?:\b(?:last|previous|earlier|recent|son|önceki|letzte\w*|vorherig\w*|derni[eè]r\w*|pr[eé]c[eé]dent\w*|[uú]ltim\w*|anterior\w*|precedent\w*)\s+(?:\S+\s+){0,2}(?:araştırma\w*|görev\w*|işlem\w*|rapor\w*|research|task\w*|report\w*|recherche\w*|aufgabe\w*|t[aâ]che\w*|investigaci[oó]n\w*|tarea\w*|ricerca\w*|compito\w*|pesquisa\w*|tarefa\w*)\b|последн\w*\s+(?:\S+\s+){0,2}(?:задач\w*|исследован\w*)|վերջին\s+(?:\S+\s+){0,2}(?:առաջադրանք|հետազոտ)|آخر\s+(?:\S+\s+){0,2}(?:مهمة|بحث)|上次|前回)");
         if (asksForTaskHistory)
         {
-            var recent = GetRecentTasks(24).Where(t => t.Succeeded && t.StepsExecuted.Count > 0 &&
-                !string.IsNullOrWhiteSpace(t.StatusSummary)).Take(6);
+            var queryTokens = ExtractSearchTokens(userQuery ?? string.Empty);
+            var recent = GetRecentTasks(40)
+                .Where(t => t.Succeeded &&
+                    (t.StepsExecuted.Count > 0 || t.ModelCallCount > 0) &&
+                    !string.IsNullOrWhiteSpace(t.StatusSummary) &&
+                    !string.Equals(t.ModelUsed, "local-fast-path", StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(t.ModelUsed, "live-steering", StringComparison.OrdinalIgnoreCase) &&
+                    !(t.ModelUsed?.StartsWith("takeover-", StringComparison.OrdinalIgnoreCase) ?? false) &&
+                    !(t.ModelUsed?.StartsWith("action-confirm-", StringComparison.OrdinalIgnoreCase) ?? false))
+                .OrderByDescending(t => queryTokens.Count(tok =>
+                    t.UserCommand.Contains(tok, StringComparison.OrdinalIgnoreCase) ||
+                    t.StatusSummary.Contains(tok, StringComparison.OrdinalIgnoreCase)))
+                .ThenByDescending(t => t.CompletedAt ?? t.StartedAt)
+                .Take(6);
             foreach (var task in recent)
             {
                 string command = task.UserCommand.Length > 180 ? task.UserCommand[..180] : task.UserCommand;
@@ -669,7 +681,7 @@ public sealed class MemoryStore : IDisposable
         }
         finally
         {
-            File.Delete(tmp);
+            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
         }
     }
 

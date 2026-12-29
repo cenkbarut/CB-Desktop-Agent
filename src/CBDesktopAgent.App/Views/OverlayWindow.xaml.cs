@@ -349,9 +349,19 @@ public partial class OverlayWindow : Window
         LblTakeoverText.Text = _loc["takeover_notice"];
         BtnLeaveToAgent.Content = _loc["btn_leave_to_agent"];
         BtnContinueMyself.Content = _loc["btn_continue_myself"];
+        LblConfirmTitle.Text = _loc["confirm_title_default"];
         BtnApproveAction.Content = _loc["btn_approve"];
         BtnRejectAction.Content = _loc["btn_reject"];
         BtnSendText.Content = _loc["btn_send"];
+        LblState.Text = _loc[_visualState switch
+        {
+            AgentVisualState.Listening => "state_listening",
+            AgentVisualState.Thinking => "state_thinking",
+            AgentVisualState.Acting => "state_acting",
+            AgentVisualState.WaitingUser => "state_waiting",
+            AgentVisualState.ErrorOrStopped => "state_stopped",
+            _ => "state_idle"
+        }];
         if (_displayedText.Length == 0)
             TxtStreamResponse.Text = _loc["greeting_ready"];
     }
@@ -427,7 +437,7 @@ public partial class OverlayWindow : Window
         if (state is AgentVisualState.Idle or AgentVisualState.Listening or AgentVisualState.ErrorOrStopped)
         {
             _isStreaming = false;
-            if (_pendingChars.Count == 0)
+            if (_pendingChars.Count == 0 && _displayedText.Length > 0)
                 TxtStreamResponse.Text = _displayedText.ToString();
         }
     }

@@ -19,11 +19,24 @@ public static class OpenAiPricingCatalog
 {
     public const string PricingVerificationDate = "2026-12-26";
     public const decimal TranscribePerMinuteUsd = 0.0045m; // Verified 2026 OpenAI gpt-transcribe rate
+    public const decimal MiniTranscribePerMinuteUsd = 0.0030m; // OpenAI gpt-4o-mini-transcribe rate
+    public const decimal WhisperPerMinuteUsd = 0.0060m; // OpenAI whisper-1 fallback rate
 
     public static decimal EstimateTranscriptionCostUsd(double durationSeconds)
+        => EstimateTranscriptionCostUsd(durationSeconds, null);
+
+    public static decimal EstimateTranscriptionCostUsd(double durationSeconds, string? modelId)
     {
         if (durationSeconds <= 0) return 0m;
-        return Math.Round((decimal)(durationSeconds / 60.0) * TranscribePerMinuteUsd, 6, MidpointRounding.AwayFromZero);
+        decimal perMin = TranscribePerMinuteUsd;
+        if (!string.IsNullOrWhiteSpace(modelId))
+        {
+            if (modelId.Contains("mini-transcribe", StringComparison.OrdinalIgnoreCase))
+                perMin = MiniTranscribePerMinuteUsd;
+            else if (modelId.Contains("whisper", StringComparison.OrdinalIgnoreCase))
+                perMin = WhisperPerMinuteUsd;
+        }
+        return Math.Round((decimal)(durationSeconds / 60.0) * perMin, 6, MidpointRounding.AwayFromZero);
     }
 
     private static readonly Dictionary<string, ModelRates> Rates = new(StringComparer.OrdinalIgnoreCase)
@@ -66,17 +79,25 @@ public static class OpenAiPricingCatalog
     public static decimal EstimateCostUsd(UsageRecord usage)
     {
         var r = GetRates(usage.ModelId);
-        long uncachedInput = Math.Max(0, usage.InputTokens - usage.CachedInputTokens);
-        long uncachedAudio = Math.Max(0, usage.AudioInputTokens - usage.AudioCachedTokens);
+        long totalIn = Math.Max(0, usage.InputTokens);
+        long cachedIn = Math.Clamp(usage.CachedInputTokens, 0, totalIn);
+        long uncachedInput = totalIn - cachedIn;
+
+        long totalAudio = Math.Max(0, usage.AudioInputTokens);
+        long cachedAudio = Math.Clamp(usage.AudioCachedTokens, 0, totalAudio);
+        long uncachedAudio = totalAudio - cachedAudio;
+
+        long outTokens = Math.Max(0, usage.OutputTokens);
+        long imgTokens = Math.Max(0, usage.ImageInputTokens);
 
         // Reasoning tokens are billed as output tokens per OpenAI spec
         decimal cost =
             (uncachedInput * r.InputPerMillionUsd / 1_000_000m) +
-            (usage.CachedInputTokens * r.CachedInputPerMillionUsd / 1_000_000m) +
-            (usage.OutputTokens * r.OutputPerMillionUsd / 1_000_000m) +
+            (cachedIn * r.CachedInputPerMillionUsd / 1_000_000m) +
+            (outTokens * r.OutputPerMillionUsd / 1_000_000m) +
             (uncachedAudio * r.AudioInputPerMillionUsd / 1_000_000m) +
-            (usage.AudioCachedTokens * r.AudioCachedPerMillionUsd / 1_000_000m) +
-            (usage.ImageInputTokens * r.ImageInputPerMillionUsd / 1_000_000m);
+            (cachedAudio * r.AudioCachedPerMillionUsd / 1_000_000m) +
+            (imgTokens * r.ImageInputPerMillionUsd / 1_000_000m);
 
         return Math.Round(cost, 6, MidpointRounding.AwayFromZero);
     }

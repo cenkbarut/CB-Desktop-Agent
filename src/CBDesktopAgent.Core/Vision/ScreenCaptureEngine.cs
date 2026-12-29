@@ -20,7 +20,10 @@ namespace CBDesktopAgent.Core.Vision;
 /// </summary>
 public sealed class ScreenCaptureEngine : IDisposable
 {
+    private sealed record ExternalWindowIdentity(IntPtr Hwnd, string Title, string ProcessName);
+
     private readonly AppSettings _settings;
+    private readonly Security.ElevationService _elevation = new();
     private readonly object _lock = new();
     private CancellationTokenSource? _cts;
     private Task? _loopTask;
@@ -36,6 +39,7 @@ public sealed class ScreenCaptureEngine : IDisposable
     private IntPtr _watcherLastHwnd;
     private string _watcherLastTitle = string.Empty;
     private ulong _watcherLastHash;
+    private ExternalWindowIdentity _lastExternal = new(IntPtr.Zero, string.Empty, string.Empty);
     private OcrEngine? _ocrEngine;
 
     public event Action<ScreenSnapshot>? FrameCaptured;
@@ -48,12 +52,17 @@ public sealed class ScreenCaptureEngine : IDisposable
     /// </summary>
     public static IntPtr OverlayWindowHandle { get; set; }
 
-    public double CurrentMeasuredFps => _measuredFps;
+    public double CurrentMeasuredFps { get { lock (_lock) return _measuredFps; } }
     public long ScreenEpoch => Interlocked.Read(ref _screenEpoch);
     public ScreenSnapshot? LatestSnapshot { get { lock (_lock) return _latestSnapshot; } }
-    public IntPtr LastExternalWindowHandle { get; private set; }
-    public string LastExternalWindowTitle { get; private set; } = string.Empty;
-    public string LastExternalProcessName { get; private set; } = string.Empty;
+    public IntPtr LastExternalWindowHandle => Volatile.Read(ref _lastExternal).Hwnd;
+    public string LastExternalWindowTitle => Volatile.Read(ref _lastExternal).Title;
+    public string LastExternalProcessName => Volatile.Read(ref _lastExternal).ProcessName;
+
+    private void RecordExternalWindow(IntPtr hwnd, string title, string procName)
+        => Volatile.Write(ref _lastExternal, new ExternalWindowIdentity(hwnd, title, procName));
+
+    private ExternalWindowIdentity ReadExternalWindow() => Volatile.Read(ref _lastExternal);
 
     public ScreenCaptureEngine(AppSettings settings)
     {
@@ -83,23 +92,35 @@ public sealed class ScreenCaptureEngine : IDisposable
 
     public void Start()
     {
-        if (_loopTask != null) return;
-        _cts = new CancellationTokenSource();
-        _loopTask = Task.Run(() => CaptureLoopAsync(_cts.Token));
+        lock (_lock)
+        {
+            if (_loopTask != null && !_loopTask.IsCompleted) return;
+            _cts?.Dispose();
+            _cts = new CancellationTokenSource();
+            var token = _cts.Token;
+            _loopTask = Task.Run(() => CaptureLoopAsync(token));
+        }
     }
 
     public async Task StopAsync()
     {
-        if (_cts == null) return;
-        _cts.Cancel();
-        lock (_lock) _latestSnapshot = null;
-        if (_loopTask != null)
+        CancellationTokenSource? cts;
+        Task? loopTask;
+        lock (_lock)
         {
-            try { await _loopTask.ConfigureAwait(false); } catch { }
+            cts = _cts;
+            loopTask = _loopTask;
+            _cts = null;
+            _loopTask = null;
+            _latestSnapshot = null;
         }
-        _cts.Dispose();
-        _cts = null;
-        _loopTask = null;
+        if (cts == null) return;
+        try { cts.Cancel(); } catch { }
+        if (loopTask != null)
+        {
+            try { await loopTask.ConfigureAwait(false); } catch { }
+        }
+        cts.Dispose();
     }
 
     internal static bool ShouldUseLightweightWatcher(AgentVisualState mode)
@@ -159,27 +180,19 @@ public sealed class ScreenCaptureEngine : IDisposable
 
     private void CaptureLightweightProbe(CancellationToken ct)
     {
-        if (ct.IsCancellationRequested || !_settings.ScreenTrackingEnabled || new Security.ElevationService().IsSecureDesktopActive())
+        if (ct.IsCancellationRequested || !_settings.ScreenTrackingEnabled || _elevation.IsSecureDesktopActive())
             return;
 
         var (hwnd, title, procName) = GetActiveWindowInfo();
         if (hwnd != IntPtr.Zero && !IsSystemShellWindow(hwnd, title, procName))
-        {
-            LastExternalWindowHandle = hwnd;
-            LastExternalWindowTitle = title;
-            LastExternalProcessName = procName;
-        }
+            RecordExternalWindow(hwnd, title, procName);
 
         bool changed = hwnd != _watcherLastHwnd || !string.Equals(title, _watcherLastTitle, StringComparison.Ordinal);
         if (!changed)
         {
             var bounds = ResolveCaptureBounds();
-            if (bounds.Width > 0 && bounds.Height > 0)
+            if (bounds.Width > 0 && bounds.Height > 0 && TryCaptureDownscaledProbeHash(bounds, out ulong hash))
             {
-                using var rawBmp = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format24bppRgb);
-                using (var g = Graphics.FromImage(rawBmp))
-                    g.CopyFromScreen(bounds.Left, bounds.Top, 0, 0, bounds.Size, CopyPixelOperation.SourceCopy);
-                var (hash, _, _) = ComputeHashAndDiffFromBitmap(rawBmp, null);
                 if (_watcherLastHash != 0 && System.Numerics.BitOperations.PopCount(hash ^ _watcherLastHash) >= 10)
                     changed = true;
                 _watcherLastHash = hash;
@@ -273,15 +286,17 @@ public sealed class ScreenCaptureEngine : IDisposable
         // Never treat our own CBDesktopAgent overlay or Windows taskbar/Start shell chrome as the user's target application!
         if (hwnd != IntPtr.Zero && !IsSystemShellWindow(hwnd, title, procName))
         {
-            LastExternalWindowHandle = hwnd;
-            LastExternalWindowTitle = title;
-            LastExternalProcessName = procName;
+            RecordExternalWindow(hwnd, title, procName);
         }
-        else if (string.Equals(procName, "CBDesktopAgent", StringComparison.OrdinalIgnoreCase) && LastExternalWindowHandle != IntPtr.Zero)
+        else if (string.Equals(procName, "CBDesktopAgent", StringComparison.OrdinalIgnoreCase))
         {
-            hwnd = LastExternalWindowHandle;
-            title = LastExternalWindowTitle;
-            procName = LastExternalProcessName;
+            var ext = ReadExternalWindow();
+            if (ext.Hwnd != IntPtr.Zero)
+            {
+                hwnd = ext.Hwnd;
+                title = ext.Title;
+                procName = ext.ProcessName;
+            }
         }
         string ocrText = string.Empty;
         if (includeOcr && _ocrEngine != null && !ct.IsCancellationRequested)
@@ -301,7 +316,7 @@ public sealed class ScreenCaptureEngine : IDisposable
             VirtualTop = bounds.Top,
             VirtualWidth = bounds.Width,
             VirtualHeight = bounds.Height,
-            DpiScale = hwnd == IntPtr.Zero ? GetPrimaryDpiScale() : Math.Max(1.0, GetDpiForWindow(hwnd) / 96.0),
+            DpiScale = ResolveDpiScaleForWindow(hwnd),
             ActiveWindowHandle = hwnd,
             ActiveWindowTitle = title,
             ActiveProcessName = procName,
@@ -355,7 +370,7 @@ public sealed class ScreenCaptureEngine : IDisposable
     /// </summary>
     public ScreenSnapshot? CaptureRegionalCrop(int screenX, int screenY, int cropWidth = 640, int cropHeight = 400, bool showGrid = false)
     {
-        if (!_settings.ScreenTrackingEnabled || new Security.ElevationService().IsSecureDesktopActive()) return null;
+        if (!_settings.ScreenTrackingEnabled || _elevation.IsSecureDesktopActive()) return null;
         var sw = Stopwatch.StartNew();
         var vBounds = System.Windows.Forms.Screen.FromPoint(new Point(screenX, screenY)).Bounds;
         cropWidth = Math.Clamp(cropWidth, 1, vBounds.Width);
@@ -379,15 +394,17 @@ public sealed class ScreenCaptureEngine : IDisposable
         // Never treat our own CBDesktopAgent overlay or Windows shell chrome as the user's target application!
         if (hwnd != IntPtr.Zero && !IsSystemShellWindow(hwnd, title, procName))
         {
-            LastExternalWindowHandle = hwnd;
-            LastExternalWindowTitle = title;
-            LastExternalProcessName = procName;
+            RecordExternalWindow(hwnd, title, procName);
         }
-        else if (string.Equals(procName, "CBDesktopAgent", StringComparison.OrdinalIgnoreCase) && LastExternalWindowHandle != IntPtr.Zero)
+        else if (string.Equals(procName, "CBDesktopAgent", StringComparison.OrdinalIgnoreCase))
         {
-            hwnd = LastExternalWindowHandle;
-            title = LastExternalWindowTitle;
-            procName = LastExternalProcessName;
+            var ext = ReadExternalWindow();
+            if (ext.Hwnd != IntPtr.Zero)
+            {
+                hwnd = ext.Hwnd;
+                title = ext.Title;
+                procName = ext.ProcessName;
+            }
         }
         sw.Stop();
 
@@ -400,7 +417,7 @@ public sealed class ScreenCaptureEngine : IDisposable
             VirtualTop = vBounds.Top,
             VirtualWidth = vBounds.Width,
             VirtualHeight = vBounds.Height,
-            DpiScale = hwnd == IntPtr.Zero ? GetPrimaryDpiScale() : Math.Max(1.0, GetDpiForWindow(hwnd) / 96.0),
+            DpiScale = ResolveDpiScaleForWindow(hwnd),
             ActiveWindowHandle = hwnd,
             ActiveWindowTitle = title,
             ActiveProcessName = procName,
@@ -763,6 +780,196 @@ public sealed class ScreenCaptureEngine : IDisposable
         }
     }
 
+    internal readonly record struct TieredDiffClusters(
+        DominantDiffCluster Outer,
+        DominantDiffCluster Inner,
+        DominantDiffCluster All,
+        double GlobalDiffRatio);
+
+    /// <summary>
+    /// Single-pass LockBits reflex analyzer: evaluates outer-masked, inner-masked, and unmasked dominant clusters
+    /// from ONE bitmap lock and ONE coarse pixel scan (cuts 55-FPS reflex CPU by ~3x vs. triple LockBits calls!).
+    /// </summary>
+    internal static unsafe TieredDiffClusters AnalyzeDominantDiffClusterTiered(
+        Bitmap baseline,
+        Bitmap current,
+        int pixelDeltaThreshold = 26,
+        int sampleStep = 4,
+        int? excludeX = null,
+        int? excludeY = null,
+        int outerRadiusPx = 62,
+        int innerRadiusPx = 38,
+        bool includeUnmasked = true)
+    {
+        var empty = new DominantDiffCluster(false, 0, 0, 0, 0, 0, 0);
+        if (baseline.Width != current.Width || baseline.Height != current.Height || baseline.Width <= 0 || baseline.Height <= 0)
+            return new TieredDiffClusters(empty, empty, empty, 0);
+
+        int w = baseline.Width;
+        int h = baseline.Height;
+        int step = Math.Clamp(sampleStep, 1, 8);
+        bool hasEx = excludeX.HasValue && excludeY.HasValue;
+        int exX = excludeX ?? 0;
+        int exY = excludeY ?? 0;
+        int outerR2 = hasEx && outerRadiusPx > 0 ? outerRadiusPx * outerRadiusPx : 0;
+        int innerR2 = hasEx && innerRadiusPx > 0 ? innerRadiusPx * innerRadiusPx : 0;
+
+        const int cellSize = 32;
+        int cols = (w + cellSize - 1) / cellSize;
+        int rows = (h + cellSize - 1) / cellSize;
+        int gridLen = cols * rows;
+        var outerGrid = new int[gridLen];
+        var innerGrid = innerR2 > 0 ? new int[gridLen] : null;
+        var allGrid = includeUnmasked ? new int[gridLen] : null;
+        var rect = new Rectangle(0, 0, w, h);
+
+        BitmapData? bData = null;
+        BitmapData? cData = null;
+        try
+        {
+            bData = baseline.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+            cData = current.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+            byte* bPtr = (byte*)bData.Scan0;
+            byte* cPtr = (byte*)cData.Scan0;
+            int bStride = bData.Stride;
+            int cStride = cData.Stride;
+            int threshold3 = pixelDeltaThreshold * 3;
+
+            int globalChanged = 0, total = 0;
+            for (int y = 0; y < h; y += step)
+            {
+                byte* bRow = bPtr + y * bStride;
+                byte* cRow = cPtr + y * cStride;
+                int gRow = (y / cellSize) * cols;
+                for (int x = 0; x < w; x += step)
+                {
+                    total++;
+                    int off = x * 3;
+                    int diff = Math.Abs(bRow[off] - cRow[off]) +
+                               Math.Abs(bRow[off + 1] - cRow[off + 1]) +
+                               Math.Abs(bRow[off + 2] - cRow[off + 2]);
+                    if (diff < threshold3) continue;
+
+                    globalChanged++;
+                    int cellIdx = gRow + (x / cellSize);
+                    if (allGrid != null) allGrid[cellIdx]++;
+
+                    if (!hasEx)
+                    {
+                        outerGrid[cellIdx]++;
+                        if (innerGrid != null) innerGrid[cellIdx]++;
+                        continue;
+                    }
+
+                    int ddx = x - exX;
+                    int ddy = y - exY;
+                    int dist2 = ddx * ddx + ddy * ddy;
+                    if (dist2 > outerR2)
+                    {
+                        outerGrid[cellIdx]++;
+                        if (innerGrid != null) innerGrid[cellIdx]++;
+                    }
+                    else if (innerGrid != null && dist2 > innerR2)
+                    {
+                        innerGrid[cellIdx]++;
+                    }
+                }
+            }
+
+            if (globalChanged == 0 || total == 0)
+                return new TieredDiffClusters(empty, empty, empty, 0);
+
+            double globalRatio = (double)globalChanged / total;
+
+            DominantDiffCluster ExtractFromGrid(int[]? grid, int maskR2)
+            {
+                if (grid == null) return new DominantDiffCluster(false, 0, 0, 0, 0, 0, globalRatio);
+                int bestCol = -1, bestRow = -1, bestScore = 0;
+                for (int r = 0; r < rows; r++)
+                {
+                    for (int c = 0; c < cols; c++)
+                    {
+                        if (grid[r * cols + c] == 0) continue;
+                        int score = 0;
+                        int r0 = Math.Max(0, r - 1), r1 = Math.Min(rows - 1, r + 1);
+                        int c0 = Math.Max(0, c - 1), c1 = Math.Min(cols - 1, c + 1);
+                        for (int rr = r0; rr <= r1; rr++)
+                            for (int cc = c0; cc <= c1; cc++)
+                                score += grid[rr * cols + cc];
+                        if (score > bestScore) { bestScore = score; bestCol = c; bestRow = r; }
+                    }
+                }
+                if (bestCol < 0 || bestScore == 0)
+                    return new DominantDiffCluster(false, 0, 0, 0, 0, 0, globalRatio);
+
+                int winMinX = Math.Max(0, (bestCol - 2) * cellSize);
+                int winMaxX = Math.Min(w - 1, (bestCol + 3) * cellSize - 1);
+                int winMinY = Math.Max(0, (bestRow - 2) * cellSize);
+                int winMaxY = Math.Min(h - 1, (bestRow + 3) * cellSize - 1);
+                int startY = (winMinY / step) * step;
+                int startX = (winMinX / step) * step;
+
+                long sumX = 0, sumY = 0;
+                int minX = w, minY = h, maxX = -1, maxY = -1, clusterChanged = 0;
+                for (int y = startY; y <= winMaxY; y += step)
+                {
+                    byte* bRow = bPtr + y * bStride;
+                    byte* cRow = cPtr + y * cStride;
+                    for (int x = startX; x <= winMaxX; x += step)
+                    {
+                        if (maskR2 > 0 && hasEx)
+                        {
+                            int ddx = x - exX, ddy = y - exY;
+                            if (ddx * ddx + ddy * ddy <= maskR2) continue;
+                        }
+                        int off = x * 3;
+                        int diff = Math.Abs(bRow[off] - cRow[off]) +
+                                   Math.Abs(bRow[off + 1] - cRow[off + 1]) +
+                                   Math.Abs(bRow[off + 2] - cRow[off + 2]);
+                        if (diff >= threshold3)
+                        {
+                            clusterChanged++;
+                            sumX += x;
+                            sumY += y;
+                            if (x < minX) minX = x;
+                            if (y < minY) minY = y;
+                            if (x > maxX) maxX = x;
+                            if (y > maxY) maxY = y;
+                        }
+                    }
+                }
+                if (clusterChanged == 0)
+                    return new DominantDiffCluster(false, 0, 0, 0, 0, 0, globalRatio);
+
+                return new DominantDiffCluster(
+                    true,
+                    (int)Math.Round((double)sumX / clusterChanged),
+                    (int)Math.Round((double)sumY / clusterChanged),
+                    Math.Max(1, maxX - minX + step),
+                    Math.Max(1, maxY - minY + step),
+                    clusterChanged,
+                    globalRatio);
+            }
+
+            var outer = ExtractFromGrid(outerGrid, outerR2);
+            // Skip inner/all refinement completely when outer already succeeded!
+            if (outer.Changed && outer.ClusterChangedSamples >= 8 && outer.BoxW >= 10 && outer.BoxH >= 10)
+                return new TieredDiffClusters(outer, empty, empty, globalRatio);
+
+            var inner = ExtractFromGrid(innerGrid, innerR2);
+            if (inner.Changed && inner.ClusterChangedSamples >= 10 && inner.BoxW >= 10 && inner.BoxH >= 10)
+                return new TieredDiffClusters(outer, inner, empty, globalRatio);
+
+            var all = ExtractFromGrid(allGrid, 0);
+            return new TieredDiffClusters(outer, inner, all, globalRatio);
+        }
+        finally
+        {
+            if (bData != null) baseline.UnlockBits(bData);
+            if (cData != null) current.UnlockBits(cData);
+        }
+    }
+
     /// <summary>
     /// Fast, laptop-cool (1-2ms CPU via LockBits stride sampling) pixel diff analyzer between two equal-sized bitmaps.
     /// Computes exact pixel-weighted centroid and bounding box of changed pixels while optionally ignoring a recent click radius
@@ -1039,12 +1246,22 @@ public sealed class ScreenCaptureEngine : IDisposable
                             if (!peakDiff.Changed || peakDiff.ClusterChangedSamples < 6)
                                 peakDiff = diffBase;
 
-                            int MapScreenX(int sx) => referenceSnapshot.VirtualWidth > 0
-                                ? Math.Clamp((int)Math.Round((sx - referenceSnapshot.VirtualLeft) * (double)referenceSnapshot.Width / referenceSnapshot.VirtualWidth), 0, Math.Max(0, referenceSnapshot.Width - 1))
-                                : sx;
-                            int MapScreenY(int sy) => referenceSnapshot.VirtualHeight > 0
-                                ? Math.Clamp((int)Math.Round((sy - referenceSnapshot.VirtualTop) * (double)referenceSnapshot.Height / referenceSnapshot.VirtualHeight), 0, Math.Max(0, referenceSnapshot.Height - 1))
-                                : sy;
+                            int MapScreenX(int sx)
+                            {
+                                if (referenceSnapshot.IsRegionalCrop)
+                                    return Math.Clamp(sx - referenceSnapshot.CropOffsetX, 0, Math.Max(0, referenceSnapshot.Width - 1));
+                                return referenceSnapshot.VirtualWidth > 0
+                                    ? Math.Clamp((int)Math.Round((sx - referenceSnapshot.VirtualLeft) * (double)referenceSnapshot.Width / referenceSnapshot.VirtualWidth), 0, Math.Max(0, referenceSnapshot.Width - 1))
+                                    : sx;
+                            }
+                            int MapScreenY(int sy)
+                            {
+                                if (referenceSnapshot.IsRegionalCrop)
+                                    return Math.Clamp(sy - referenceSnapshot.CropOffsetY, 0, Math.Max(0, referenceSnapshot.Height - 1));
+                                return referenceSnapshot.VirtualHeight > 0
+                                    ? Math.Clamp((int)Math.Round((sy - referenceSnapshot.VirtualTop) * (double)referenceSnapshot.Height / referenceSnapshot.VirtualHeight), 0, Math.Max(0, referenceSnapshot.Height - 1))
+                                    : sy;
+                            }
 
                             int screenCx = roiScreenBounds.Left + peakDiff.CenterX;
                             int screenCy = roiScreenBounds.Top + peakDiff.CenterY;
@@ -1117,7 +1334,7 @@ public sealed class ScreenCaptureEngine : IDisposable
                     ActiveWindowHandle = referenceSnapshot.ActiveWindowHandle,
                     ActiveWindowTitle = referenceSnapshot.ActiveWindowTitle,
                     ActiveProcessName = referenceSnapshot.ActiveProcessName,
-                    IsRegionalCrop = true,
+                    IsRegionalCrop = false,
                     IsTemporalStoryboard = true,
                     CapturedAt = DateTimeOffset.UtcNow,
                     CaptureDurationMs = sw.ElapsedMilliseconds
@@ -1140,7 +1357,7 @@ public sealed class ScreenCaptureEngine : IDisposable
                 ActiveWindowHandle = referenceSnapshot.ActiveWindowHandle,
                 ActiveWindowTitle = referenceSnapshot.ActiveWindowTitle,
                 ActiveProcessName = referenceSnapshot.ActiveProcessName,
-                IsRegionalCrop = true,
+                IsRegionalCrop = false,
                 IsTemporalStoryboard = true,
                 CapturedAt = DateTimeOffset.UtcNow,
                 CaptureDurationMs = sw.ElapsedMilliseconds
@@ -1178,14 +1395,87 @@ public sealed class ScreenCaptureEngine : IDisposable
 
         // Default: capture the monitor containing the active foreground window (sharpest & cheapest)
         var (hwnd, _, _) = GetActiveWindowInfo();
-        if (hwnd == OverlayWindowHandle && LastExternalWindowHandle != IntPtr.Zero) hwnd = LastExternalWindowHandle;
-        if (hwnd != IntPtr.Zero && GetWindowRect(hwnd, out RECT rect))
+        if (hwnd == OverlayWindowHandle)
+        {
+            var ext = ReadExternalWindow();
+            if (ext.Hwnd != IntPtr.Zero) hwnd = ext.Hwnd;
+        }
+        if (hwnd != IntPtr.Zero && !IsIconic(hwnd) && GetWindowRect(hwnd, out RECT rect) &&
+            rect.Right > rect.Left && rect.Bottom > rect.Top && rect.Left > -30000 && rect.Top > -30000)
         {
             var center = new Point((rect.Left + rect.Right) / 2, (rect.Top + rect.Bottom) / 2);
             var activeScreen = System.Windows.Forms.Screen.FromPoint(center);
             return activeScreen.Bounds;
         }
         return System.Windows.Forms.Screen.PrimaryScreen?.Bounds ?? System.Windows.Forms.SystemInformation.VirtualScreen;
+    }
+
+    /// <summary>
+    /// Zero-4K-allocation screen probe: uses GDI StretchBlt directly from the desktop DC into a 16x9 bitmap
+    /// (~432 bytes instead of 25 MB/tick on 4K displays!) to compute a 64-bit perceptual dHash cheaply.
+    /// </summary>
+    internal static bool TryCaptureDownscaledProbeHash(Rectangle bounds, out ulong hash)
+    {
+        hash = 0;
+        if (bounds.Width <= 0 || bounds.Height <= 0) return false;
+        const int pw = 16, ph = 9;
+        IntPtr srcDc = IntPtr.Zero;
+        try
+        {
+            using var tiny = new Bitmap(pw, ph, PixelFormat.Format24bppRgb);
+            bool blitted = false;
+            srcDc = GetDC(IntPtr.Zero);
+            if (srcDc != IntPtr.Zero)
+            {
+                using (var g = Graphics.FromImage(tiny))
+                {
+                    IntPtr dstDc = g.GetHdc();
+                    try
+                    {
+                        SetStretchBltMode(dstDc, COLORONCOLOR);
+                        blitted = StretchBlt(dstDc, 0, 0, pw, ph, srcDc, bounds.Left, bounds.Top, bounds.Width, bounds.Height, SRCCOPY);
+                    }
+                    finally
+                    {
+                        g.ReleaseHdc(dstDc);
+                    }
+                }
+            }
+            if (!blitted) return false;
+
+            // Compute 64-bit dHash directly from the 16x9 GDI surface after ReleaseHdc (zero extra bitmap allocation!)
+            var luma = new byte[pw * ph];
+            int idx = 0;
+            for (int y = 0; y < ph; y++)
+            {
+                for (int x = 0; x < pw; x++)
+                {
+                    var c = tiny.GetPixel(x, y);
+                    luma[idx++] = (byte)((c.R * 30 + c.G * 59 + c.B * 11) / 100);
+                }
+            }
+            ulong h = 0;
+            int bit = 0;
+            for (int y = 0; y < 8; y++)
+            {
+                for (int x = 0; x < 8; x++)
+                {
+                    int colA = (x * 15) / 8;
+                    int colB = ((x + 1) * 15) / 8;
+                    if (luma[y * pw + colA] > luma[y * pw + colB])
+                        h |= 1UL << bit;
+                    bit++;
+                }
+            }
+            hash = h;
+            return true;
+        }
+        catch { }
+        finally
+        {
+            if (srcDc != IntPtr.Zero) ReleaseDC(IntPtr.Zero, srcDc);
+        }
+        return false;
     }
 
     internal static bool IsSystemShellWindow(IntPtr hwnd, string title, string procName)
@@ -1359,9 +1649,14 @@ public sealed class ScreenCaptureEngine : IDisposable
 
     private (ulong Hash, double DiffRatio, byte[] Thumb) ComputeHashAndDiff(Bitmap bmp)
     {
-        var result = ComputeHashAndDiffFromBitmap(bmp, _lastThumb);
-        _lastHash = result.Hash;
-        _lastThumb = result.Thumb;
+        byte[]? prev;
+        lock (_lock) prev = _lastThumb;
+        var result = ComputeHashAndDiffFromBitmap(bmp, prev);
+        lock (_lock)
+        {
+            _lastHash = result.Hash;
+            _lastThumb = result.Thumb;
+        }
         return result;
     }
 
@@ -1385,14 +1680,14 @@ public sealed class ScreenCaptureEngine : IDisposable
             using (var writer = new DataWriter(ras.GetOutputStreamAt(0)))
             {
                 writer.WriteBytes(ms.ToArray());
-                await writer.StoreAsync();
+                await writer.StoreAsync().AsTask().ConfigureAwait(false);
                 writer.DetachStream();
             }
             ras.Seek(0);
 
-            var decoder = await BitmapDecoder.CreateAsync(ras);
-            using var softwareBitmap = await decoder.GetSoftwareBitmapAsync();
-            var result = await _ocrEngine.RecognizeAsync(softwareBitmap);
+            var decoder = await BitmapDecoder.CreateAsync(ras).AsTask().ConfigureAwait(false);
+            using var softwareBitmap = await decoder.GetSoftwareBitmapAsync().AsTask().ConfigureAwait(false);
+            var result = await _ocrEngine.RecognizeAsync(softwareBitmap).AsTask().ConfigureAwait(false);
             var text = result?.Text ?? string.Empty;
             return text.Length > 1200 ? text[..1200] : text;
         }
@@ -1417,15 +1712,32 @@ public sealed class ScreenCaptureEngine : IDisposable
 
     private void UpdateFpsCounter()
     {
-        _capturedFramesCount++;
-        var now = DateTimeOffset.UtcNow;
-        var elapsed = (now - _fpsWindowStart).TotalSeconds;
-        if (elapsed >= 2.0)
+        lock (_lock)
         {
-            _measuredFps = _capturedFramesCount / elapsed;
-            _capturedFramesCount = 0;
-            _fpsWindowStart = now;
+            _capturedFramesCount++;
+            var now = DateTimeOffset.UtcNow;
+            var elapsed = (now - _fpsWindowStart).TotalSeconds;
+            if (elapsed >= 2.0)
+            {
+                _measuredFps = _capturedFramesCount / elapsed;
+                _capturedFramesCount = 0;
+                _fpsWindowStart = now;
+            }
         }
+    }
+
+    private static double ResolveDpiScaleForWindow(IntPtr hwnd)
+    {
+        if (hwnd != IntPtr.Zero)
+        {
+            try
+            {
+                uint dpi = GetDpiForWindow(hwnd);
+                if (dpi > 0) return Math.Max(1.0, dpi / 96.0);
+            }
+            catch { }
+        }
+        return GetPrimaryDpiScale();
     }
 
     public static (IntPtr Hwnd, string Title, string ProcessName) GetActiveWindowInfo()
@@ -1469,8 +1781,28 @@ public sealed class ScreenCaptureEngine : IDisposable
 
     public void Dispose()
     {
-        try { StopAsync().GetAwaiter().GetResult(); } catch { }
+        try { Task.Run(StopAsync).Wait(1500); } catch { }
     }
+
+    private const int COLORONCOLOR = 3;
+    private const uint SRCCOPY = 0x00CC0020;
+
+    [DllImport("user32.dll")]
+    private static extern bool IsIconic(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetDC(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+
+    [DllImport("gdi32.dll")]
+    private static extern int SetStretchBltMode(IntPtr hdc, int mode);
+
+    [DllImport("gdi32.dll")]
+    private static extern bool StretchBlt(
+        IntPtr hdcDest, int xDest, int yDest, int wDest, int hDest,
+        IntPtr hdcSrc, int xSrc, int ySrc, int wSrc, int hSrc, uint rop);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct RECT { public int Left, Top, Right, Bottom; }

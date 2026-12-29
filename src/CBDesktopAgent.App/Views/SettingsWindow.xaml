@@ -21,7 +21,7 @@
                 </Border>
                 <TextBlock Text="CB Desktop Agent" FontSize="16" FontWeight="SemiBold" Foreground="#FFFFFF" VerticalAlignment="Center"/>
                 <Border Background="#132A46" BorderBrush="#2A4A73" BorderThickness="1" CornerRadius="6" Padding="7,2" Margin="10,0,0,0" VerticalAlignment="Center">
-                    <TextBlock x:Name="LblVersionBadge" Text="v2.1.0" FontSize="11" Foreground="#7DD3FC" FontWeight="SemiBold"/>
+                    <TextBlock x:Name="LblVersionBadge" Text="v2.2.0" FontSize="11" Foreground="#7DD3FC" FontWeight="SemiBold"/>
                 </Border>
             </StackPanel>
             <TextBlock Text="Cenk Barut" Foreground="#CBD5E1" FontSize="12" VerticalAlignment="Center" HorizontalAlignment="Right"/>
@@ -89,8 +89,8 @@
                         <CheckBox x:Name="ChkSetMic" Content="Enable Microphone" Margin="0,6"/>
                         <TextBlock x:Name="LblVoiceEngine" Text="Speech Recognition Engine (12 Languages):" Foreground="#FFFFFF" FontSize="13" Margin="0,12,0,4"/>
                         <ComboBox x:Name="CmbVoiceEngine" Width="440" HorizontalAlignment="Left" Height="34">
-                            <ComboBoxItem Content="gpt-transcribe (Recommended — highest accuracy, 20x economical)" Tag="TranscribeStt"/>
-                            <ComboBoxItem Content="gpt-realtime-2.1-mini (Live WebSocket, text only)" Tag="RealtimeMini"/>
+                            <ComboBoxItem x:Name="CmbVoiceTranscribe" Content="gpt-transcribe (Recommended — highest accuracy, 20x economical)" Tag="TranscribeStt"/>
+                            <ComboBoxItem x:Name="CmbVoiceRealtime" Content="gpt-realtime-2.1-mini (Live WebSocket transcript, text only)" Tag="RealtimeMini"/>
                         </ComboBox>
                         <TextBlock x:Name="LblMicDevice" Text="Microphone Device:" Foreground="#FFFFFF" FontSize="13" Margin="0,12,0,4"/>
                         <ComboBox x:Name="CmbSetMic" Width="440" HorizontalAlignment="Left" Height="34"/>
@@ -141,9 +141,9 @@
                         <CheckBox x:Name="ChkPauseUser" Content="Pause Instantly When You Touch Mouse or Keyboard (Shared Control)" Margin="0,6"/>
                         <TextBlock x:Name="LblMouseSpeed" Text="Mouse Movement Mode:" Foreground="#FFFFFF" FontSize="13" Margin="0,14,0,4"/>
                         <ComboBox x:Name="CmbMouseSpeed" Width="260" HorizontalAlignment="Left" Height="34">
-                            <ComboBoxItem Content="Fast (Recommended)" Tag="Fast"/>
-                            <ComboBoxItem Content="Natural" Tag="Natural"/>
-                            <ComboBoxItem Content="Instant" Tag="Instant"/>
+                            <ComboBoxItem x:Name="CmbMouseFast" Content="Fast (Recommended)" Tag="Fast"/>
+                            <ComboBoxItem x:Name="CmbMouseNatural" Content="Natural" Tag="Natural"/>
+                            <ComboBoxItem x:Name="CmbMouseInstant" Content="Instant" Tag="Instant"/>
                         </ComboBox>
                         <TextBlock x:Name="LblEstop" Text="Emergency Stop: Ctrl + Alt + Shift + Escape | Silent Command: Ctrl + Alt + Space" Foreground="#FCA5A5" FontSize="12.5" FontWeight="Medium" Margin="0,12,0,0"/>
 
@@ -200,10 +200,10 @@
                               BorderBrush="#253C60" HeadersVisibility="Column" GridLinesVisibility="Horizontal">
                         <DataGrid.Columns>
                             <DataGridTextColumn Header="ID" Binding="{Binding Id}" Width="45"/>
-                            <DataGridTextColumn Header="Kategori" Binding="{Binding Category}" Width="90"/>
-                            <DataGridTextColumn Header="Konu" Binding="{Binding Topic}" Width="140"/>
-                            <DataGridTextColumn Header="İçerik" Binding="{Binding Content}" Width="*"/>
-                            <DataGridTextColumn Header="Güncelleme" Binding="{Binding UpdatedAt, StringFormat=yyyy-MM-dd HH:mm}" Width="120"/>
+                            <DataGridTextColumn x:Name="ColMemCategory" Header="Category" Binding="{Binding Category}" Width="90"/>
+                            <DataGridTextColumn x:Name="ColMemTopic" Header="Topic" Binding="{Binding Topic}" Width="140"/>
+                            <DataGridTextColumn x:Name="ColMemContent" Header="Content" Binding="{Binding Content}" Width="*"/>
+                            <DataGridTextColumn x:Name="ColMemUpdated" Header="Updated" Binding="{Binding UpdatedAt, StringFormat=yyyy-MM-dd HH:mm}" Width="120"/>
                         </DataGrid.Columns>
                     </DataGrid>
                     <TextBlock x:Name="LblMemPath" Grid.Row="3" Foreground="#CBD5E1" FontSize="11.5" Margin="0,8,0,0"/>
@@ -222,13 +222,13 @@
                               Background="#0B1324" Foreground="#FFFFFF" RowBackground="#0F182B" AlternatingRowBackground="#142038"
                               BorderBrush="#253C60" HeadersVisibility="Column">
                         <DataGrid.Columns>
-                            <DataGridTextColumn Header="Zaman" Binding="{Binding StartedAt, StringFormat=MM-dd HH:mm}" Width="92"/>
-                            <DataGridTextColumn Header="Komut" Binding="{Binding UserCommand}" Width="195"/>
-                            <DataGridTextColumn Header="Model" Binding="{Binding ModelUsed}" Width="115"/>
+                            <DataGridTextColumn x:Name="ColTaskTime" Header="Time" Binding="{Binding StartedAt, StringFormat=MM-dd HH:mm}" Width="92"/>
+                            <DataGridTextColumn x:Name="ColTaskCommand" Header="Command" Binding="{Binding UserCommand}" Width="195"/>
+                            <DataGridTextColumn x:Name="ColTaskModel" Header="Model" Binding="{Binding ModelUsed}" Width="115"/>
                             <DataGridTextColumn Header="OK" Binding="{Binding Succeeded}" Width="42"/>
                             <DataGridTextColumn Header="ms" Binding="{Binding TotalDurationMs}" Width="62"/>
                             <DataGridTextColumn Header="$USD" Binding="{Binding EstimatedCostUsd, StringFormat=F4}" Width="68"/>
-                            <DataGridTextColumn Header="Sonuç" Binding="{Binding RoutingRationale}" Width="*"/>
+                            <DataGridTextColumn x:Name="ColTaskResult" Header="Result" Binding="{Binding RoutingRationale}" Width="*"/>
                         </DataGrid.Columns>
                     </DataGrid>
                 </Grid>
@@ -280,7 +280,7 @@
                 <ScrollViewer VerticalScrollBarVisibility="Auto">
                     <StackPanel Margin="22">
                         <TextBlock Text="CB Desktop Agent" FontSize="24" FontWeight="Bold" Foreground="#FFFFFF"/>
-                        <TextBlock x:Name="LblAboutVersion" Text="v2.1.0 (Windows 10 / 11 x64)" FontSize="14" Foreground="#38BDF8" Margin="0,4,0,14"/>
+                        <TextBlock x:Name="LblAboutVersion" Text="v2.2.0 (Windows 10 / 11 x64)" FontSize="14" Foreground="#38BDF8" Margin="0,4,0,14"/>
                         <TextBlock x:Name="LblAboutDev" Text="Developer: Cenk Barut" FontSize="15" FontWeight="SemiBold" Foreground="#10E89A"/>
                         <TextBlock x:Name="LblAboutArch" TextWrapping="Wrap" Foreground="#E2E8F0" Margin="0,16,0,0" LineHeight="22" FontSize="13">
 Architecture: .NET 10 / WPF / Windows UI Automation (1:1 Coordinates) / Win32 SendInput / Adaptive Screen Capture + Local OCR / WASAPI Per-App &amp; Adaptive Audio / SQLite FTS5 Memory / Windows DPAPI Encryption.
