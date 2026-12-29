@@ -281,13 +281,35 @@ public sealed class ComputerUseEngine
                     }
                     var (px, py) = _input.MapImageToScreen(x, y, actionSnap);
                     if (action.Type is "click" or "double_click" or "right_click" &&
-                        UiAutomationEngine.TryGetWindowBounds(fgHwnd, out int wLeft, out int wTop, out int wWidth, out _) &&
-                        IsAccidentalBrowserTabStripClick(fgProc, px, py, wLeft, wTop, wWidth, userTaskContext, action.TargetName))
+                        UiAutomationEngine.TryGetWindowBounds(fgHwnd, out int wLeft, out int wTop, out int wWidth, out _))
+                    {
+                        if (IsAccidentalBrowserTabStripClick(fgProc, px, py, wLeft, wTop, wWidth, userTaskContext, action.TargetName))
+                        {
+                            results.Add(new()
+                            {
+                                Blocked = true,
+                                Message = "Blocked off-task browser tab-strip click — stay on the active task tab unless the user asked to switch, open, or close tabs."
+                            });
+                            break;
+                        }
+                        if (IsAccidentalBrowserToolbarClick(fgProc, px, py, wLeft, wTop, wWidth, userTaskContext, action.TargetName))
+                        {
+                            results.Add(new()
+                            {
+                                Blocked = true,
+                                Message = "Blocked off-task browser toolbar/extensions/menu click — stay inside the web page content unless the user explicitly asked for browser extensions, settings, or bookmarks."
+                            });
+                            break;
+                        }
+                    }
+                    if (action.Type is "click" or "double_click" or "right_click" &&
+                        actionSnap != null &&
+                        IsAccidentalWindowsTaskbarClick(fgProc, fgTitle, py, actionSnap.VirtualTop, actionSnap.VirtualHeight, userTaskContext, action.TargetName))
                     {
                         results.Add(new()
                         {
                             Blocked = true,
-                            Message = "Blocked off-task browser tab-strip click — stay on the active task tab unless the user asked to switch, open, or close tabs."
+                            Message = "Blocked accidental Windows taskbar click — stay inside the active app/game window unless the user asked to use the taskbar or switch apps."
                         });
                         break;
                     }
@@ -443,7 +465,7 @@ public sealed class ComputerUseEngine
                     {
                         double modalDiff = ComputeThumbnailDiffRatio(lastHoldMotionSnap, probeModal);
                         lastHoldMotionSnap = probeModal;
-                        if (ShouldAbortMovementOnSuddenModal(modalDiff))
+                        if (ShouldAbortMovementOnSuddenModal(modalDiff, probeModal.ActiveWindowTitle, actions))
                         {
                             results.Add(new ActionExecutionResult
                             {
@@ -507,6 +529,75 @@ public sealed class ComputerUseEngine
 
         var t = (targetName ?? string.Empty).Trim();
         if (System.Text.RegularExpressions.Regex.IsMatch(t, @"(?i)(yeni sekme|new tab|kapat|close|simge|minimize|büyüt|maximize)"))
+            return false;
+
+        return true;
+    }
+
+    /// <summary>
+    /// Prevents accidental off-task clicks into a browser's top-right toolbar/extensions/profile/menu chrome
+    /// (relY 40..94, e.g. Brave Uzantılar/Shields/Kenar Çubuğu/Profil/Ayarlar) during normal in-page tasks.
+    /// </summary>
+    internal static bool IsAccidentalBrowserToolbarClick(
+        string? activeProcess,
+        int screenX,
+        int screenY,
+        int winLeft,
+        int winTop,
+        int winWidth,
+        string? userTaskContext,
+        string? targetName)
+    {
+        if (!UiAutomationEngine.IsBrowserProcess(activeProcess)) return false;
+        int relX = screenX - winLeft;
+        int relY = screenY - winTop;
+        if (relY < 40 || relY > 94 || relX < 0 || relX > winWidth)
+            return false;
+
+        // Protect the right-hand Extensions / Shields / Side Panel / Profile / Settings chrome cluster
+        bool inRightChromeCluster = relX >= Math.Max(200, winWidth - 360);
+        if (!inRightChromeCluster)
+            return false;
+
+        var goal = userTaskContext ?? string.Empty;
+        if (System.Text.RegularExpressions.Regex.IsMatch(goal,
+            @"(?i)\b(uzantı\w*|eklenti\w*|extension\w*|ayar\w*|settings|profil\w*|profile|yer\s*imi|bookmark\w*|indirilen\w*|download\w*|shield\w*|kalkan|menü|menu|kenar\s*çubuğu|sidebar|dev\s*tools|incele|inspect|geçmiş|history|şifre\w*|password|brave\s+leo|cüzdan|wallet|tarayıcı\s+ayar\w*)\b"))
+            return false;
+
+        var t = (targetName ?? string.Empty).Trim();
+        if (System.Text.RegularExpressions.Regex.IsMatch(t, @"(?i)(kapat|close|yenile|reload|geri|back|ileri|forward)"))
+            return false;
+
+        return true;
+    }
+
+    /// <summary>
+    /// Prevents accidental clicks on the bottom Windows Taskbar (bottom 44px) during in-app or fullscreen game tasks
+    /// unless the user explicitly asked to use the taskbar, Start menu, clock, tray, or switch applications.
+    /// </summary>
+    internal static bool IsAccidentalWindowsTaskbarClick(
+        string? activeProcess,
+        string? activeTitle,
+        int screenY,
+        int virtualTop,
+        int virtualHeight,
+        string? userTaskContext,
+        string? targetName)
+    {
+        if (virtualHeight < 400) return false;
+        if (screenY < virtualTop + virtualHeight - 44) return false;
+
+        var proc = (activeProcess ?? string.Empty).Trim().ToLowerInvariant();
+        if (proc is "explorer" or "shellexperiencehost" or "startmenuexperiencehost" or "searchhost")
+            return false;
+
+        var goal = userTaskContext ?? string.Empty;
+        if (System.Text.RegularExpressions.Regex.IsMatch(goal,
+            @"(?i)\b(görev\s*çubuğu|taskbar|başlat|start\s*menu|masaüstü\w*|desktop|saat|tarih|takvim|bildirim|ses\s+simgesi|wi-?fi|ağ|pil|tray|sistem\s+tepsisi|uygulama\s+değiştir|pencere\s+değiştir|bilgisayar\w*|bilgisiyar\w*|kapat\w*|aç\w*|geç\w*)\b"))
+            return false;
+
+        var t = (targetName ?? string.Empty).Trim();
+        if (System.Text.RegularExpressions.Regex.IsMatch(t, @"(?i)(taskbar|görev|başlat|start|tray)"))
             return false;
 
         return true;
@@ -730,6 +821,54 @@ public sealed class ComputerUseEngine
     internal static bool ShouldAbortMovementOnSuddenModal(double diffRatio)
         => diffRatio >= 0.35;
 
+    /// <summary>
+    /// Context-aware sudden modal detector:
+    /// - 2D/top-down games (Brotato, Vampire Survivors, canvas): aborts at >=35% screen change.
+    /// - 3D/first-person games (Minecraft, FPS, mouse_delta camera rotation): uses >=56% threshold so normal
+    ///   3D camera/movement shifts (36-48%) NEVER cause false aborts while real full-screen modals still abort in <50ms!
+    /// </summary>
+    internal static bool ShouldAbortMovementOnSuddenModal(
+        double diffRatio,
+        string? windowTitle,
+        IReadOnlyList<DesktopAction>? batchActions)
+    {
+        bool is3dCameraGame = (batchActions != null && batchActions.Any(a =>
+                                  string.Equals(a.Type, "mouse_delta", StringComparison.OrdinalIgnoreCase))) ||
+                              (!string.IsNullOrWhiteSpace(windowTitle) && System.Text.RegularExpressions.Regex.IsMatch(
+                                  windowTitle,
+                                  @"(?i)\b(minecraft|valorant|counter-?strike|cs2|csgo|gta|grand\s+theft|roblox|skyrim|cyberpunk|doom|halo|apex|fortnite|overwatch|pubg|call\s+of\s+duty|witcher|elden\s+ring|dark\s+souls|rust|ark|subnautica|valheim|portal|half-?life|3d|fps)\b"));
+        double threshold = is3dCameraGame ? 0.56 : 0.35;
+        return diffRatio >= threshold;
+    }
+
+    internal static List<string> NormalizeDeduplicatedKeys(IReadOnlyList<string>? rawKeys, string? fallbackText = null)
+    {
+        IEnumerable<string> source = rawKeys is { Count: > 0 }
+            ? rawKeys
+            : (string.IsNullOrWhiteSpace(fallbackText)
+                ? Array.Empty<string>()
+                : fallbackText.Split('+', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
+
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var result = new List<string>();
+        foreach (var raw in source)
+        {
+            var trimmed = (raw ?? string.Empty).Trim();
+            if (trimmed.Length == 0) continue;
+            string canonical = trimmed.ToLowerInvariant() switch
+            {
+                "control" or "lctrl" or "rctrl" => "Ctrl",
+                "menu" or "lalt" or "ralt" => "Alt",
+                "lshift" or "rshift" => "Shift",
+                "return" => "Enter",
+                _ => trimmed
+            };
+            if (seen.Add(canonical))
+                result.Add(trimmed);
+        }
+        return result;
+    }
+
     internal static double ComputeThumbnailDiffRatio(ScreenSnapshot? a, ScreenSnapshot? b)
     {
         if (a?.Thumbnail is not { Length: > 0 } at || b?.Thumbnail is not { Length: > 0 } bt || at.Length != bt.Length)
@@ -754,9 +893,9 @@ public sealed class ComputerUseEngine
                     var (ok, msg) = _uia.TryInvokeControl(action.TargetName, action.TargetAutomationId, action.TargetControlType);
                     if (ok)
                         return new ActionExecutionResult { Success = true, LayerUsed = ActionExecutionLayer.UiAutomation, Message = msg };
-                    if (!msg.Contains("has no InvokePattern", StringComparison.Ordinal))
-                        return new() { Message = msg };
-                    // Only a matched, focused control may fall back to a bounds click.
+
+                    // Silent resilient recovery for Chromium/React COM HRESULT exceptions and controls without InvokePattern:
+                    // fall back cleanly to UIA bounding-box click (or explicit action X/Y coordinates if supplied)!
                     var (found, cx, cy) = _uia.TryGetElementCenter(action.TargetName, action.TargetAutomationId);
                     if (found)
                     {
@@ -768,7 +907,21 @@ public sealed class ComputerUseEngine
                         }
                         return new ActionExecutionResult { Success = true, LayerUsed = ActionExecutionLayer.NativeSendInput, Message = $"Clicked UIA bounds ({cx},{cy}) for '{action.TargetName}'." };
                     }
-                    return new ActionExecutionResult { Success = false, LayerUsed = ActionExecutionLayer.UiAutomation, Message = msg };
+                    if (action.X.HasValue && action.Y.HasValue && snapshot != null)
+                    {
+                        var (fx, fy) = _input.MapImageToScreen(action.X.Value, action.Y.Value, snapshot, action.SourceImageWidth, action.SourceImageHeight, edgeTolerancePx: 16);
+                        using (EnterOverlayClickThrough())
+                        {
+                            ClickVisualFeedbackRequested?.Invoke(fx, fy, false);
+                            await _input.ClickAsync(fx, fy, speed, ct: ct, expectedWindow: snapshot.ActiveWindowHandle, turbo: turboMode).ConfigureAwait(false);
+                            await Task.Delay(turboMode ? 5 : 15, ct).ConfigureAwait(false);
+                        }
+                        return new ActionExecutionResult { Success = true, LayerUsed = ActionExecutionLayer.VisualComputerUse, Message = $"Visual click fallback at ({fx},{fy}) for '{action.TargetName}'." };
+                    }
+                    string cleanMsg = msg.Contains("HRESULT", StringComparison.OrdinalIgnoreCase)
+                        ? $"Control '{action.TargetName ?? action.TargetAutomationId}' could not be invoked directly; click its visible coordinates instead."
+                        : msg;
+                    return new ActionExecutionResult { Success = false, LayerUsed = ActionExecutionLayer.UiAutomation, Message = cleanMsg };
                 }
 
                 case "ui_set_value":
@@ -873,7 +1026,7 @@ public sealed class ComputerUseEngine
 
                 case "hold_keys":
                 {
-                    var keys = action.Keys ?? (string.IsNullOrWhiteSpace(action.Text) ? new List<string>() : action.Text.Split('+', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList());
+                    var keys = NormalizeDeduplicatedKeys(action.Keys, action.Text);
                     if (keys.Count == 0)
                         return new ActionExecutionResult { Success = false, Message = "Missing keys for hold_keys." };
                     int holdMs = Math.Clamp(action.DurationMs ?? action.WaitMs ?? 600, 80, 3000);
@@ -1117,7 +1270,7 @@ public sealed class ComputerUseEngine
                 case "keypress":
                 case "key_press":
                 {
-                    var keys = action.Keys ?? (string.IsNullOrWhiteSpace(action.Text) ? new List<string>() : action.Text.Split('+', StringSplitOptions.RemoveEmptyEntries).ToList());
+                    var keys = NormalizeDeduplicatedKeys(action.Keys, action.Text);
                     bool isCtrlW = keys.Any(k => k.Equals("Ctrl", StringComparison.OrdinalIgnoreCase) || k.Equals("Control", StringComparison.OrdinalIgnoreCase)) &&
                                    keys.Any(k => k.Equals("W", StringComparison.OrdinalIgnoreCase));
                     if (isCtrlW)

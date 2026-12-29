@@ -1052,24 +1052,44 @@ public sealed class ScreenCaptureEngine : IDisposable
                 if (Math.Abs(before.Thumbnail[i] - after.Thumbnail[i]) > 12) return true;
         }
 
-        // 2. Fine-grained pixel verification for subtle localized changes (checkboxes, single-line text typing, small UI updates)
+        // 2. High-precision local patch verification around clicked icons (1px scan inside 48x48 patch,
+        //    dark-mode monochrome sensitive!) so subtle 14x14 icons (Read Aloud speaker->stop, Copy->check, Mute, Checkbox)
+        //    are NEVER falsely reported as "no visible screen change"!
         if (before.JpegBytes.Length == 0 || after.JpegBytes.Length == 0) return false;
         using var left = new MemoryStream(before.JpegBytes);
         using var right = new MemoryStream(after.JpegBytes);
         using var a = new Bitmap(left);
         using var b = new Bitmap(right);
 
-        var points = actions.Where(act => act.X.HasValue && act.Y.HasValue && act.Type.Contains("click")).ToArray();
+        int maxW = Math.Min(a.Width, b.Width);
+        int maxH = Math.Min(a.Height, b.Height);
+        var points = actions.Where(act => act.X.HasValue && act.Y.HasValue &&
+            (act.Type.Contains("click", StringComparison.OrdinalIgnoreCase) || act.Type.Equals("ui_invoke", StringComparison.OrdinalIgnoreCase))).ToArray();
         foreach (var p in points)
         {
+            int cx = p.X!.Value;
+            int cy = p.Y!.Value;
+            if (p.SourceImageWidth is > 0 && p.SourceImageHeight is > 0 &&
+                (p.SourceImageWidth.Value != a.Width || p.SourceImageHeight.Value != a.Height))
+            {
+                cx = (int)Math.Round(cx * ((double)a.Width / p.SourceImageWidth.Value));
+                cy = (int)Math.Round(cy * ((double)a.Height / p.SourceImageHeight.Value));
+            }
+            int x0 = Math.Max(0, cx - 24);
+            int x1 = Math.Min(maxW, cx + 25);
+            int y0 = Math.Max(0, cy - 24);
+            int y1 = Math.Min(maxH, cy + 25);
             int changed = 0;
-            for (int x = Math.Max(0, p.X!.Value - 28); x < Math.Min(a.Width, p.X.Value + 28); x += 2)
-                for (int y = Math.Max(0, p.Y!.Value - 28); y < Math.Min(a.Height, p.Y.Value + 28); y += 2)
+            for (int y = y0; y < y1; y++)
+            {
+                for (int x = x0; x < x1; x++)
                 {
                     var c = a.GetPixel(x, y);
                     var d = b.GetPixel(x, y);
-                    if (Math.Abs(c.R - d.R) + Math.Abs(c.G - d.G) + Math.Abs(c.B - d.B) > 65 && ++changed >= 5) return true;
+                    if (Math.Abs(c.R - d.R) + Math.Abs(c.G - d.G) + Math.Abs(c.B - d.B) > 42 && ++changed >= 4)
+                        return true;
                 }
+            }
         }
 
         // 3. Fast whole-screen sparse grid probe (32x18 = 576 points, <2ms) so subtle text edits or side-panel updates are NEVER missed!

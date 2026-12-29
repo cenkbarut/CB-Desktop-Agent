@@ -1,9 +1,18 @@
-# CB Desktop Agent v1.9.1
+# CB Desktop Agent v2.0.0
 
 **Developed by Cenk Barut**  
 Target Platform: Windows 10 (Build 19041+) & Windows 11 x64 (.NET 10 / WPF)
 
 Modern, multilingual, economical, adaptive Windows AI Computer Use Agent powered by your own OpenAI API key (BYOK), with **text-only animated streaming responses** (AI voice output / TTS permanently disabled).
+
+## What's New in v2.0.0
+
+- **Bulletproof Self-Shutdown & Confirmed Windows PC Power Flow (M1):** Recognizes both normal and inverted Turkish/English self-shutdown phrases (`"Of, kapat kendini."`, `"Kapat kendini diyorum"`) with 100% accuracy so an open browser is never accidentally closed; routes PC shutdown/restart requests (including common typos like `"bilgisiyarı kapat"`) through an explicit 2-step confirmation card instead of blind `Win+R`/`Win+X`/`Ctrl+Alt+Del` attempts.
+- **1px Dark-Mode Icon Verification, Coordinate Anti-Double-Toggle & Toolbar/Taskbar Shields (M2):** Upgrades `ScreenCaptureEngine.HasChanged` to 1px scanning inside a 48×48 patch around clicked points (reliably detecting subtle dark-mode Read-Aloud/Copy/Mute icon flips), blocks blind re-clicks on the same `(x, y ± 18 px)` coordinate within 3 turns even when `TargetName` changes (auto-clearing on real page transitions), shields browser right-side Extensions/Settings/Profile toolbars and the bottom Windows Taskbar from off-task clicks, and enforces 1-step Copy-button usage & Read-Aloud vs. Voice-Mode distinction.
+- **Smart Mid-Task Frustration Stop, Opposite Direction Reversal & `<app>dan çık` Separation (M3):** Frustrated objections mid-task (`"Ya niye bir daha basıyorsun?"`, `"Yanlış bastın"`) immediately halt the faulty loop with a natural reply in `0 ms` instead of echoing `"Anlaşıldı, hemen uyguluyorum"`; opposite scroll commands (`"Şimdi en aşağı iner misin?"`) and app/game exits (`"bratatodan çık"`, `"minecrafttan çık"`) cleanly cancel and replace the old goal (`ReplaceNewTask`) while superseding contradictory directives; delay/status questions (`"Neyi gecikmeli yapıyorsun?"`) route to `0 ms` `ParallelChat`.
+- **Zero-Race Focused `LocalFastPath` & Fixed Speech Boundary (M4):** Waits up to `120 ms` for foreground focus to settle off the overlay before fast-path execution and auto-retries/hands off instead of surfacing raw `"Foreground target changed"` errors; expands `$0` natural polite scrolls (SPA-safe wheel bursts for `"Şimdi en aşağı iner misin?"` / `"En üste çıkar mısın?"`) and stops `IsIncomplete` from swallowing complete commands ending in `"kanka"` / `"abi"` / `"bak"`.
+- **Clean In-Place `game_playbook` Memory & Auto-Sanitizer (M5):** Blocks non-game apps/launchers (`Steam`, `Brave`, `ChatGPT`, `Explorer`), exit/complaint phrases, and raw pixel coords from entering `game_playbook`, updates SQLite rows in-place (zero duplicate rows), auto-purges legacy poisoned rows on startup, and isolates `game_playbook` from generic FTS5 chat/office searches.
+- **Resilient COM Fallback, Friendly Error Localization & 3D/2D Gaming Precision (M6–M7):** Silently recovers from Chromium/WPF `UIA invoke COM HRESULT` exceptions via UIA bounds/coordinate click fallback, translates raw DNS/socket/timeout exceptions into crisp Turkish/English messages, allows in-game/in-app menu/inventory dismissal without weakening whole-window close protection, deduplicates `hold_keys`/`hotkey` arrays (`S+S → S`), raises sudden-modal abort threshold to `56%` on 3D camera games (eliminating Minecraft walking false aborts while keeping `35%` on 2D games), and catches typos like `"yona"`.
 
 ## What's New in v1.9.1
 

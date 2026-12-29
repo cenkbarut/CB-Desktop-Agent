@@ -196,6 +196,51 @@ public sealed class MemoryStore : IDisposable
         }
     }
 
+    public MemoryEntry? GetMemoryByCategoryAndTopic(string category, string topic)
+    {
+        if (string.IsNullOrWhiteSpace(category) || string.IsNullOrWhiteSpace(topic)) return null;
+        lock (_lock)
+        {
+            using var conn = OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                SELECT id, category, topic, keywords, content, source, importance, created_at, updated_at
+                FROM memories
+                WHERE lower(category) = lower($cat) AND lower(topic) = lower($topic)
+                ORDER BY updated_at DESC
+                LIMIT 1
+                """;
+            cmd.Parameters.AddWithValue("$cat", category.Trim());
+            cmd.Parameters.AddWithValue("$topic", topic.Trim());
+            using var r = cmd.ExecuteReader();
+            return r.Read() ? ReadEntry(r) : null;
+        }
+    }
+
+    public int DeleteMemoriesByCategoryAndTopic(string category, string topic, long? keepId = null)
+    {
+        if (string.IsNullOrWhiteSpace(category) || string.IsNullOrWhiteSpace(topic)) return 0;
+        lock (_lock)
+        {
+            using var conn = OpenConnection();
+            using var cmd = conn.CreateCommand();
+            if (keepId.HasValue)
+            {
+                cmd.CommandText = "DELETE FROM memories WHERE lower(category) = lower($cat) AND lower(topic) = lower($topic) AND id <> $keepId";
+                cmd.Parameters.AddWithValue("$keepId", keepId.Value);
+            }
+            else
+            {
+                cmd.CommandText = "DELETE FROM memories WHERE lower(category) = lower($cat) AND lower(topic) = lower($topic)";
+            }
+            cmd.Parameters.AddWithValue("$cat", category.Trim());
+            cmd.Parameters.AddWithValue("$topic", topic.Trim());
+            int count = cmd.ExecuteNonQuery();
+            if (count > 0) SyncMirrorFilesSafe();
+            return count;
+        }
+    }
+
     public List<MemoryEntry> GetAllMemories(int limit = 200)
     {
         var list = new List<MemoryEntry>();
@@ -289,6 +334,7 @@ public sealed class MemoryStore : IDisposable
                     JOIN memories_fts f ON m.id = f.rowid
                     WHERE memories_fts MATCH $q
                       AND NOT (m.category = 'recipe' AND m.source = 'agent_verified')
+                      AND lower(m.category) <> 'game_playbook'
                     ORDER BY m.importance DESC, m.updated_at DESC
                     LIMIT $lim
                     """;
@@ -315,6 +361,7 @@ public sealed class MemoryStore : IDisposable
                     FROM memories
                     WHERE (topic LIKE $p OR keywords LIKE $p OR content LIKE $p)
                       AND NOT (category = 'recipe' AND source = 'agent_verified')
+                      AND lower(category) <> 'game_playbook'
                     ORDER BY importance DESC, updated_at DESC
                     LIMIT $lim
                     """;
@@ -363,7 +410,7 @@ public sealed class MemoryStore : IDisposable
         bool asksAboutMemory = lower.Contains("hafıza") || lower.Contains("hatırl") || lower.Contains("memory") || lower.Contains("unut") || lower.Contains("ne biliyorsun");
 
         var hits = asksAboutMemory
-            ? GetAllMemories(40).Where(m => !IsLegacyPixelRecipe(m)).Take(14).ToList()
+            ? GetAllMemories(40).Where(m => !IsLegacyPixelRecipe(m) && !string.Equals(m.Category, "game_playbook", StringComparison.OrdinalIgnoreCase)).Take(14).ToList()
             : SearchRelevant(userQuery ?? string.Empty, 8);
         // Always fall back to top high-importance profile/preference memories if FTS had 0 exact keyword hits
         if (hits.Count == 0)

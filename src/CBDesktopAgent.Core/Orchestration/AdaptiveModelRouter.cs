@@ -11,6 +11,7 @@ public enum MidTaskSpeechAction
     SteerActiveTask,
     ParallelChat,
     ReplaceNewTask,
+    StopAndAcknowledge,
     Clarify
 }
 
@@ -61,15 +62,33 @@ public sealed class AdaptiveModelRouter
         RegexOptions.Compiled);
 
     private static readonly Regex MidTaskStatusQuestionRegex = new(
-        @"(?i)^(?:(?:hâlâ|hala|ee|e|kanka)\s+)?(?:bulamadın\s*mı|bulamadım\s*mı|bitti\s*mi|oldu\s*mu|yaptın\s*mı|neredesin|ne\s+durumdasın|ne\s+yapıyorsun|niye\s+yapamıyorsun|did\s+you\s+find|are\s+you\s+done|what\s+are\s+you\s+doing)\b",
+        @"(?i)^(?:(?:hâlâ|hala|ee|e|kanka|ya)\s+)?(?:bulamadın\s*mı|bulamadım\s*mı|bitti\s*mi|oldu\s*mu|yaptın\s*mı|neredesin|ne\s+durumdasın|ne\s+yapıyorsun|niye\s+yapamıyorsun|neyi\s+gecikmeli\s+yapıyorsun|niye\s+gecikmeli\w*|niye\s+algılamıyorsun|neden\s+algılamıyorsun|niye\s+yavaş\w*|neden\s+yavaş\w*|did\s+you\s+find|are\s+you\s+done|what\s+are\s+you\s+doing|why\s+so\s+slow)\b",
         RegexOptions.Compiled);
+
+    // Mid-task frustrated objection to an unwanted or repeated action ("Ya niye bir daha basıyorsun?", "Brev niye kapatıyorsun?", "Yanlış bastın!")
+    // -> MUST immediately halt the faulty action loop and acknowledge naturally instead of echoing "Anlaşıldı, hemen uyguluyorum"!
+    private static readonly Regex MidTaskFrustrationStopRegex = new(
+        @"(?i)(?:\b(?:niye|neden)\s+(?:bir\s*daha|birdaha|tekrar|yine|hâlâ|hala|sürekli|hep)\s+(?:bas\w*|tıkla\w*|aç\w*|kapat\w*|kaydır\w*|sil\w*|yap\w*)\b|\b(?:niye|neden)\s+(?:basıyorsun|tıklıyorsun|açtın|kapattın|kapatıyorsun|sildin|böyle\s+yapıyorsun)\b|\b(?:yanlış\s+(?:bastın|tıkladın|açtın|kapattın|yere\s+bastın|yaptın)|saçmalıyorsun|kafayı\s+yedin|sapıtıyorsun|ne\s+saçmalıyorsun)\b|\b(?:why\s+are\s+you\s+(?:clicking|pressing|closing|opening)\s+(?:again|that)|stop\s+(?:clicking|pressing)|wrong\s+(?:button|window|tab))\b)",
+        RegexOptions.Compiled);
+
+    internal static bool IsMidTaskFrustrationStop(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return false;
+        var trimmed = text.Trim();
+        if (!MidTaskFrustrationStopRegex.IsMatch(trimmed)) return false;
+        // If user also gave a clear new follow-up command ("Yanlış bastın, geri gel"), let ReplaceNewTask run instead of just pausing!
+        var stripped = StripNegatedTurkishReportVerbs(trimmed);
+        if (Regex.IsMatch(stripped, @"(?i)\b(?:yerine|şimdi|hadi)\s+(?:aç\w*|tıkla\w*|geri\s+gel|aşağı\s+in|yukarı\s+çık|kapat\w*)\b"))
+            return false;
+        return true;
+    }
 
     private static readonly Regex ExplicitImperativeActionRegex = new(
         @"(?i)\b(tıkla\w*|click\w*|aç(?:ar\s*mısın|abilir\s*misin|ıp|\s|$)|open|kapat\w*|close|kaydır\w*|scroll|doldur\w*|fill|sil(?:er|in|\s|$)|delete|gönder\w*|send|bas(?:ar\s*mısın|\s|$)|press|seç\w*|select|düzenle\w*|edit|güncelle\w*|update|sırala\w*|sort|filtrele\w*|filter|oynat\w*|durdur\w*|yapıştır\w*|paste|kopyala\w*|copy|sürükle\w*|taşı\w*|oluştur\w*|kur\w*|yükle\w*|yazar\s*mısın|yaz(?:sana|abilir\s*misin|ıp)|type|write|gelir\s*misin|geç\w*|git)\b",
         RegexOptions.Compiled);
 
     private static readonly Regex ConversationalCommentaryRegex = new(
-        @"(?i)(?:\b(?:helal\s+olsun|aferin|eline\s+sağlık|bravo|harikasın|süpersin|güzel\s+geçti|iyi\s+geçti|anladığım\s+kadarıyla|sıkıntı\s+yaşıyorsun|açacağım|göstereceğim|deneyeceğim|bakacağım|alacağım|geçemedik|yapamadık|yapamadım|kaldın\s+sen|ama\s+neyse|görev\s+başarısız|başarısız|hatalı|yanlış\s+(?:yaptın|anladın|kapattın|açtın|tıkladın|seçtin)|sapıtıyorsun|kafayı\s+yedin|niye\s+böyle|ne\s+alaka|neyi\s+yanlış\s+anlıyorsun|task\s+failed|you\s+didn'?t|that\s+was\s+wrong)\b)",
+        @"(?i)(?:\b(?:helal\s+olsun|aferin|eline\s+sağlık|bravo|harikasın|süpersin|güzel\s+geçti|iyi\s+geçti|anladığım\s+kadarıyla|sıkıntı\s+yaşıyorsun|açacağım|göstereceğim|deneyeceğim|bakacağım|alacağım|geçemedik|yapamadık|yapamadım|kaldın\s+sen|ama\s+neyse|görev\s+başarısız|başarısız|hatalı|yanlış\s+(?:yaptın|anladın|kapattın|açtın|tıkladın|seçtin|bastın)|sapıtıyorsun|kafayı\s+yedin|saçmalıyorsun|niye\s+böyle|niye\s+bir\s*daha\s+bas\w*|niye\s+kapatıyorsun|niye\s+algılamıyorsun|neyi\s+gecikmeli\s+yapıyorsun|ne\s+alaka|neyi\s+yanlış\s+anlıyorsun|task\s+failed|you\s+didn'?t|that\s+was\s+wrong|why\s+are\s+you\s+clicking)\b)",
         RegexOptions.Compiled);
 
     // Strip negated Turkish/English report verbs ("kapatmadı", "açmadı", "yapmadı", "didn't close")
@@ -112,12 +131,22 @@ public sealed class AdaptiveModelRouter
     {
         bool isTyped = origin == InputOrigin.Text;
 
+        // Frustrated user objection to an unwanted/repeated click ("Ya niye bir daha basıyorsun?") NEVER steers!
+        if (IsMidTaskFrustrationStop(lowerUtterance))
+            return MidTaskSpeechAction.StopAndAcknowledge;
+
         // Explicitly typed text is NEVER accidental microphone background static — never silently drop it as IgnoreNoise!
         if (!isTyped && (noiseProb >= 0.72 || chosen == "ignore_noise"))
             return MidTaskSpeechAction.IgnoreNoise;
 
         if (!isTyped && chosen == "steer_active_task" && conf < 0.45 && !ExplicitMidTaskSteerKeywords.IsMatch(lowerUtterance))
             return MidTaskSpeechAction.IgnoreNoise;
+
+        // Prevent rhetorical "niye/neden ...?" complaints from being echoed as SteerActiveTask
+        if (chosen == "steer_active_task" && conf < 0.65 &&
+            Regex.IsMatch(lowerUtterance, @"(?i)\b(?:niye|neden|why)\b") &&
+            !ExplicitMidTaskSteerKeywords.IsMatch(lowerUtterance))
+            return MidTaskSpeechAction.ParallelChat;
 
         // Guard active tasks against ultra-low-confidence (<0.55) misheard VOICE STT glitches killing a running task (e.g. "Bir sayfa indi." conf=0.15)!
         if (chosen == "replace_new_task")
@@ -177,7 +206,10 @@ public sealed class AdaptiveModelRouter
     }
 
     private static readonly Regex InstantMidTaskSwitchRegex = new(
-        @"\b(boş\s*ver|boşver|bunu\s+bırak|neyse\s+çık|çık\s+oradan|oradan\s+çık|buradan\s+çık|kapat\s+orayı|bunu\s+kapat|zip'?i\s+kapat|winrar'?ı\s+kapat|vazgeç\s+.*(aç|kapat|çık|git)|forget\s+it|never\s*mind|close\s+that)\b|^neyse[, ]+\S+|^(?:tam\s+ekran(?:a|a\s+al|\s+yap)?|ekranı\s+büyüt(?:ür\s+müsün)?|pencereyi\s+büyüt|büyüt)[.!? ]*$",
+        @"\b(boş\s*ver|boşver|bunu\s+bırak|neyse\s+çık|çık\s+oradan|oradan\s+çık|buradan\s+çık|kapat\s+orayı|bunu\s+kapat|zip'?i\s+kapat|winrar'?ı\s+kapat|vazgeç\s+.*(aç|kapat|çık|git)|forget\s+it|never\s*mind|close\s+that)\b" +
+        @"|\b[a-zçğıöşü0-9]{2,}(?:'?(?:dan|den|tan|ten))\s+çık(?:ar\s*mısın|abilir\s*misin|sana)?\b" +
+        @"|\b(?:şimdi\s+)?(?:en\s+(?:aşağı\w*|alt\w*|yukarı\w*|üst\w*)\s+(?:in\w*|çık\w*|git\w*|kaydır\w*)|sayfanın\s+en\s+(?:alt\w*|üst\w*)\s+(?:in\w*|çık\w*)|scroll\s+to\s+(?:bottom|top))\b" +
+        @"|^neyse[, ]+\S+|^(?:tam\s+ekran(?:a|a\s+al|\s+yap)?|ekranı\s+büyüt(?:ür\s+müsün)?|pencereyi\s+büyüt|büyüt)[.!? ]*$",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     // Instant <1ms / $0 live coaching & tactical steering bypass (never waits 250-750ms on Decisions API!)
@@ -186,8 +218,22 @@ public sealed class AdaptiveModelRouter
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex MidTaskAppOrTaskSwitchGuardRegex = new(
-        @"\b(youtube|gmail|whatsapp|telegram|instagram|chatgpt|chrome|brave|edge|steam|minecraft|notepad|not\s+defteri|hesap\s+makinesi|vs\s*code|kapat\w*|başka\s+(?:oyun|video|site|sekme|sayfa)|yeni\s+(?:video|sekme|görev)|open\s+\w+|close\s+\w+|switch\s+to)\b",
+        @"\b(youtube|gmail|whatsapp|telegram|instagram|chatgpt|chrome|brave|edge|steam|minecraft|notepad|not\s+defteri|hesap\s+makinesi|vs\s*code|kapat\w*|çık\w*|başka\s+(?:oyun|video|site|sekme|sayfa)|yeni\s+(?:video|sekme|görev)|en\s+(?:aşağı\w*|alt\w*|yukarı\w*|üst\w*)|open\s+\w+|close\s+\w+|exit\s+\w+|quit\s+\w+|switch\s+to)\b",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    internal static bool IsOppositeScrollReversalCommand(string newUtterance, string activeGoal)
+    {
+        if (string.IsNullOrWhiteSpace(newUtterance) || string.IsNullOrWhiteSpace(activeGoal)) return false;
+        bool activeIsScrollUp = Regex.IsMatch(activeGoal, @"(?i)\b(yukarı|üst\w*|scroll\s+up)\b") &&
+                                Regex.IsMatch(activeGoal, @"(?i)\b(kaydır\w*|çık\w*|kaldır\w*|scroll)\b");
+        bool activeIsScrollDown = Regex.IsMatch(activeGoal, @"(?i)\b(aşağı|alt\w*|scroll\s+down)\b") &&
+                                  Regex.IsMatch(activeGoal, @"(?i)\b(kaydır\w*|in\w*|indir\w*|scroll)\b");
+        bool newWantsDown = Regex.IsMatch(newUtterance, @"(?i)\b(aşağı\w*|alt\w*|scroll\s+down)\b") &&
+                            Regex.IsMatch(newUtterance, @"(?i)\b(in\w*|indir\w*|kaydır\w*|scroll)\b");
+        bool newWantsUp = Regex.IsMatch(newUtterance, @"(?i)\b(yukarı\w*|üst\w*|scroll\s+up)\b") &&
+                          Regex.IsMatch(newUtterance, @"(?i)\b(çık\w*|kaydır\w*|kaldır\w*|scroll)\b");
+        return (activeIsScrollUp && newWantsDown) || (activeIsScrollDown && newWantsUp);
+    }
 
     /// <summary>
     /// Classifies new speech arriving WHILE a desktop task is actively executing (Lossless True Multitasking Gate).
@@ -207,9 +253,14 @@ public sealed class AdaptiveModelRouter
         if (alphaNum.Length == 0)
             return (MidTaskSpeechAction.IgnoreNoise, "Empty utterance; ignored.");
 
-        // 1. Instant <1ms fast-check for unmistakable abandon/exit/switch commands -> cancel old task & run new one immediately!
-        if (InstantMidTaskSwitchRegex.IsMatch(lower))
-            return (MidTaskSpeechAction.ReplaceNewTask, "Immediate mid-task exit/switch command detected -> replacing active task.");
+        // 0. Instant <1ms frustration/unwanted-action objection gate ("Ya niye bir daha basıyorsun?", "Yanlış bastın!")
+        //    -> immediately halts the unwanted action loop instead of queuing it as coaching!
+        if (IsMidTaskFrustrationStop(lower))
+            return (MidTaskSpeechAction.StopAndAcknowledge, "User objected to unwanted/repeated mid-task action -> stopping cleanly.");
+
+        // 1. Instant <1ms fast-check for unmistakable abandon/exit/switch/scroll-reversal commands -> cancel old task & run new one immediately!
+        if (InstantMidTaskSwitchRegex.IsMatch(lower) || IsOppositeScrollReversalCommand(lower, activeGoal))
+            return (MidTaskSpeechAction.ReplaceNewTask, "Immediate mid-task exit/switch/direction-reversal command detected -> replacing active task.");
 
         // 2. Instant <1ms fast-check for unmistakable parallel chat / live status questions (never swallowed into SteerActiveTask!)
         if (MidTaskStatusQuestionRegex.IsMatch(lower) ||
@@ -231,12 +282,12 @@ public sealed class AdaptiveModelRouter
             new("predicate", "is_garbled_noise",
                 "Is this utterance ONLY meaningless accidental background static, mic check noise ('Test test'), or garbled non-words (like 'Tam kroma.') rather than a real user command, exit request, correction, or question?"),
             new("choice", "mid_task_action",
-                "While the desktop task is actively running, classify the user's new utterance accurately. CRITICAL: If the user asks for a DIFFERENT task, target, video, page, or app (e.g. while liking comments -> 'yeni video aç', 'başka videoya tıkla', 'oyunu oyna', 'Chrome'a geç', 'bunu kapat'), ALWAYS choose replace_new_task so the old task stops cleanly and NEVER leaks into the new task! Choose steer_active_task ONLY when refining, correcting, or speeding up the EXACT SAME ongoing task (e.g. 'daha hızlı', 'sağdaki değil soldaki', 'alt alta yaz', 'B2 değil C3').",
+                "While the desktop task is actively running, classify the user's new utterance accurately. CRITICAL: If the user asks for a DIFFERENT task, target, video, page, app, or exit/close command (e.g. 'yeni video aç', 'bratatodan çık', 'şimdi en aşağı in', 'Chrome'a geç', 'bunu kapat'), ALWAYS choose replace_new_task so the old task stops cleanly! If the user asks a status/complaint question ('niye gecikmeli yapıyorsun?', 'neredesin?'), choose parallel_chat. Choose steer_active_task ONLY when refining, correcting, or speeding up the EXACT SAME ongoing task (e.g. 'daha hızlı', 'sağdaki değil soldaki', 'alt alta yaz', 'B2 değil C3').",
                 Choices: new()
                 {
-                    ("steer_active_task", "Refining, correcting, or accelerating the EXACT SAME active task without changing its core goal (e.g., 'daha hızlı', 'hızlan', 'sağdaki değil soldaki', 'B2 değil C3', 'alt alta yaz', 'yukarı', 'aşağı')."),
-                    ("parallel_chat", "Conversational/status/time/memory question without stopping or changing the running desktop task (e.g., 'dinliyor musun', 'saat kaç', 'hafızanda ne var')."),
-                    ("replace_new_task", "ANY new distinct task, target, video, page, app, or exit/close command (e.g., 'yeni video aç', 'başka videoya gir', 'yorumlara gir', 'tamam neyse çık oradan', 'zipi kapat', 'hesap makinesini aç')."),
+                    ("steer_active_task", "Refining, correcting, or accelerating the EXACT SAME active task without changing its core goal (e.g., 'daha hızlı', 'hızlan', 'sağdaki değil soldaki', 'B2 değil C3', 'alt alta yaz')."),
+                    ("parallel_chat", "Conversational/status/time/memory/delay question without changing the running desktop task (e.g., 'dinliyor musun', 'saat kaç', 'neyi gecikmeli yapıyorsun')."),
+                    ("replace_new_task", "ANY new distinct task, opposite direction command, target, video, page, app, or exit/close command (e.g., 'yeni video aç', 'bratatodan çık', 'şimdi en aşağı in', 'tamam neyse çık oradan', 'zipi kapat', 'hesap makinesini aç')."),
                     ("ignore_noise", "ONLY accidental background noise, mic test ('Test test'), single filler ('Tamam'), or garbled gibberish.")
                 })
         };
@@ -256,13 +307,19 @@ public sealed class AdaptiveModelRouter
 
             return resolved switch
             {
+                MidTaskSpeechAction.StopAndAcknowledge => (MidTaskSpeechAction.StopAndAcknowledge, $"Frustration/unwanted-action override -> stop cleanly."),
                 MidTaskSpeechAction.ReplaceNewTask => (MidTaskSpeechAction.ReplaceNewTask, $"Decisions ({dec.LatencyMs}ms, conf={conf:F2}) -> replace_new_task."),
                 MidTaskSpeechAction.ParallelChat => (MidTaskSpeechAction.ParallelChat, $"Decisions ({dec.LatencyMs}ms, conf={conf:F2}) -> parallel_chat."),
                 _ => (MidTaskSpeechAction.SteerActiveTask, $"Decisions ({dec.LatencyMs}ms, conf={conf:F2}) -> steer_active_task.")
             };
         }
 
-        // Safe fallback when Decisions unavailable: never emit canned Clarify spam; steer short hints or replace on long new commands
+        // Safe fallback when Decisions unavailable: NEVER trap exit/close/open/switch commands into SteerActiveTask!
+        if (Regex.IsMatch(lower, @"(?i)\b(çık\w*|kapat\w*|aç\w*|başka|yeni|exit|quit|close|open)\b"))
+            return (MidTaskSpeechAction.ReplaceNewTask, "Fallback explicit exit/switch/open command -> replace_new_task.");
+        if (Regex.IsMatch(lower, @"(?i)\b(niye|neden|ne\s+yapıyorsun|why)\b"))
+            return (MidTaskSpeechAction.ParallelChat, "Fallback question/complaint -> parallel_chat.");
+
         return lower.Length <= 55
             ? (MidTaskSpeechAction.SteerActiveTask, "Fallback short mid-task steering.")
             : (MidTaskSpeechAction.ReplaceNewTask, "Fallback new task override.");

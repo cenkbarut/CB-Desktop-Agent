@@ -70,6 +70,11 @@ public sealed class AgentOrchestrator : IDisposable
     private ConfirmationRequest? _pendingSelfShutdown;
     private DateTimeOffset _pendingSelfShutdownAtUtc;
     private int _selfShutdownPromptHandled;
+    private ConfirmationRequest? _pendingPcPower;
+    private DateTimeOffset _pendingPcPowerAtUtc;
+    private string _pendingPcPowerKind = string.Empty;
+    private int _pcPowerPromptHandled;
+    internal static Func<string, bool>? PcPowerExecutorOverride;
     private volatile bool _isDesktopTaskActive;
     private volatile bool _isContinuousLoopActive;
     private string _activeTaskGoal = string.Empty;
@@ -301,6 +306,7 @@ public sealed class AgentOrchestrator : IDisposable
         if (_settings.MicrophoneEnabled && _secrets.HasApiKey())
             await EnsureRealtimeConnectionAsync().ConfigureAwait(false);
 
+        _ = Task.Run(SanitizeStoredGamePlaybooks);
         SetState(_settings.MicrophoneEnabled ? AgentVisualState.Listening : AgentVisualState.Idle);
     }
 
@@ -405,8 +411,9 @@ public sealed class AgentOrchestrator : IDisposable
 
     private string? _fragment;
     private long _fragmentAt, _fragmentEpoch;
+    // Only hold genuine trailing unfinished connectors/openers — NEVER swallow complete sentences ending in "kanka", "abi", or "bak"!
     internal static bool IsIncomplete(string text) => Regex.IsMatch(text.Trim().TrimEnd('.', ','),
-        @"(?i)(?:\b(?:ve|sonra|fakat|şimdi|şuraya|oraya|buraya|doğru|için|adı|ismi|adını|şu olsun bak|kanka|abi|bak|and|then|but|named|called)|^tam ekrandan|^önceki videoyu|^yorumları|yorumları be)$");
+        @"(?i)(?:\b(?:ve|sonra|fakat|şimdi|şuraya|oraya|buraya|doğru|için|adı|ismi|adını|şu olsun bak|and|then|but|named|called)|^tam ekrandan|^önceki videoyu|^yorumları|yorumları be)$");
 
     private async Task HandleSttUtteranceAsync(byte[] pcmBytes, double durationSec, long epoch)
     {
@@ -636,6 +643,7 @@ public sealed class AgentOrchestrator : IDisposable
                lower.Contains("oyuna devam") || lower.Contains("oyuna hızlı") ||
                lower.Contains("oyunu kazan") || lower.Contains("hızlıca oyna") ||
                lower.Contains("hızlı oyna") || lower.Contains("oyna") ||
+               Regex.IsMatch(lower, @"\b(yona|oynaa|oynay\w*|play\s+it|play\s+this)\b") ||
                lower.Contains("oynar mısın") || lower.Contains("kazanmaya çalış") ||
                lower.Contains("yenmeye çalış") || lower.Contains("botla oyna") ||
                lower.Contains("bütün yorumları") || lower.Contains("tüm yorumları") ||
@@ -673,21 +681,81 @@ public sealed class AgentOrchestrator : IDisposable
     {
         if (string.IsNullOrWhiteSpace(text)) return false;
         var lower = Regex.Replace(text.Trim().Replace('’', '\'').ToLowerInvariant().TrimEnd('.', '!', '?'), @"\s+", " ");
-        // Never confuse Windows/PC shutdown or closing another app/game/window/tab/media with closing CB Desktop Agent itself!
-        if (Regex.IsMatch(lower, @"\b(bilgisayar\w*|pc|windows|laptop|sistem\w*|oyun\w*|pencere\w*|sekme\w*|sayfa\w*|chrome|tarayıcı\w*|youtube|video\w*|müzi[kğ]\w*|ses\w*|not\s*defteri|hesap\s*makinesi|zip|winrar|klasör\w*|dosya\w*|ekran\w*)\b"))
-            return false;
         // Explicit negations ("kendini kapatma", "asistanı kapatma") must NOT request shutdown
         if (Regex.IsMatch(lower, @"\b(kapatma|kapanma|çıkma|sonlandırma|don'?t\s+(?:close|shut|quit|exit))\b"))
             return false;
 
+        // Check unmistakable self-targeted shutdown FIRST — supporting BOTH normal ("kendini kapat") AND
+        // inverted Turkish ("of kapat kendini", "kapat kendini diyorum", "brev niye kapatıyorsun kapat kendini")!
+        if (Regex.IsMatch(lower,
+                @"\b(?:kendini|kendin|asistan(?:ı|i)?|cb\s*desktop(?:\s*agent)?(?:'?[ıiuü])?)\s+(?:tamamen\s+|artık\s+)?(?:kapat(?:ır\s*mısın|abilir\s*misin|ıyor\s*musun|sana)?|sonlandır(?:ır\s*mısın|abilir\s*misin|sana)?|durdur\s+ve\s+kapat)\b" +
+                @"|\b(?:kapat(?:ır\s*mısın|abilir\s*misin|sana)?|sonlandır(?:ır\s*mısın|sana)?)\s+(?:artık\s+|tamamen\s+)?(?:kendini|kendin|asistan(?:ı|i)?|cb\s*desktop(?:\s*agent)?(?:'?[ıiuü])?)\b" +
+                @"|\b(?:close|shut\s*down|shutdown|quit|exit|terminate)\s+(?:yourself|the\s+assistant|assistant|cb\s*desktop(?:\s*agent)?)\b" +
+                @"|\bshut\s+yourself\s+down\b",
+                RegexOptions.IgnoreCase))
+            return true;
+
+        // For generic phrases without "kendini / asistan / cb desktop agent" (e.g. "kapan", "uygulamayı tamamen kapat"),
+        // never confuse Windows/PC shutdown or closing another app/game/window/tab/media with closing CB Desktop Agent!
+        if (Regex.IsMatch(lower, @"\b(bilgisayar\w*|bilgisiyar\w*|pc|windows|laptop|sistem\w*|oyun\w*|pencere\w*|sekme\w*|sayfa\w*|chrome|brave|edge|tarayıcı\w*|youtube|video\w*|müzi[kğ]\w*|ses\w*|not\s*defteri|hesap\s*makinesi|zip|winrar|klasör\w*|dosya\w*|ekran\w*)\b"))
+            return false;
+
         return Regex.IsMatch(lower,
-            @"\b(?:kendini|kendin|asistan(?:ı|i)?|cb\s*desktop(?:\s*agent)?(?:'?[ıiuü])?|program(?:ı|i)\s+tamamen|uygulama(?:yı|yi)\s+tamamen)\s+(?:tamamen\s+)?(?:kapat(?:ır\s*mısın|abilir\s*misin|ıyor\s*musun|sana)?|sonlandır(?:ır\s*mısın|abilir\s*misin|sana)?|durdur\s+ve\s+kapat)\b" +
+            @"\b(?:program(?:ı|i)\s+tamamen|uygulama(?:yı|yi)\s+tamamen)\s+(?:kapat(?:ır\s*mısın|abilir\s*misin|ıyor\s*musun|sana)?|sonlandır(?:ır\s*mısın|abilir\s*misin|sana)?)\b" +
             @"|\b(?:sen|kendin|asistan|cb\s*desktop(?:\s*agent)?|lütfen|hadi|kanka|artık)\s+(?:tamamen\s+)?kapan(?:ır\s*mısın|abilir\s*misin|sana|\s+artık)?\b" +
             @"|^kapan(?:ır\s*mısın|abilir\s*misin|sana|\s+artık)?$" +
-            @"|\b(?:asistandan|cb\s*desktop(?:\s*agent)?'?tan|uygulamadan\s+tamamen)\s+(?:çık(?:ar\s*mısın|abilir\s*misin|sana)?|ayrıl)\b" +
-            @"|\b(?:close|shut\s*down|shutdown|quit|exit|terminate)\s+(?:yourself|the\s+assistant|assistant|cb\s*desktop(?:\s*agent)?)\b" +
-            @"|\bshut\s+yourself\s+down\b",
+            @"|\b(?:asistandan|cb\s*desktop(?:\s*agent)?'?tan|uygulamadan\s+tamamen)\s+(?:çık(?:ar\s*mısın|abilir\s*misin|sana)?|ayrıl)\b",
             RegexOptions.IgnoreCase);
+    }
+
+    internal static (bool IsPowerRequest, string Kind) ParsePcPowerRequest(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return (false, string.Empty);
+        var lower = Regex.Replace(text.Trim().Replace('’', '\'').ToLowerInvariant().TrimEnd('.', '!', '?'), @"\s+", " ");
+        if (Regex.IsMatch(lower, @"\b(kapatma|yeniden\s+başlatma|don'?t\s+(?:shut|turn\s+off|restart))\b"))
+            return (false, string.Empty);
+        if (IsSelfShutdownRequest(lower))
+            return (false, string.Empty);
+
+        if (Regex.IsMatch(lower,
+            @"\b(?:bilgisayar\w*|bilgisiyar\w*|pc(?:'?yi)?|laptop\w*|sistem\w*|windows(?:'?u)?)\s+(?:yeniden\s+başlat\w*|restart\w*)\b" +
+            @"|\b(?:restart|reboot)\s+(?:the\s+)?(?:pc|computer|windows|laptop|system)\b",
+            RegexOptions.IgnoreCase))
+            return (true, "restart");
+
+        if (Regex.IsMatch(lower,
+            @"\b(?:bilgisayar\w*|bilgisiyar\w*|pc(?:'?yi)?|laptop\w*|sistem\w*)\s+(?:tamamen\s+)?(?:kapat(?:ır\s*mısın|abilir\s*misin|sana)?|kapa)\b" +
+            @"|\b(?:kapat(?:ır\s*mısın|sana)?)\s+(?:bilgisayar\w*|bilgisiyar\w*|pc(?:'?yi)?|laptop\w*)\b" +
+            @"|\b(?:shut\s*down|shutdown|turn\s+off|power\s+off)\s+(?:the\s+)?(?:pc|computer|windows|laptop|system)\b",
+            RegexOptions.IgnoreCase))
+            return (true, "shutdown");
+
+        return (false, string.Empty);
+    }
+
+    private bool ExecuteConfirmedPcPower(string kind)
+    {
+        if (PcPowerExecutorOverride != null)
+            return PcPowerExecutorOverride(kind);
+        try
+        {
+            string args = string.Equals(kind, "restart", StringComparison.OrdinalIgnoreCase)
+                ? "/r /t 5"
+                : "/s /t 5";
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = "shutdown.exe",
+                Arguments = args,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            });
+            return true;
+        }
+        catch (Exception ex)
+        {
+            LogDiag($"[PcPower] Failed to start shutdown.exe: {ex.Message}");
+            return false;
+        }
     }
 
     internal static bool IsSelfShutdownAffirmation(string text)
@@ -902,6 +970,128 @@ public sealed class AgentOrchestrator : IDisposable
             return Finish("self-shutdown-confirm", "CB Desktop Agent'ı tamamen kapatmak istiyor musun? Kapatmam için 'Evet' veya 'Onaylıyorum' de (iptal için 'Hayır').", true);
         }
 
+        // Two-step confirmed Windows PC Shutdown / Restart state machine (never tries blind Win+R / Win+X / Ctrl+Alt+Del!)
+        ConfirmationRequest? activePowerReq = null;
+        string activePowerKind = string.Empty;
+        bool powerExpired = false;
+        lock (_diagLock)
+        {
+            if (_pendingPcPower != null)
+            {
+                if (_pendingPcPower.Decision.Task.IsCompleted)
+                {
+                    _pendingPcPower = null;
+                }
+                else if ((DateTimeOffset.UtcNow - _pendingPcPowerAtUtc).TotalSeconds > 30)
+                {
+                    activePowerReq = _pendingPcPower;
+                    _pendingPcPower = null;
+                    powerExpired = true;
+                }
+                else
+                {
+                    activePowerReq = _pendingPcPower;
+                    activePowerKind = _pendingPcPowerKind;
+                }
+            }
+        }
+        if (powerExpired && activePowerReq != null)
+        {
+            Interlocked.Exchange(ref _pcPowerPromptHandled, 1);
+            activePowerReq.Decision.TrySetResult(false);
+            activePowerReq = null;
+        }
+        if (activePowerReq != null)
+        {
+            if (IsSelfShutdownAffirmation(userCommand))
+            {
+                lock (_diagLock)
+                {
+                    if (_pendingPcPower == activePowerReq) _pendingPcPower = null;
+                }
+                Interlocked.Exchange(ref _pcPowerPromptHandled, 1);
+                activePowerReq.Decision.TrySetResult(true);
+                _memory.AddSessionTurn("user", userCommand);
+                bool ok = ExecuteConfirmedPcPower(activePowerKind);
+                string label = activePowerKind == "restart" ? "yeniden başlatılıyor" : "5 saniye içinde kapatılıyor";
+                LogDiag($"[PcPower] Confirmed ({activePowerKind}) -> ok={ok}.");
+                return Finish("pc-power-confirmed", ok ? $"Onaylandı — bilgisayar {label}." : "Bilgisayar güç komutu başlatılamadı.", ok);
+            }
+            if (IsSelfShutdownRejection(userCommand))
+            {
+                lock (_diagLock)
+                {
+                    if (_pendingPcPower == activePowerReq) _pendingPcPower = null;
+                }
+                Interlocked.Exchange(ref _pcPowerPromptHandled, 1);
+                activePowerReq.Decision.TrySetResult(false);
+                _memory.AddSessionTurn("user", userCommand);
+                LogDiag("[PcPower] Cancelled by user.");
+                return Finish("pc-power-cancelled", "Tamam, bilgisayar kapatma iptal edildi.", true);
+            }
+            lock (_diagLock)
+            {
+                if (_pendingPcPower == activePowerReq) _pendingPcPower = null;
+            }
+            Interlocked.Exchange(ref _pcPowerPromptHandled, 1);
+            activePowerReq.Decision.TrySetResult(false);
+        }
+
+        var (isPowerReq, powerKind) = ParsePcPowerRequest(userCommand);
+        if (isPowerReq)
+        {
+            StopCurrentTaskGracefully(quiet: true);
+            _memory.AddSessionTurn("user", userCommand);
+            bool isRestart = powerKind == "restart";
+            var req = new ConfirmationRequest
+            {
+                ActionCategory = isRestart ? "pc_restart" : "pc_shutdown",
+                Title = isRestart ? "Bilgisayar Yeniden Başlatılsın mı?" : "Bilgisayar Kapatılsın mı?",
+                Description = isRestart
+                    ? "Bilgisayarı yeniden başlatmak istiyor musun? Açık kaydedilmemiş çalışmalar kapanır. Onay için 'Evet' de veya Onayla'ya tıkla."
+                    : "Bilgisayarı tamamen kapatmak istiyor musun? Açık kaydedilmemiş çalışmalar kapanır. Onay için 'Evet' de veya Onayla'ya tıkla."
+            };
+            lock (_diagLock)
+            {
+                _pendingPcPower = req;
+                _pendingPcPowerKind = powerKind;
+                _pendingPcPowerAtUtc = DateTimeOffset.UtcNow;
+            }
+            Interlocked.Exchange(ref _pcPowerPromptHandled, 0);
+            _ = req.Decision.Task.ContinueWith(t =>
+            {
+                if (Interlocked.Exchange(ref _pcPowerPromptHandled, 1) != 0) return;
+                lock (_diagLock)
+                {
+                    if (_pendingPcPower == req) _pendingPcPower = null;
+                }
+                bool approved = t.Status == TaskStatus.RanToCompletion && t.Result;
+                if (approved)
+                {
+                    bool ok = ExecuteConfirmedPcPower(powerKind);
+                    LogDiag($"[PcPower] Confirmed via overlay button ({powerKind}) -> ok={ok}.");
+                    AssistantStreamUpdated?.Invoke(ok
+                        ? (isRestart ? "Onaylandı — bilgisayar 5 saniye içinde yeniden başlatılıyor." : "Onaylandı — bilgisayar 5 saniye içinde kapatılıyor.")
+                        : "Bilgisayar güç komutu başlatılamadı.", true);
+                }
+                else
+                {
+                    LogDiag("[PcPower] Cancelled via overlay button.");
+                    AssistantStreamUpdated?.Invoke("Tamam, bilgisayar kapatma iptal edildi.", true);
+                    if (!_isDesktopTaskActive && !_lifetime.IsCancellationRequested)
+                        SetState(_settings.MicrophoneEnabled ? AgentVisualState.Listening : AgentVisualState.Idle);
+                }
+            }, TaskScheduler.Default);
+
+            LogDiag($"[PcPower] Requested ({powerKind}) -> awaiting explicit user confirmation.");
+            ConfirmationRequested?.Invoke(req);
+            return Finish("pc-power-confirm",
+                isRestart
+                    ? "Bilgisayarı yeniden başlatmamı onaylıyor musun? Onay için 'Evet' de (iptal için 'Hayır')."
+                    : "Bilgisayarı kapatmamı onaylıyor musun? Onay için 'Evet' de (iptal için 'Hayır').",
+                true);
+        }
+
         // Instant $0 voice/text resolution while paused on User Takeover ("Ajana bırak" / "Devam et" / "Kendim devam")
         bool hasPendingTakeover;
         lock (_diagLock)
@@ -1014,6 +1204,18 @@ public sealed class AgentOrchestrator : IDisposable
                 LogDiag($"[Multitask] {action} | {rationale}");
                 history.RoutingRationale = rationale;
                 if (action == MidTaskSpeechAction.IgnoreNoise) return history;
+                if (action == MidTaskSpeechAction.StopAndAcknowledge)
+                {
+                    _memory.AddSessionTurn("user", userCommand);
+                    ReleaseDispatch();
+                    StopCurrentTaskGracefully(quiet: true);
+                    bool tr = !string.Equals(_settings.UiLanguage, "en", StringComparison.OrdinalIgnoreCase);
+                    string ackMsg = tr
+                        ? "Haklısın, hemen durdurdum. Nasıl devam etmemi istersin?"
+                        : "You're right, I stopped immediately. How would you like to proceed?";
+                    _memory.AddSessionTurn("assistant", ackMsg);
+                    return Finish("frustration-stop", ackMsg, true);
+                }
                 if (action == MidTaskSpeechAction.ParallelChat)
                 {
                     _memory.AddSessionTurn("user", userCommand);
@@ -1108,8 +1310,21 @@ public sealed class AgentOrchestrator : IDisposable
             ReleaseDispatch();
             var ct = owner.Token;
             var (hwnd, _, proc) = ScreenCaptureEngine.GetActiveWindowInfo();
-            if (hwnd == ScreenCaptureEngine.OverlayWindowHandle || proc == "CBDesktopAgent")
+            if ((hwnd == IntPtr.Zero || hwnd == ScreenCaptureEngine.OverlayWindowHandle || proc == "CBDesktopAgent") &&
+                _screen.LastExternalWindowHandle != IntPtr.Zero)
+            {
                 UiAutomationEngine.TryFocus(_screen.LastExternalWindowHandle);
+                // Wait briefly (up to 120ms) for Windows foreground focus to actually settle off CBDesktopAgent
+                // so fast-path scroll/hotkey NEVER hits a stale "Foreground target changed" race!
+                for (int fw = 0; fw < 6 && !ct.IsCancellationRequested; fw++)
+                {
+                    await Task.Delay(20, ct).ConfigureAwait(false);
+                    var (chkHwnd, _, chkProc) = ScreenCaptureEngine.GetActiveWindowInfo();
+                    if (chkHwnd != IntPtr.Zero && chkHwnd != ScreenCaptureEngine.OverlayWindowHandle &&
+                        !chkProc.Equals("CBDesktopAgent", StringComparison.OrdinalIgnoreCase))
+                        break;
+                }
+            }
             ct.ThrowIfCancellationRequested();
             if (fast.Matched && fast.Actions[0].Type == "close_window" && fast.Actions[0].TargetName == null)
             {
@@ -1136,6 +1351,7 @@ public sealed class AgentOrchestrator : IDisposable
                 else snap = null;
                 history.FirstActionMs = sw.ElapsedMilliseconds;
                 int completedLocal = 0;
+                int localFocusRetries = 0;
                 var remainingLocal = fast.Actions;
                 List<ActionExecutionResult> results = [];
                 while (!ct.IsCancellationRequested && remainingLocal.Count > 0)
@@ -1144,6 +1360,18 @@ public sealed class AgentOrchestrator : IDisposable
                         null, ct, userCommand).ConfigureAwait(false);
                     ct.ThrowIfCancellationRequested();
                     history.StepsExecuted.AddRange(results.Select(r => $"{r.LayerUsed}: {r.Message}"));
+
+                    if (results.Any(r => r.AbortedByScreenChange) && localFocusRetries < 1)
+                    {
+                        localFocusRetries++;
+                        if (_screen.LastExternalWindowHandle != IntPtr.Zero)
+                            UiAutomationEngine.TryFocus(_screen.LastExternalWindowHandle);
+                        await Task.Delay(50, ct).ConfigureAwait(false);
+                        snap = local.Type is "scroll" or "continuous_scroll"
+                            ? await _screen.CaptureNowAsync(false, ct).ConfigureAwait(false)
+                            : null;
+                        continue;
+                    }
 
                     if (!results.Any(r => r.AbortedByUserTakeover))
                         break;
@@ -1166,14 +1394,17 @@ public sealed class AgentOrchestrator : IDisposable
                         : fast.Actions.Skip(completedLocal).ToList();
                 }
                 history.Succeeded = results.Count > 0 && results.All(r => r.Success);
-                history.StatusSummary = string.Join(" ", results.Select(r => r.Message));
+                history.StatusSummary = history.Succeeded
+                    ? fast.Description
+                    : string.Join(" ", results.Select(r => r.Message));
                 if (history.Succeeded && local.Type == "open_app" && _settings.ScreenTrackingEnabled)
                 {
                     _lastTarget = ScreenCaptureEngine.GetActiveWindowInfo().Title;
                     _lastTargetAt = Environment.TickCount64;
                 }
+                bool transientFocusAborted = !history.Succeeded && results.Any(r => r.AbortedByScreenChange);
                 if (history.Succeeded || results.Any(r => r.Blocked || r.AbortedByUserTakeover || r.RequiresConfirmation) ||
-                    local.Type is not ("open_app" or "media_state" or "close_window") || !_settings.ScreenTrackingEnabled)
+                    (!transientFocusAborted && local.Type is not ("open_app" or "media_state" or "close_window")) || !_settings.ScreenTrackingEnabled)
                 {
                     AssistantStreamUpdated?.Invoke(history.StatusSummary, true);
                     return history;
@@ -1201,7 +1432,7 @@ public sealed class AgentOrchestrator : IDisposable
         catch (Exception ex)
         {
             LogDiag($"[Task {history.TaskId}] {ex.Message}");
-            history.StatusSummary = "Görev tamamlanamadı. " + DpapiSecretStore.RedactSecrets(ex.Message);
+            history.StatusSummary = ResponsesClient.FormatFriendlyNetworkError(ex.Message, _settings.UiLanguage);
             AssistantStreamUpdated?.Invoke(history.StatusSummary, true);
             return history;
         }
@@ -1351,6 +1582,7 @@ public sealed class AgentOrchestrator : IDisposable
         string? loadedPlaybookKey = null;
         string? activeGamePlaybook = null;
         var recentCoreSignatures = new Queue<string>();
+        var recentPointClicks = new List<(int X, int Y, int Step)>();
         var tried = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var approvedCategoriesForTask = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         IntPtr lockedTaskHwnd = initialSnap?.ActiveWindowHandle ?? IntPtr.Zero;
@@ -1488,9 +1720,9 @@ public sealed class AgentOrchestrator : IDisposable
             }
 
             // Proactive OS Obstacle Recovery (P1): if Windows Notification/Calendar/Start shell flyout popped over the task
-            // while the user didn't ask for Start/Notifications, auto-dismiss it (ESC) and restore task window focus in <80ms!
+            // while the user didn't ask for Start/Search/Notifications/Power, auto-dismiss it (ESC) and restore task window focus in <80ms!
             if (lockedTaskHwnd != IntPtr.Zero && UiAutomationEngine.IsWindowStillVisible(lockedTaskHwnd) &&
-                !Regex.IsMatch(originalGoal, @"(?i)\b(bildirim|takvim|başlat\s+menü|start\s+menu|notification|calendar|saat)\b"))
+                !Regex.IsMatch(originalGoal, @"(?i)\b(bildirim|takvim|başlat|start\s*menu|notification|calendar|saat|ara\b|search|bilgisayar\w*|bilgisiyar\w*|pc\b|güç|power|shutdown|yeniden\s+başlat|ayar\w*)\b"))
             {
                 var (fgNowHwnd, fgNowTitle, fgNowProc) = ScreenCaptureEngine.GetActiveWindowInfo();
                 if (IsBlockingWindowsShellFlyout(fgNowProc, fgNowTitle))
@@ -1598,12 +1830,7 @@ public sealed class AgentOrchestrator : IDisposable
                     {
                         liveSteering = string.Join(" | ", freshSteering);
                         foreach (var dirItem in freshSteering)
-                        {
-                            var trimmedDir = dirItem.Length > 220 ? dirItem[..220] + "…" : dirItem;
-                            activeDirectives.RemoveAll(d => string.Equals(d, trimmedDir, StringComparison.OrdinalIgnoreCase));
-                            activeDirectives.Add(trimmedDir);
-                            while (activeDirectives.Count > 5) activeDirectives.RemoveAt(0);
-                        }
+                            MergeActiveDirective(activeDirectives, dirItem);
                         AppendTaskNote($"User coaching @{step}: {liveSteering}");
                         if (continuousLoop)
                             SaveGamePlaybookInsightAsync(currentSnap.ActiveWindowTitle, currentSnap.ActiveProcessName, "KULLANICI", liveSteering);
@@ -2145,6 +2372,23 @@ public sealed class AgentOrchestrator : IDisposable
                 pendingToolOutputs = turn.ToolCallIds.Select(id => new ToolCallOutputItem(id, $"Repeat blocked.{triedHint} Switch to a different method now.")).ToList();
                 continue;
             }
+            // Anti-Double-Toggle Guard (M2): on non-continuous tasks, NEVER blindly re-click the exact same (x,y +-18px)
+            // icon/toggle button within the last 3 turns (even if TargetName changed or another click intervened!) —
+            // prevents flipping Read-Aloud/Play/Mute/Copy buttons back ON/OFF repeatedly!
+            if (IsBlindRepeatPointClick(recentPointClicks, turn.PlannedActions, step, continuousLoop, currentSnap.ActiveWindowTitle, originalGoal))
+            {
+                repeatedSignatureCount++;
+                LogDiag($"[Anti-Double-Toggle] Step {step}: blocked blind repeat click on previously clicked coordinate.");
+                if (repeatedSignatureCount > 2)
+                {
+                    history.StatusSummary = "Aynı düğmeye tekrar tekrar basma engellendi; mevcut durumu kontrol edip yeni talimatını bekliyorum.";
+                    AssistantStreamUpdated?.Invoke(history.StatusSummary, true);
+                    return;
+                }
+                obstacleNote = "DOUBLE_TOGGLE_BLOCKED: You ALREADY clicked that exact button coordinate within the last 3 steps! NEVER re-click an audio/read-aloud/copy/play/mute toggle blindly (it toggles the state BACK!). Inspect the screen or wait briefly, verify whether your earlier click already succeeded, or use a DIFFERENT verified control — NEVER click browser Extensions/Settings toolbar!";
+                pendingToolOutputs = turn.ToolCallIds.Select(id => new ToolCallOutputItem(id, "Double-toggle click blocked. Inspect state or use a different in-scope control.")).ToList();
+                continue;
+            }
             // Detect 2-step A->B->A->B ping-pong cycles (e.g., Alt+Tab <-> same click) in non-continuous tasks!
             if (!continuousLoop && DetectPingPongCycle(recentCoreSignatures))
             {
@@ -2301,6 +2545,11 @@ public sealed class AgentOrchestrator : IDisposable
                     if (newHwnd != IntPtr.Zero && !newProc.Equals("CBDesktopAgent", StringComparison.OrdinalIgnoreCase) &&
                         !IsBlockingWindowsShellFlyout(newProc, string.Empty))
                         lockedTaskHwnd = newHwnd;
+                }
+                else if (actType == "click" && turn.PlannedActions[rIdx].X is int rcx && turn.PlannedActions[rIdx].Y is int rcy)
+                {
+                    recentPointClicks.Add((rcx, rcy, step));
+                    while (recentPointClicks.Count > 6) recentPointClicks.RemoveAt(0);
                 }
             }
 
@@ -2460,6 +2709,13 @@ public sealed class AgentOrchestrator : IDisposable
                     currentSnap = verifySnap;
                     hasFreshSnapFromVerify = true;
                     RecordVisitedContext(verifySnap.ActiveWindowTitle);
+                    if (verifySnap.ActiveWindowHandle != preHwnd ||
+                        verifySnap.ChangeRatioFromPrevious >= 0.18 ||
+                        ComputerUseEngine.IsSignificantTitleChange(before.ActiveWindowTitle, verifySnap.ActiveWindowTitle))
+                    {
+                        // Genuine page/dialog/window transition -> prior button coordinates belong to the old screen!
+                        recentPointClicks.Clear();
+                    }
                     bool screenUnchanged = verifySnap.PerceptualHash == preHash && verifySnap.ActiveWindowHandle == preHwnd &&
                         before.ActiveWindowTitle == verifySnap.ActiveWindowTitle &&
                         !before.IsRegionalCrop && !ScreenCaptureEngine.HasChanged(before, verifySnap, turn.PlannedActions);
@@ -2823,7 +3079,8 @@ public sealed class AgentOrchestrator : IDisposable
         - LIVE STATUS RULE: Set a brief 3-6 word user-language description on the first action of each turn (e.g. 'Gmail açılıyor', 'Rapor dosyası güncelleniyor' in Turkish or matching the user's language) so the compact live step strip stays clear.
         - GROUNDING & MULTI-TAB RULE (GOAL-LOCK & OBSTACLE DOCTRINE):
           * NEVER invent, fabricate, or claim unverified text, results, or actions. Only report what is visibly confirmed on screen or in tool outputs.
-          * STRICT GOAL LOCK: Execute ONLY what CURRENT USER GOAL asks — NEVER stray to unrelated tabs, apps, sidebars, settings, or buttons outside the task!
+          * STRICT GOAL LOCK: Execute ONLY what CURRENT USER GOAL asks — NEVER stray to unrelated tabs, apps, browser Extensions/Settings/Bookmarks toolbar, Windows taskbar, sidebars, or buttons outside the task!
+          * DIRECT COPY-BUTTON & SINGLE-TAP TOGGLE RULE: On AI chat pages (ChatGPT, Claude, Gemini) or code/text blocks, when asked to copy the latest answer/text, IMMEDIATELY click the visible Copy icon ('Kopyala' / 'Copy') under the message (1 step!) — NEVER waste 15+ steps dragging text or ping-pong scrolling! For audio/read-aloud/play/stop/mute/copy icon buttons, click ONCE and verify — NEVER blindly click the same icon a second time (toggling it back!), and NEVER confuse a message's 'Read Aloud / Sesli oku' speaker icon with ChatGPT's bottom-right 'Voice Mode / Sesli mod' waveform button!
           * PROACTIVE OBSTACLE CLEARING: Whenever a real in-path obstacle physically blocks the current goal (cookie banner, ad/promo modal, login nudge, popup dialog, Windows notification/calendar flyout, wrong tab/window on top), dismiss ONLY that obstacle directly (ESC, click its X/Kapat/Atla/Reddet button, focus_window, or browser_tabs) and immediately resume the exact goal!
           * LOOP ESCAPE: If an action fails or has zero effect, NEVER repeat the same failing step — immediately pivot to an alternative in-scope tool (browser_tabs, ui_invoke, keyboard shortcut, focus_window, scroll, or request_regional_zoom).
         - DETERMINISTIC BROWSER TAB & DEEP WEB RESEARCH RULE:
@@ -3105,15 +3362,220 @@ public sealed class AgentOrchestrator : IDisposable
         return clean.Length > 36 ? clean[..36].Trim() : clean;
     }
 
+    internal static bool IsValidGamePlaybookTarget(string? windowTitle, string? procName)
+    {
+        var proc = (procName ?? string.Empty).Trim().ToLowerInvariant();
+        if (proc.EndsWith(".exe", StringComparison.Ordinal)) proc = proc[..^4];
+        if (proc is "steam" or "steamwebhelper" or "epicgameslauncher" or "explorer" or "cbdesktopagent"
+            or "notepad" or "notepad++" or "code" or "cursor" or "devenv" or "winword" or "excel"
+            or "powerpnt" or "taskmgr" or "systemsettings" or "applicationframehost"
+            or "shellexperiencehost" or "startmenuexperiencehost" or "searchhost"
+            or "whatsapp" or "telegram" or "discord" or "slack" or "teams" or "outlook" or "cmd" or "powershell" or "wt")
+            return false;
+
+        var key = NormalizeGamePlaybookKey(windowTitle, procName);
+        if (string.IsNullOrWhiteSpace(key)) return false;
+
+        if (Regex.IsMatch(key, @"(?i)^(?:steam|epic\s*games|brave|google\s*chrome|chrome|microsoft\s*edge|edge|firefox|opera|chatgpt|openai|claude|gemini|gmail|youtube|whatsapp|telegram|instagram|facebook|twitter|reddit|google|yeni\s+sekme|new\s+tab|dosya\s+gezgini|file\s+explorer|ayarlar|settings|not\s+defteri|notepad|hesap\s+makinesi|calculator|visual\s+studio|masaüstü|desktop|indirilenler|downloads|ara|search|program\s+manager)$"))
+            return false;
+
+        // Inside web browsers, 95% of tabs are non-games (work, banking, AI chat, docs, shopping).
+        // Require a genuine browser-game signal in the tab title (native Steam/PC game .exes bypass this freely without any name list!).
+        if (UiAutomationEngine.IsBrowserProcess(proc))
+        {
+            if (Regex.IsMatch(windowTitle ?? string.Empty,
+                @"(?i)\b(chatgpt|claude|gemini|gmail|outlook|docs\.google|sheets|whatsapp|telegram|youtube|haber\w*|news|finans\w*|çalışma\w*|wikipedia|github|stack\s*overflow|google'?da\s+ara)\b"))
+                return false;
+            if (!Regex.IsMatch(windowTitle ?? string.Empty,
+                @"(?i)\b(game\w*|oyun\w*|chess|satranç|lichess|terrafront|territorial|cookie\s*clicker|2048|sudoku|minesweeper|mayın\s*tarlası|wordle|solitaire|tetris|snake|agar|slither|krunker|poki|crazygames|itch\.io|kongregate|miniclip|arena|survivor\w*|dama|checkers|tavla|backgammon|mahjong|go\s+game|baduk|human\s+benchmark)\b|\.io\b"))
+                return false;
+        }
+        return true;
+    }
+
+    internal static bool IsValidGamePlaybookInsight(string? categoryTag, string? insight)
+    {
+        var clean = (insight ?? string.Empty).Trim();
+        if (clean.Length < 4) return false;
+
+        // NEVER persist exit, quit, stop, close, or frustrated complaint commands into a game's playbook!
+        if (Regex.IsMatch(clean,
+            @"(?i)(?:\b(?:çık\w*|kapat\w*|dur\b|durdur\w*|iptal\w*|vazgeç\w*|bırak\w*|niye\b|neden\b|yanlış\s+bast|saçmalı|kafayı\s+yed|exit|quit|close\s+game|stop\s+playing|alt\+f4)\b|\S+(?:dan|den|tan|ten)\s+çık)"))
+            return false;
+
+        // Never persist ephemeral raw pixel coords without control names into [KONTROL] (breaks across resolutions/menus)
+        if (string.Equals(categoryTag, "KONTROL", StringComparison.OrdinalIgnoreCase) &&
+            Regex.IsMatch(clean, @"(?i)^click\(\d+,\s*\d+\)"))
+            return false;
+
+        return true;
+    }
+
+    internal static string SanitizeGamePlaybookContent(string? rawContent)
+    {
+        if (string.IsNullOrWhiteSpace(rawContent)) return string.Empty;
+        string rebuilt = string.Empty;
+        foreach (var rawLine in rawContent.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var m = Regex.Match(rawLine.Trim(), @"^\[([A-ZÇĞİÖŞÜ]+)\]\s*(.+)$");
+            string tag = m.Success ? m.Groups[1].Value : "TAKTİK";
+            string body = m.Success ? m.Groups[2].Value : rawLine.Trim();
+            foreach (var item in body.Split(" ; ", StringSplitOptions.RemoveEmptyEntries))
+            {
+                var trimmed = item.Trim();
+                if (IsValidGamePlaybookInsight(tag, trimmed))
+                    rebuilt = MergeStructuredGamePlaybook(rebuilt, tag, trimmed);
+            }
+        }
+        return rebuilt;
+    }
+
+    internal static void MergeActiveDirective(List<string> activeDirectives, string rawDirective)
+    {
+        var trimmed = (rawDirective ?? string.Empty).Trim();
+        if (trimmed.Length == 0) return;
+        if (trimmed.Length > 220) trimmed = trimmed[..220] + "…";
+
+        // Remove superseded opposite-direction or conflicting directives so the model NEVER gets contradictory rules!
+        bool newUp = Regex.IsMatch(trimmed, @"(?i)\b(yukarı|üst\w*|up)\b");
+        bool newDown = Regex.IsMatch(trimmed, @"(?i)\b(aşağı|alt\w*|down)\b");
+        bool newLeft = Regex.IsMatch(trimmed, @"(?i)\b(sol\w*|left)\b");
+        bool newRight = Regex.IsMatch(trimmed, @"(?i)\b(sağ\w*|right)\b");
+        bool newFast = Regex.IsMatch(trimmed, @"(?i)\b(hızlı|hızlan\w*|seri|faster|turbo)\b");
+        bool newSlow = Regex.IsMatch(trimmed, @"(?i)\b(yavaş\w*|sakin|slower)\b");
+
+        activeDirectives.RemoveAll(d =>
+            string.Equals(d, trimmed, StringComparison.OrdinalIgnoreCase) ||
+            (newDown && !newUp && Regex.IsMatch(d, @"(?i)\b(yukarı|üst\w*|up)\b")) ||
+            (newUp && !newDown && Regex.IsMatch(d, @"(?i)\b(aşağı|alt\w*|down)\b")) ||
+            (newLeft && !newRight && Regex.IsMatch(d, @"(?i)\b(sağ\w*|right)\b")) ||
+            (newRight && !newLeft && Regex.IsMatch(d, @"(?i)\b(sol\w*|left)\b")) ||
+            (newFast && !newSlow && Regex.IsMatch(d, @"(?i)\b(yavaş\w*|slower)\b")) ||
+            (newSlow && !newFast && Regex.IsMatch(d, @"(?i)\b(hızlı|hızlan\w*|faster)\b")));
+
+        activeDirectives.Add(trimmed);
+        while (activeDirectives.Count > 5) activeDirectives.RemoveAt(0);
+    }
+
+    internal static bool IsBlindRepeatPointClick(
+        IReadOnlyList<(int X, int Y, int Step)> recentPointClicks,
+        IReadOnlyList<DesktopAction> plannedActions,
+        int currentStep,
+        bool continuousLoop,
+        string? activeWindowTitle,
+        string? userGoal = null)
+    {
+        if (continuousLoop || recentPointClicks == null || recentPointClicks.Count == 0 || plannedActions == null || plannedActions.Count == 0)
+            return false;
+
+        if (!string.IsNullOrWhiteSpace(userGoal) &&
+            Regex.IsMatch(userGoal, @"(?i)\b(\d+\s*(?:kez|defa|kere|times)|iki\s+kez|üç\s+kez|tekrar\s+(?:tıkla|bas)|bir\s+daha\s+(?:tıkla|bas)|click\s+again|twice)\b"))
+            return false;
+
+        var nonWait = plannedActions.Where(a => a.Type is not ("wait" or "wait_for_screen_change")).ToList();
+        if (nonWait.Count != 1) return false;
+        var single = nonWait[0];
+        if (!string.Equals(single.Type, "click", StringComparison.OrdinalIgnoreCase) || !single.X.HasValue || !single.Y.HasValue)
+            return false;
+
+        // Allow rapid clicking on explicit clicker/aim games even if not in continuousLoop
+        if (!string.IsNullOrWhiteSpace(activeWindowTitle) &&
+            Regex.IsMatch(activeWindowTitle, @"(?i)\b(cookie\s+clicker|click\s+speed|aim\s+trainer|human\s+benchmark|2048|minesweeper)\b"))
+            return false;
+
+        return recentPointClicks.Any(prev =>
+            currentStep - prev.Step <= 3 &&
+            Math.Abs(prev.X - single.X.Value) <= 18 &&
+            Math.Abs(prev.Y - single.Y.Value) <= 18);
+    }
+
+    internal int SanitizeStoredGamePlaybooks()
+    {
+        int modifiedOrRemoved = 0;
+        try
+        {
+            var playbooks = _memory.GetAllMemories(200)
+                .Where(m => string.Equals(m.Category, "game_playbook", StringComparison.OrdinalIgnoreCase))
+                .ToList();
+
+            foreach (var group in playbooks.GroupBy(p => p.Topic, StringComparer.OrdinalIgnoreCase))
+            {
+                var rows = group.ToList();
+                if (!IsValidGamePlaybookTarget(group.Key, string.Empty))
+                {
+                    foreach (var bad in rows)
+                        if (_memory.DeleteMemory(bad.Id)) modifiedOrRemoved++;
+                    continue;
+                }
+
+                // Merge clean valid insights across ALL rows (oldest -> newest) so valid tactics are never lost
+                // when a newer duplicate row contained only poisoned text!
+                string mergedClean = string.Empty;
+                foreach (var row in rows.AsEnumerable().Reverse())
+                {
+                    var cleanRow = SanitizeGamePlaybookContent(row.Content);
+                    if (string.IsNullOrWhiteSpace(cleanRow)) continue;
+                    foreach (var line in cleanRow.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+                    {
+                        var m = Regex.Match(line.Trim(), @"^\[([A-ZÇĞİÖŞÜ]+)\]\s*(.+)$");
+                        string tag = m.Success ? m.Groups[1].Value : "TAKTİK";
+                        string body = m.Success ? m.Groups[2].Value : line.Trim();
+                        foreach (var item in body.Split(" ; ", StringSplitOptions.RemoveEmptyEntries))
+                            mergedClean = MergeStructuredGamePlaybook(mergedClean, tag, item.Trim());
+                    }
+                }
+
+                if (string.IsNullOrWhiteSpace(mergedClean))
+                {
+                    foreach (var row in rows)
+                        if (_memory.DeleteMemory(row.Id)) modifiedOrRemoved++;
+                    continue;
+                }
+
+                var primary = rows[0];
+                if (!string.Equals(primary.Content, mergedClean, StringComparison.Ordinal))
+                {
+                    primary.Content = mergedClean;
+                    _memory.UpsertMemory(primary);
+                    modifiedOrRemoved++;
+                }
+                for (int idx = 1; idx < rows.Count; idx++)
+                {
+                    if (_memory.DeleteMemory(rows[idx].Id)) modifiedOrRemoved++;
+                }
+            }
+        }
+        catch { }
+        return modifiedOrRemoved;
+    }
+
     private string? TryLoadGamePlaybook(string gameKey)
     {
         if (string.IsNullOrWhiteSpace(gameKey)) return null;
         try
         {
-            var match = _memory.GetAllMemories(60)
-                .FirstOrDefault(m => string.Equals(m.Category, "game_playbook", StringComparison.OrdinalIgnoreCase) &&
-                                     string.Equals(m.Topic, gameKey, StringComparison.OrdinalIgnoreCase));
-            return match?.Content;
+            if (!IsValidGamePlaybookTarget(gameKey, string.Empty))
+            {
+                _memory.DeleteMemoriesByCategoryAndTopic("game_playbook", gameKey);
+                return null;
+            }
+            var match = _memory.GetMemoryByCategoryAndTopic("game_playbook", gameKey);
+            if (match == null) return null;
+
+            // Auto-purge any duplicate rows + sanitize poisoned legacy entries (e.g. "[KULLANICI] bratatodan çık")!
+            _memory.DeleteMemoriesByCategoryAndTopic("game_playbook", gameKey, keepId: match.Id);
+            var sanitized = SanitizeGamePlaybookContent(match.Content);
+            if (string.IsNullOrWhiteSpace(sanitized))
+            {
+                _memory.DeleteMemory(match.Id);
+                return null;
+            }
+            if (!string.Equals(sanitized, match.Content, StringComparison.Ordinal))
+            {
+                match.Content = sanitized;
+                _memory.UpsertMemory(match);
+            }
+            return sanitized;
         }
         catch { return null; }
     }
@@ -3207,25 +3669,35 @@ public sealed class AgentOrchestrator : IDisposable
 
     private void SaveGamePlaybookInsightAsync(string? windowTitle, string? procName, string categoryTag, string insight)
     {
+        if (!IsValidGamePlaybookTarget(windowTitle, procName)) return;
+        if (!IsValidGamePlaybookInsight(categoryTag, insight)) return;
         var key = NormalizeGamePlaybookKey(windowTitle, procName);
-        if (string.IsNullOrWhiteSpace(key) || string.IsNullOrWhiteSpace(insight)) return;
-        // Fire-and-forget background SQLite update -> 0ms blocking on live gameplay loop!
+        if (string.IsNullOrWhiteSpace(key)) return;
+        // Fire-and-forget background SQLite IN-PLACE update -> 0ms blocking on live gameplay loop & ZERO duplicate rows!
         _ = Task.Run(() =>
         {
             try
             {
-                var existing = TryLoadGamePlaybook(key);
-                var merged = MergeStructuredGamePlaybook(existing, categoryTag, insight);
-                if (string.Equals(existing, merged, StringComparison.Ordinal)) return;
-                _memory.UpsertMemory(new MemoryEntry
+                var existingEntry = _memory.GetMemoryByCategoryAndTopic("game_playbook", key);
+                var cleanExisting = SanitizeGamePlaybookContent(existingEntry?.Content);
+                var merged = MergeStructuredGamePlaybook(cleanExisting, categoryTag, insight);
+                if (string.IsNullOrWhiteSpace(merged)) return;
+                if (existingEntry != null && string.Equals(existingEntry.Content, merged, StringComparison.Ordinal))
+                {
+                    _memory.DeleteMemoriesByCategoryAndTopic("game_playbook", key, keepId: existingEntry.Id);
+                    return;
+                }
+                var entry = existingEntry ?? new MemoryEntry
                 {
                     Category = "game_playbook",
                     Topic = key,
                     Keywords = $"{key} game playbook controls tactics",
-                    Content = merged,
                     Source = "adaptive_game_learner",
                     Importance = 4
-                });
+                };
+                entry.Content = merged;
+                var saved = _memory.UpsertMemory(entry);
+                _memory.DeleteMemoriesByCategoryAndTopic("game_playbook", key, keepId: saved.Id);
             }
             catch { }
         });
@@ -3395,7 +3867,11 @@ public sealed class AgentOrchestrator : IDisposable
             var a = aList[i];
             var b = bList[i];
             if (!string.Equals(a.Type, b.Type, StringComparison.OrdinalIgnoreCase)) return false;
-            if (!string.Equals(a.TargetName ?? string.Empty, b.TargetName ?? string.Empty, StringComparison.OrdinalIgnoreCase)) return false;
+            bool bothCoordClicks = a.Type is "click" or "double_click" or "right_click" &&
+                                   a.X.HasValue && a.Y.HasValue && b.X.HasValue && b.Y.HasValue &&
+                                   Math.Abs(a.X.Value - b.X.Value) <= Math.Min(tol, 18) &&
+                                   Math.Abs(a.Y.Value - b.Y.Value) <= Math.Min(tol, 18);
+            if (!bothCoordClicks && !string.Equals(a.TargetName ?? string.Empty, b.TargetName ?? string.Empty, StringComparison.OrdinalIgnoreCase)) return false;
             if (!string.Equals(a.Text ?? string.Empty, b.Text ?? string.Empty, StringComparison.Ordinal)) return false;
             if (!string.Equals(a.FindText ?? string.Empty, b.FindText ?? string.Empty, StringComparison.Ordinal)) return false;
             if (a.StartLine != b.StartLine) return false;

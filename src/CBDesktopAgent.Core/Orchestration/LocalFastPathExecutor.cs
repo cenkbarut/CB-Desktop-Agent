@@ -78,6 +78,7 @@ public sealed class LocalFastPathExecutor
         lower = Regex.Replace(lower, @"\b(götür)(?:ür\s*müsün|ebilir\s*misin|sene)\b", "$1");
         lower = Regex.Replace(lower, @"\b(çek)(?:er\s*misin|ebilir\s*misin|sene)\b", "$1");
         lower = Regex.Replace(lower, @"\s+(?:bakayım|bakalım|kanka|abi|sadece)$", "").Trim();
+        lower = Regex.Replace(lower, @"^(?:kanka|abi|ya)\s+", "").Trim();
         lower = Regex.Replace(lower, @"\s+(?:bir|bi)$", "").Trim();
         lower = Regex.Replace(lower, @"^(?:bir\s+de|bi\s+de)\s+", "").Trim();
 
@@ -269,11 +270,19 @@ public sealed class LocalFastPathExecutor
     }
 
     private static readonly Regex ScrollDownFastRegex = new(
-        @"^(?:(?:bir|bi)\s+)?(?:(?:sayfayı|ekranı|yorumlara|yorumları)\s+)?(?:biraz\s+|daha\s+|biraz\s+daha\s+|hızlı\s+|çok\s+)?(?:aşağı\s+)?(?:kaydır(?:ır\s*mısın|sana)?|in(?:er\s*misin|ebilir\s*misin|sene)?|indir(?:ir\s*misin|sene)?|scroll\s+down)$",
+        @"^(?:(?:şimdi|hadi|tamam)\s+)?(?:(?:bir|bi)\s+)?(?:(?:sayfayı|ekranı|yorumlara|yorumları)\s+)?(?:biraz\s+|daha\s+|biraz\s+daha\s+|hızlı\s+|çok\s+)?(?:aşağı(?:ya)?\s+)?(?:kaydır(?:ır\s*mısın|abilir\s*misin|sana)?|in(?:er\s*misin|ebilir\s*misin|sene)?|indir(?:ir\s*misin|ebilir\s*misin|sene)?|scroll\s+down)$",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex ScrollUpFastRegex = new(
-        @"^(?:(?:bir|bi)\s+)?(?:(?:sayfayı|ekranı)\s+)?(?:biraz\s+|daha\s+|biraz\s+daha\s+|hızlı\s+|çok\s+)?(?:yukarı\s+)(?:kaydır(?:ır\s*mısın|sana)?|çık(?:ar\s*mısın|abilir\s*misin|sana)?|kaldır(?:ır\s*mısın)?)$|^scroll\s+up$",
+        @"^(?:(?:şimdi|hadi|tamam)\s+)?(?:(?:bir|bi)\s+)?(?:(?:sayfayı|ekranı)\s+)?(?:biraz\s+|daha\s+|biraz\s+daha\s+|hızlı\s+|çok\s+)?(?:yukarı(?:ya)?\s+)(?:kaydır(?:ır\s*mısın|abilir\s*misin|sana)?|çık(?:ar\s*mısın|abilir\s*misin|sana)?|kaldır(?:ır\s*mısın)?)$|^scroll\s+up$",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex ScrollBottomFastRegex = new(
+        @"^(?:(?:şimdi|hadi|tamam)\s+)?(?:sayfanın\s+)?(?:en\s+alta|en\s+altına|en\s+aşağı(?:ya)?)\s+(?:in(?:er\s*misin|ebilir\s*misin|sene)?|kaydır(?:ır\s*mısın|sana)?|git)$|^scroll\s+to\s+bottom$",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex ScrollTopFastRegex = new(
+        @"^(?:(?:şimdi|hadi|tamam)\s+)?(?:sayfanın\s+)?(?:en\s+üste|en\s+üstüne|en\s+yukarı(?:ya)?)\s+(?:çık(?:ar\s*mısın|abilir\s*misin|sana)?|kaydır(?:ır\s*mısın|sana)?|git)$|^scroll\s+to\s+top$",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static bool TryMatchSingleScroll(string lower, out LocalFastMatch match)
@@ -285,23 +294,32 @@ public sealed class LocalFastPathExecutor
             return false;
         }
 
-        if (lower is "en alta in" or "sayfanın en altına in" or "en aşağı in" or "scroll to bottom")
+        if (ScrollBottomFastRegex.IsMatch(lower))
         {
+            // Scroll wheel burst handles SPA chat panes (ChatGPT/Slack/Discord/Gmail) where focused textarea swallows plain End!
             match = new LocalFastMatch(true, "Sayfanın en altına iniliyor.",
-                new() { new DesktopAction { Type = "hotkey", Keys = new() { "End" }, Description = "Scroll to bottom" } });
+                new()
+                {
+                    new DesktopAction { Type = "scroll", Direction = "down", DeltaY = 2600, Description = "Scroll to bottom" },
+                    new DesktopAction { Type = "scroll", Direction = "down", DeltaY = 2600, Description = "Scroll to bottom (settle)" }
+                });
             return true;
         }
 
-        if (lower is "en üste çık" or "sayfanın en üstüne çık" or "en yukarı çık" or "scroll to top")
+        if (ScrollTopFastRegex.IsMatch(lower))
         {
             match = new LocalFastMatch(true, "Sayfanın en üstüne çıkılıyor.",
-                new() { new DesktopAction { Type = "hotkey", Keys = new() { "Home" }, Description = "Scroll to top" } });
+                new()
+                {
+                    new DesktopAction { Type = "scroll", Direction = "up", DeltaY = 2600, Description = "Scroll to top" },
+                    new DesktopAction { Type = "scroll", Direction = "up", DeltaY = 2600, Description = "Scroll to top (settle)" }
+                });
             return true;
         }
 
         if (ScrollUpFastRegex.IsMatch(lower))
         {
-            int mag = (lower.Contains("hızlı") || lower.Contains("çok")) ? 1200 : (lower.Contains("biraz") ? 480 : 760);
+            int mag = (lower.Contains("hızlı") || lower.Contains("çok")) ? 1200 : (lower.Contains("biraz") ? 420 : 720);
             match = new LocalFastMatch(true, "Yukarı kaydırıldı.",
                 new() { new DesktopAction { Type = "scroll", Direction = "up", DeltaY = mag, Description = "scroll up" } });
             return true;
@@ -315,7 +333,7 @@ public sealed class LocalFastPathExecutor
                 match = new LocalFastMatch(false, "", new());
                 return false;
             }
-            int mag = (lower.Contains("hızlı") || lower.Contains("çok")) ? 1200 : (lower.Contains("biraz") ? 480 : 760);
+            int mag = (lower.Contains("hızlı") || lower.Contains("çok")) ? 1200 : (lower.Contains("biraz") ? 420 : 720);
             match = new LocalFastMatch(true, "Aşağı kaydırıldı.",
                 new() { new DesktopAction { Type = "scroll", Direction = "down", DeltaY = mag, Description = "scroll down" } });
             return true;

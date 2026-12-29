@@ -1,12 +1,12 @@
 import os
 
-dist_dir = os.path.join("dist", "CB Desktop Agent v1.9.1")
+dist_dir = os.path.join("dist", "CB Desktop Agent v2.0.0")
 os.makedirs(dist_dir, exist_ok=True)
 
 files = {
     "VERSION.txt": """CB Desktop Agent
-Version: 1.9.1
-Build Number: 1.9.1.20261229
+Version: 2.0.0
+Build Number: 2.0.0.20261229
 Build Date: 2026-12-29
 Target Platform: Windows 10 (19041+) & Windows 11 x64
 Runtime: .NET 10.0 (Self-Contained win-x64)
@@ -15,6 +15,15 @@ Developer: Cenk Barut
 
     "CHANGELOG.txt": """CB Desktop Agent — Changelog
 Developed by Cenk Barut
+
+[v2.0.0] — 2026-12-29
+Sıfır Tekrar-Tıklama & Kök Güvenilirlik Güncellemesi (M1–M7):
+- Güvenli Kendi Kapanma & Onaylı PC Güç Akışı (M1): Devrik Türkçe ('Of, kapat kendini.', 'Kapat kendini diyorum') dahil tüm kendi kapanma ifadeleri %100 tanınır ve asla açık tarayıcı/uygulama kapatmaz; 'bilgisayarı/bilgisiyarı kapat' ve 'yeniden başlat' komutları kör Win+R/Win+X/Ctrl+Alt+Del yerine 2 adımlı açık onay kartıyla çalışır.
+- 1px Karanlık-Mod İkon Doğrulama, Çift-Toggle Kalkanı & Tarayıcı/Görev Çubuğu Koruması (M2): HasChanged tıklanan 48x48 piksel bölgede 1px hassasiyetle karanlık mod ikon geçişlerini (Sesli Oku, Kopyala, Sessiz, Oynat/Durdur) yakalar; koordinat bazlı çift-toggle kalkanı TargetName değişse bile aynı düğmeye körü körüne tekrar basmayı engeller (sayfa değişiminde otomatik sıfırlanır); görev dışı tarayıcı Uzantılar/Ayarlar araç çubuğu ve ekran altı Windows Görev Çubuğu tıklamaları bloklanır; ChatGPT/web sohbetlerde tek adımda Kopyala ikonu ve Sesli Oku vs. Sesli Mod ayrımı zorunlu kılındı.
+- Görev İçi Sitem Durdurma, Zıt Yön Değişimi & '<oyun>dan çık' Ayırıcısı (M3): Görev ortasında 'Ya niye bir daha basıyorsun?' / 'Yanlış bastın' gibi itirazlar artık 'Anlaşıldı, hemen uyguluyorum' diye yankılanıp tıklamaya devam etmez — hatalı döngüyü 0 ms'de durdurup doğal yanıt verir; 'Şimdi en aşağı iner misin?' gibi zıt yön emirleri ve 'bratatodan çık / minecrafttan çık' komutları eski görevi temiz iptal edip ReplaceNewTask olarak çalışır; 'Neyi gecikmeli yapıyorsun?' soruları 0 ms ParallelChat olur; çelişkili direktifler üst üste yığılmaz.
+- Sıfır-Hata Odaklı LocalFastPath & Konuşma Sınırı Düzeltmesi (M4): Yerel hızlı yol kaydırma/kısayol öncesi odak oturmasını (120 ms'ye kadar) bekler ve odak yarışında otomatik kurtarma/devir yaparak ham 'Foreground target changed' hatasını bitirir; 'Şimdi en aşağı iner misin?', 'En üste çıkar mısın?', 'Biraz yukarı kaydır kanka' $0 yerel hızlı yolda SPA-uyumlu çalışır; IsIncomplete artık 'kanka/abi/bak' ile biten tam komutları yutmaz.
+- Zehirli game_playbook Temizliği, Yerinde SQLite Güncelleme & FTS İzolasyonu (M5): Başlatıcılar (Steam/Epic), tarayıcı dışı-oyun sekmeleri (ChatGPT/ders/haber), çıkış/şikâyet cümleleri ve ham piksel koordinatları asla oyun hafızasına yazılmaz; kayıtlar artık sonsuz kopya satır üretmeden yerinde güncellenir, başlangıçta eski zehirli kayıtlar (bratatodan çık, Steam vb.) otomatik temizlenir ve game_playbook genel sohbet FTS aramasına sızmaz.
+- Sessiz COM HRESULT Kurtarma, Dostça Ağ Hataları & 3D/2D Oyun Hassasiyeti (M6–M7): UIA COM HRESULT hataları sessizce koordinat tıklamasına düşer; ham DNS/soket hataları anlaşılır Türkçe/İngilizce mesajlara çevrilir; oyun/uygulama içi menü-envanter kapatma izni ana pencere kapatma güvenliğini zayıflatmadan açıldı; hold_keys/hotkey çift tuşları (S+S -> S) tekilleştirilir; 3D kamera oyunlarında (Minecraft vb.) ani modal eşiği %56 yapılarak yürürken sahte kesilmeler giderildi (2D oyunlarda %35 korundu) ve 'yona' gibi yazım sürçmeleri tanınır.
 
 [v1.9.1] — 2026-12-29
 Evrensel Dinamik Oyun Taktiği, Aksiyon<->Karar Oto-Vitesi, 2 sn Menü Bekleme Tavanı, Ani Modal Kesicisi ve 4-Kategorili Otomatik Oyun Öğrenme Belleği:

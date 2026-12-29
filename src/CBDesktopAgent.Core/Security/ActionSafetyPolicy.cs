@@ -343,7 +343,7 @@ public sealed class ActionSafetyPolicy
             return Deny("overwrite/move");
         if ((action.Type == "close_window" || keys is "alt+f4" or "ctrl+w") &&
             !Match(title, @"(?i)lisans|license|satın al|unlock|popup|uyarı|bilgi|dialog|modal|cookie|çerez|izin|bildirim|takvim|kabuk|shell") &&
-            !Match(label + " " + action.Description, @"(?i)popup|modal|banner|cookie|çerez|reklam|ad|dialog|bildirim|takvim|toast|flyout|engel|obstacle|overlay|skip|atla|dismiss") &&
+            !Match(label + " " + action.Description, @"(?i)popup|modal|banner|cookie|çerez|reklam|ad|dialog|bildirim|takvim|toast|flyout|engel|obstacle|overlay|skip|atla|dismiss|envanter|inventory|menü|menu|pause|duraklat|panel|uyarı|warning|alert|error") &&
             !Asked(@"\b(kapat\w*|çık\w*|close|exit|quit|leave|dismiss|schließen|fermer|cerrar|chiudi|fechar|закро\w*|关闭|閉じ\w*|أغلق|փակիր)\b"))
             return Deny("close");
 
