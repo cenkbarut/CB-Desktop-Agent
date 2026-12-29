@@ -1,12 +1,12 @@
 import os
 
-dist_dir = os.path.join("dist", "CB Desktop Agent v2.0.1")
+dist_dir = os.path.join("dist", "CB Desktop Agent v2.1.0")
 os.makedirs(dist_dir, exist_ok=True)
 
 files = {
     "VERSION.txt": """CB Desktop Agent
-Version: 2.0.1
-Build Number: 2.0.1.20261229
+Version: 2.1.0
+Build Number: 2.1.0.20261229
 Build Date: 2026-12-29
 Target Platform: Windows 10 (19041+) & Windows 11 x64
 Runtime: .NET 10.0 (Self-Contained win-x64)
@@ -15,6 +15,14 @@ Developer: Cenk Barut
 
     "CHANGELOG.txt": """CB Desktop Agent — Changelog
 Developed by Cenk Barut
+
+[v2.1.0] — 2026-12-29
+Gerçek 12-Dil Dinamik Akış (Sıfır Türkçe Sızıntı), Uygulama Bazlı WASAPI Ses & Refleks/Araştırma Hassasiyeti (L1–L3 + D1–D9):
+- Dinamik Tur Dili Kilidi & 12 Dilde 259 Anahtarlı Tam Yerelleştirme (L1–L3): Arayüz Türkçe olsa bile İngilizce, Almanca, Japonca, Arapça vb. konuşulduğunda (<0.1 ms / $0 DetectLanguageFromUtterance) yanıtlar, canlı adım zinciri (FormatLiveStepLabel), hızlı yol bildirimleri, progress_note ve özetler %100 o turun dilinde üretilir (TURN_LANGUAGE_LOCK); 12 dil dosyasının tamamı 109 -> 259 anahtara çıkarılıp SettingsWindow'un tüm iç kontrolleri ve SetupWizard adım başlıkları eksiksiz yerelleştirildi; Decisions API tamamen dil-nötr yapıldı.
+- Uygulama Bazlı WASAPI Ses Kontrolü & YouTube Video Tıklama Kaldırma (D1): 'Arka plandaki YouTube'un sesini kıs', 'YouTube sesini fullle', 'Mute Spotify' gibi komutlar artık pencere değiştirmeden ve videoyu duraklatmadan doğrudan Windows WASAPI ISimpleAudioVolume üzerinden <20 ms / $0 sürede çalışır; hatalı YouTube video ortasına tıklama kuralı kaldırıldı.
+- Refleks & Görsel Hassasiyet Düzeltmeleri (D2, D3, D4, D8): Aim Trainer watch_and_click_change motoruna +8 hedef tamamlama tamponu (maks 45) ve 24 ms oturma eklendi; Reaction Time'da 0 ms anlık yeşil ekran koruması ve tek-deneme disiplini getirildi; tarayıcı yazma testlerinde (m5bilisim, 10FastFingers) pasif wait_for_screen_change tavanı 2.500 ms ile sınırlanıp yalnızca ekranda görünen satırları yazma kuralı eklendi (Satranç 15 sn / yerel oyun 10 sn korundu); Visual Memory çoklu parlama kareleri için ExtractDistinctDiffClusters (16x16 BFS, 9 eşzamanlı hedef) eklendi.
+- Derin Web Araştırması & 81-Şehir/Menü Temizleyici (D5): fetch_web_page HTML ayıklayıcı <select>/<option> açılır listelerini ve tekrar eden menü gürültüsünü temizler, ana sayfalardan gerçek haber detay linklerini (TOP_ARTICLE_URLS) çıkarır ve tarayıcıyı google.com'da bırakmak yerine gerçek kaynak siteyi görünür açıp derin okuma yapar.
+- Konuşma Sınırı, Görev İçi Hassasiyet & Laptop Hoparlör Yankı Zırhı (D6, D7, D9): Yönlü fiilli cümlelerde ('onlara bak bakayım aşağı doğru') yanlış yarım-cümle yutması düzeltildi; 'Steam aç', 'Tam en aşağı in', 'Aşağı kaydır, aşağı', 'durduyaka' ve 'Tam vazgeçtim, durur musun?' için <1 ms / $0 hızlı yol/durdurma eklendi; 'ikinci defa yap demedim' itirazı 0 ms'de durdurur, 'niye duruyorsun?' dürtmesi doğal 'Hemen devam ediyorum' ile beklemeyi keser; boşta yüksek sesli video izlerken hoparlör yankı tavanı 0.055 (görev sırasında 0.030, kulaklıkta ~0) ve çok düşük güvenli 1-2 kelimelik hoparlör sızıntısı filtresi eklendi.
 
 [v2.0.1] — 2026-12-29
 12 Dil Tam Eşitlik, Sesli Onay Kilitlenme Düzeltmesi, Bağlantı/Cihaz Dayanıklılığı & Sessiz Komut Kısayolu (P1–P5):

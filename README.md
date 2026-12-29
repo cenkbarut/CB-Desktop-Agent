@@ -1,9 +1,17 @@
-# CB Desktop Agent v2.0.1
+# CB Desktop Agent v2.1.0
 
 **Developed by Cenk Barut**  
 Target Platform: Windows 10 (Build 19041+) & Windows 11 x64 (.NET 10 / WPF)
 
 Modern, multilingual, economical, adaptive Windows AI Computer Use Agent powered by your own OpenAI API key (BYOK), with **text-only animated streaming responses** (AI voice output / TTS permanently disabled).
+
+## What's New in v2.1.0
+
+- **Dynamic Per-Turn Language Lock & 259-Key 12-Language UI Parity (L1–L3):** Even when UI Language is Turkish (`Auto` AI mode), switching to English, German, French, Spanish, Italian, Portuguese, Russian, Armenian, Arabic (RTL), Chinese, or Japanese immediately detects the turn language in `<0.1 ms / $0` (`DetectLanguageFromUtterance`) and locks assistant replies, live step chains (`FormatLiveStepLabel`), fast-path feedback, `progress_note`, and summaries to that exact language (`TURN_LANGUAGE_LOCK`) with zero Turkish leaks. Expanded all 12 locale packs from `109 → 259` keys, fully localized all interior controls of `SettingsWindow` and `SetupWizardWindow` step titles, and made `Decisions API` prompts 100% language-neutral.
+- **Per-App Windows WASAPI Volume Control & Zero YouTube Canvas Clicks (D1):** Commands like *"Arka plandaki YouTube'un sesini kıs"*, *"YouTube sesini fullle"*, *"Turn down YouTube volume"*, or *"Mute Spotify"* adjust that app's Windows WASAPI `ISimpleAudioVolume` session directly in `<20 ms / $0` without switching windows or pausing videos. Removed the old YouTube video-canvas click rule.
+- **Aim Trainer, Reaction Time, Typing Test & Multi-Target Visual Memory Precision (D2, D3, D4, D8):** Added `+8` completion buffer (`max 45`) and `24 ms` post-click settle to `watch_and_click_change`; added `0 ms` already-green screen guard (`IsPredominantlyGreenReactionScreen`) + single-attempt stop discipline for Reaction Time; capped standalone `wait_for_screen_change` on browser/typing pages at `2,500 ms` (preserving Chess `15 s` & native games `10 s`) with a visible-only typing rule; added `ExtractDistinctDiffClusters` (`16×16` BFS, up to 9 simultaneous flash targets) for Visual Memory.
+- **Deep Web Research & Boilerplate/City-Dropdown Stripper (D5):** `fetch_web_page` strips `<select>`/`<option>` dropdown lists (e.g., 81-city menus) and repeated nav noise, extracts real `TOP_ARTICLE_URLS` links from homepages, and opens primary sources visibly in the browser instead of stopping on `google.com/search`.
+- **Natural Speech Boundaries, Mid-Task Precision & Idle Speaker Echo Guard (D6, D7, D9):** Fixed `IsIncomplete` on directional commands with verbs (`"onlara bak bakayım aşağı doğru"`), added `$0` fast-paths/stops for Steam, emphatic comma scrolls, `"durduyaka"`, `"Tam vazgeçtim, durur musun?"`, and `"Never mind, stop please."`; mid-task 2nd-attempt objections stop cleanly in `0 ms`, passive-wait nudges preempt waits with natural *"Hemen devam ediyorum"* / *"Resuming right away"* acks, `[Anti-Stall]` skips pure critiques, and `AdaptiveVoiceDetector` raises the idle speaker echo ceiling to `0.055` (`0.030` active-task, `~0` headsets) plus ultra-low-confidence 1–2 word speaker bleed filtering.
 
 ## What's New in v2.0.1
 

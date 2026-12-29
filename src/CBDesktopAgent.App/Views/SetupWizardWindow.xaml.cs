@@ -108,7 +108,7 @@ public partial class SetupWizardWindow : Window
             "wizard_step_welcome", "wizard_step_lang", "wizard_step_key", "wizard_step_verify",
             "wizard_step_verify", "wizard_step_hardware", "wizard_step_budget", "wizard_step_permissions", "wizard_step_ready"
         };
-        LblStepTitle.Text = $"Step {_stepIndex + 1} / {_steps.Length} — {_loc[stepKeys[_stepIndex]]}";
+        LblStepTitle.Text = LocalizationService.FormatForLanguage(_loc.CurrentLanguageCode, "wiz_step_fmt", _stepIndex + 1, _steps.Length, _loc[stepKeys[_stepIndex]]);
         BtnBack.IsEnabled = _stepIndex > 0;
         BtnNext.Content = _stepIndex == _steps.Length - 1 ? _loc["wizard_finish"] : _loc["wizard_next"];
 

@@ -421,7 +421,173 @@ public sealed class ScreenCaptureEngine : IDisposable
         int ImageCenterY,
         int BoxWidth,
         int BoxHeight,
-        double DiffRatio);
+        double DiffRatio,
+        IReadOnlyList<(int ImageX, int ImageY)>? AllImageTargets = null);
+
+    /// <summary>
+    /// Detects whether an ROI bitmap is ALREADY predominantly bright reaction-green (e.g. Human Benchmark "Click!")
+    /// so watch_and_click_change(mode='fixed') clicks in 0ms instead of treating green as baseline and waiting 10s!
+    /// </summary>
+    internal static unsafe bool IsPredominantlyGreenReactionScreen(Bitmap bmp, int sampleStep = 6)
+    {
+        if (bmp.Width <= 0 || bmp.Height <= 0) return false;
+        int w = bmp.Width, h = bmp.Height;
+        int step = Math.Clamp(sampleStep, 2, 16);
+        BitmapData? data = null;
+        try
+        {
+            data = bmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+            byte* ptr = (byte*)data.Scan0;
+            int stride = data.Stride;
+            int greenHits = 0, total = 0;
+            for (int y = 0; y < h; y += step)
+            {
+                byte* row = ptr + y * stride;
+                for (int x = 0; x < w; x += step)
+                {
+                    total++;
+                    int off = x * 3;
+                    int b = row[off], g = row[off + 1], r = row[off + 2];
+                    if (g >= 165 && (g - r) >= 55 && (g - b) >= 55)
+                        greenHits++;
+                }
+            }
+            return total > 0 && ((double)greenHits / total) >= 0.35;
+        }
+        finally
+        {
+            if (data != null) bmp.UnlockBits(data);
+        }
+    }
+
+    /// <summary>
+    /// Extracts up to maxClusters distinct spatially separated visual-change clusters from a single frame pair
+    /// (e.g. Visual Memory 3-9 simultaneously flashing tiles, multi-card highlights, or simultaneous UI updates).
+    /// </summary>
+    internal static unsafe List<(int CenterX, int CenterY, int BoxW, int BoxH, int Samples)> ExtractDistinctDiffClusters(
+        Bitmap baseline,
+        Bitmap current,
+        int pixelDeltaThreshold = 28,
+        int sampleStep = 4,
+        int maxClusters = 9,
+        int minClusterSamples = 10,
+        int minSeparationPx = 36)
+    {
+        var output = new List<(int CenterX, int CenterY, int BoxW, int BoxH, int Samples)>();
+        if (baseline.Width != current.Width || baseline.Height != current.Height || baseline.Width <= 0 || baseline.Height <= 0)
+            return output;
+
+        int w = baseline.Width, h = baseline.Height;
+        int step = Math.Clamp(sampleStep, 2, 12);
+        const int cellSize = 16;
+        int cols = (w + cellSize - 1) / cellSize;
+        int rows = (h + cellSize - 1) / cellSize;
+        var gridCounts = new int[cols * rows];
+        var gridSumX = new long[cols * rows];
+        var gridSumY = new long[cols * rows];
+        var rect = new Rectangle(0, 0, w, h);
+
+        BitmapData? bData = null;
+        BitmapData? cData = null;
+        try
+        {
+            bData = baseline.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+            cData = current.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+            byte* bPtr = (byte*)bData.Scan0;
+            byte* cPtr = (byte*)cData.Scan0;
+            int bStride = bData.Stride, cStride = cData.Stride;
+            int threshold3 = pixelDeltaThreshold * 3;
+
+            for (int y = 0; y < h; y += step)
+            {
+                byte* bRow = bPtr + y * bStride;
+                byte* cRow = cPtr + y * cStride;
+                int gRow = (y / cellSize) * cols;
+                for (int x = 0; x < w; x += step)
+                {
+                    int off = x * 3;
+                    int diff = Math.Abs(bRow[off] - cRow[off]) +
+                               Math.Abs(bRow[off + 1] - cRow[off + 1]) +
+                               Math.Abs(bRow[off + 2] - cRow[off + 2]);
+                    if (diff < threshold3) continue;
+                    int idx = gRow + (x / cellSize);
+                    gridCounts[idx]++;
+                    gridSumX[idx] += x;
+                    gridSumY[idx] += y;
+                }
+            }
+        }
+        finally
+        {
+            if (bData != null) baseline.UnlockBits(bData);
+            if (cData != null) current.UnlockBits(cData);
+        }
+
+        // Connected-components BFS on active coarse cells (4-neighbor keeps adjacent separated tiles distinct!)
+        var visited = new bool[cols * rows];
+        var queue = new Queue<(int R, int C)>();
+        var rawClusters = new List<(int CenterX, int CenterY, int BoxW, int BoxH, int Samples)>();
+
+        for (int r = 0; r < rows; r++)
+        {
+            for (int c = 0; c < cols; c++)
+            {
+                int startIdx = r * cols + c;
+                if (visited[startIdx] || gridCounts[startIdx] < 2) continue;
+
+                visited[startIdx] = true;
+                queue.Enqueue((r, c));
+                long sumX = 0, sumY = 0;
+                int samples = 0, minC = c, maxC = c, minR = r, maxR = r;
+
+                while (queue.Count > 0)
+                {
+                    var (cr, cc) = queue.Dequeue();
+                    int idx = cr * cols + cc;
+                    samples += gridCounts[idx];
+                    sumX += gridSumX[idx];
+                    sumY += gridSumY[idx];
+                    if (cc < minC) minC = cc;
+                    if (cc > maxC) maxC = cc;
+                    if (cr < minR) minR = cr;
+                    if (cr > maxR) maxR = cr;
+
+                    int[] dr = [-1, 1, 0, 0];
+                    int[] dc = [0, 0, -1, 1];
+                    for (int k = 0; k < 4; k++)
+                    {
+                        int nr = cr + dr[k], nc = cc + dc[k];
+                        if (nr < 0 || nr >= rows || nc < 0 || nc >= cols) continue;
+                        int nIdx = nr * cols + nc;
+                        if (!visited[nIdx] && gridCounts[nIdx] >= 2)
+                        {
+                            visited[nIdx] = true;
+                            queue.Enqueue((nr, nc));
+                        }
+                    }
+                }
+
+                int bw = (maxC - minC + 1) * cellSize;
+                int bh = (maxR - minR + 1) * cellSize;
+                if (samples >= minClusterSamples && bw >= 14 && bh >= 14)
+                {
+                    int cx = (int)Math.Round((double)sumX / samples);
+                    int cy = (int)Math.Round((double)sumY / samples);
+                    rawClusters.Add((cx, cy, bw, bh, samples));
+                }
+            }
+        }
+
+        // Keep strongest spatially distinct clusters, then sort cleanly top-to-bottom, left-to-right
+        foreach (var cand in rawClusters.OrderByDescending(x => x.Samples))
+        {
+            if (output.Any(existing => double.Hypot(existing.CenterX - cand.CenterX, existing.CenterY - cand.CenterY) < minSeparationPx))
+                continue;
+            output.Add(cand);
+            if (output.Count >= maxClusters) break;
+        }
+        return output.OrderBy(x => x.CenterY / 40).ThenBy(x => x.CenterX).ToList();
+    }
 
     public sealed record TemporalStoryboardResult(
         ScreenSnapshot StoryboardSnapshot,
@@ -873,14 +1039,23 @@ public sealed class ScreenCaptureEngine : IDisposable
                             if (!peakDiff.Changed || peakDiff.ClusterChangedSamples < 6)
                                 peakDiff = diffBase;
 
+                            int MapScreenX(int sx) => referenceSnapshot.VirtualWidth > 0
+                                ? Math.Clamp((int)Math.Round((sx - referenceSnapshot.VirtualLeft) * (double)referenceSnapshot.Width / referenceSnapshot.VirtualWidth), 0, Math.Max(0, referenceSnapshot.Width - 1))
+                                : sx;
+                            int MapScreenY(int sy) => referenceSnapshot.VirtualHeight > 0
+                                ? Math.Clamp((int)Math.Round((sy - referenceSnapshot.VirtualTop) * (double)referenceSnapshot.Height / referenceSnapshot.VirtualHeight), 0, Math.Max(0, referenceSnapshot.Height - 1))
+                                : sy;
+
                             int screenCx = roiScreenBounds.Left + peakDiff.CenterX;
                             int screenCy = roiScreenBounds.Top + peakDiff.CenterY;
-                            int imgCx = referenceSnapshot.VirtualWidth > 0
-                                ? Math.Clamp((int)Math.Round((screenCx - referenceSnapshot.VirtualLeft) * (double)referenceSnapshot.Width / referenceSnapshot.VirtualWidth), 0, Math.Max(0, referenceSnapshot.Width - 1))
-                                : screenCx;
-                            int imgCy = referenceSnapshot.VirtualHeight > 0
-                                ? Math.Clamp((int)Math.Round((screenCy - referenceSnapshot.VirtualTop) * (double)referenceSnapshot.Height / referenceSnapshot.VirtualHeight), 0, Math.Max(0, referenceSnapshot.Height - 1))
-                                : screenCy;
+                            int imgCx = MapScreenX(screenCx);
+                            int imgCy = MapScreenY(screenCy);
+
+                            // Multi-target simultaneous flash extraction (e.g. Visual Memory 3-9 lit squares in one frame!)
+                            var multi = ExtractDistinctDiffClusters(baseline, useFrame, pixelDeltaThreshold: 28, sampleStep: 4, maxClusters: 9);
+                            IReadOnlyList<(int ImageX, int ImageY)>? allImgTargets = multi.Count >= 2
+                                ? multi.Select(c => (MapScreenX(roiScreenBounds.Left + c.CenterX), MapScreenY(roiScreenBounds.Top + c.CenterY))).ToList()
+                                : null;
 
                             var meta = new TemporalFrameEvent(
                                 keyFrames.Count + 1,
@@ -888,7 +1063,8 @@ public sealed class ScreenCaptureEngine : IDisposable
                                 screenCx, screenCy,
                                 imgCx, imgCy,
                                 peakDiff.BoxW, peakDiff.BoxH,
-                                peakDiff.GlobalDiffRatio);
+                                peakDiff.GlobalDiffRatio,
+                                allImgTargets);
                             var cloned = (Bitmap)useFrame.Clone();
                             keyFrames.Add((cloned, meta));
                             lastCaptured = cloned;

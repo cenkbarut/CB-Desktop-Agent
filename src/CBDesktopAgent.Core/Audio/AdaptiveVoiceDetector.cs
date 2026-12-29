@@ -51,7 +51,8 @@ public sealed class AdaptiveVoiceDetector
         bool isSystemAudioRunning,
         bool echoGateEnabled,
         double configuredVadThreshold,
-        bool currentlySpeaking)
+        bool currentlySpeaking,
+        bool fastLiveTaskMode = false)
     {
         double baseMin = Math.Clamp(configuredVadThreshold * 0.48, 0.005, 0.028);
         double activeSysEnv = isSystemAudioRunning ? _sysEnvelope : 0.0;
@@ -97,11 +98,14 @@ public sealed class AdaptiveVoiceDetector
 
         // 3. Compute adaptive trigger threshold:
         //    - Headset (coupling ~0.00): stays right at baseMin (~0.0072) even at 100% video volume!
-        //    - Laptop speakers (coupling ~0.04-0.10): tracks ~1.42x above actual measured bleed, capped at 0.030 so live game coaching voice always breaks through!
+        //    - Laptop speakers while idle watching loud video: tracks 1.50x bleed up to 0.055 so video dialogue doesn't wake agent!
+        //    - Laptop speakers during active live task/game coaching (fastLiveTaskMode): capped at 0.030 so live coaching voice breaks through!
         double ambientTrigger = _ambientNoiseFloor * 2.15;
         double predictedBleed = (echoGateEnabled && isSystemAudioRunning) ? (_acousticCouplingGain * activeSysEnv) : 0.0;
+        double echoCap = fastLiveTaskMode ? 0.030 : 0.055;
+        double echoMult = fastLiveTaskMode ? 1.42 : 1.50;
         double echoTrigger = predictedBleed > 0.0025
-            ? Math.Min(0.030, predictedBleed * 1.42 + _ambientNoiseFloor)
+            ? Math.Min(echoCap, predictedBleed * echoMult + _ambientNoiseFloor)
             : 0.0;
 
         double triggerThreshold = Math.Max(baseMin, Math.Max(ambientTrigger, echoTrigger));

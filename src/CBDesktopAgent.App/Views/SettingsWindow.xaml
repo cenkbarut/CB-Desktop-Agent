@@ -21,7 +21,7 @@
                 </Border>
                 <TextBlock Text="CB Desktop Agent" FontSize="16" FontWeight="SemiBold" Foreground="#FFFFFF" VerticalAlignment="Center"/>
                 <Border Background="#132A46" BorderBrush="#2A4A73" BorderThickness="1" CornerRadius="6" Padding="7,2" Margin="10,0,0,0" VerticalAlignment="Center">
-                    <TextBlock x:Name="LblVersionBadge" Text="v2.0.1" FontSize="11" Foreground="#7DD3FC" FontWeight="SemiBold"/>
+                    <TextBlock x:Name="LblVersionBadge" Text="v2.1.0" FontSize="11" Foreground="#7DD3FC" FontWeight="SemiBold"/>
                 </Border>
             </StackPanel>
             <TextBlock Text="Cenk Barut" Foreground="#CBD5E1" FontSize="12" VerticalAlignment="Center" HorizontalAlignment="Right"/>
@@ -33,11 +33,11 @@
             <TabItem x:Name="TabGeneral" Header="Genel">
                 <ScrollViewer VerticalScrollBarVisibility="Auto">
                     <StackPanel Margin="20">
-                        <TextBlock Text="Genel &amp; Windows Entegrasyonu" Foreground="#FFFFFF" FontSize="17" FontWeight="SemiBold" Margin="0,0,0,16"/>
-                        <CheckBox x:Name="ChkStartWithWindows" Content="Windows açıldığında CB Desktop Agent'ı otomatik başlat" Margin="0,7"/>
-                        <CheckBox x:Name="ChkMinimizeToTray" Content="Kapatıldığında Sistem Tepsisine (Tray) küçült" Margin="0,7"/>
-                        <CheckBox x:Name="ChkSaveDiagnostics" Content="Tanılama ve yönlendirme loglarını kaydet (anahtarlar maskelenir)" Margin="0,7"/>
-                        <Button x:Name="BtnRerunWizard" Style="{StaticResource TechButton}" Content="İlk Kurulum Sihirbazını Yeniden Aç"
+                        <TextBlock x:Name="LblSecGeneral" Text="General &amp; Windows Integration" Foreground="#FFFFFF" FontSize="17" FontWeight="SemiBold" Margin="0,0,0,16"/>
+                        <CheckBox x:Name="ChkStartWithWindows" Content="Start CB Desktop Agent automatically with Windows" Margin="0,7"/>
+                        <CheckBox x:Name="ChkMinimizeToTray" Content="Minimize to System Tray when closed" Margin="0,7"/>
+                        <CheckBox x:Name="ChkSaveDiagnostics" Content="Save diagnostic and routing logs (API keys are redacted)" Margin="0,7"/>
+                        <Button x:Name="BtnRerunWizard" Style="{StaticResource TechButton}" Content="Re-open First-Time Setup Wizard"
                                 HorizontalAlignment="Left" Margin="0,18,0,0" Click="BtnRerunWizard_Click"/>
                     </StackPanel>
                 </ScrollViewer>
@@ -47,12 +47,12 @@
             <TabItem x:Name="TabLanguage" Header="Diller">
                 <ScrollViewer VerticalScrollBarVisibility="Auto">
                     <StackPanel Margin="20">
-                        <TextBlock Text="Çoklu Dil &amp; Yerelleştirme (12 Dil)" Foreground="#FFFFFF" FontSize="17" FontWeight="SemiBold" Margin="0,0,0,16"/>
-                        <TextBlock Text="Arayüz Dili:" Foreground="#FFFFFF" FontSize="13" Margin="0,4"/>
+                        <TextBlock x:Name="LblSecLang" Text="Multilingual &amp; Localization (12 Languages)" Foreground="#FFFFFF" FontSize="17" FontWeight="SemiBold" Margin="0,0,0,16"/>
+                        <TextBlock x:Name="LblUiLang" Text="UI Language:" Foreground="#FFFFFF" FontSize="13" Margin="0,4"/>
                         <ComboBox x:Name="CmbSetUiLang" Width="340" HorizontalAlignment="Left" Height="34"/>
-                        <TextBlock Text="AI Komut &amp; Yanıt Dili (Bağımsız):" Foreground="#FFFFFF" FontSize="13" Margin="0,16,0,4"/>
+                        <TextBlock x:Name="LblAiLang" Text="AI Command &amp; Response Language (Independent):" Foreground="#FFFFFF" FontSize="13" Margin="0,16,0,4"/>
                         <ComboBox x:Name="CmbSetAiLang" Width="340" HorizontalAlignment="Left" Height="34"/>
-                        <TextBlock Text="Arapça seçildiğinde sağdan sola (RTL) yerleşim otomatik açılır. Özel JSON dil dosyaları %LOCALAPPDATA%\CBDesktopAgent\locales\ klasörüne eklenebilir."
+                        <TextBlock x:Name="LblLangNote" Text="Arabic automatically activates Right-to-Left (RTL) layout. In Auto mode, the agent responds in whichever language you speak or type."
                                    Foreground="#CBD5E1" FontSize="12" Margin="0,16,0,0" TextWrapping="Wrap"/>
                     </StackPanel>
                 </ScrollViewer>
@@ -62,18 +62,18 @@
             <TabItem x:Name="TabApi" Header="API &amp; Modeller">
                 <ScrollViewer VerticalScrollBarVisibility="Auto">
                     <StackPanel Margin="20">
-                        <TextBlock Text="OpenAI BYOK API Anahtarı &amp; Model Mimarisi" Foreground="#FFFFFF" FontSize="17" FontWeight="SemiBold" Margin="0,0,0,12"/>
-                        <TextBlock x:Name="LblCurrentKeyMask" Text="Kayıtlı Anahtar: (yok)" Foreground="#34D399" FontSize="13" FontWeight="SemiBold" Margin="0,0,0,10"/>
+                        <TextBlock x:Name="LblSecApi" Text="OpenAI BYOK API Key &amp; Model Architecture" Foreground="#FFFFFF" FontSize="17" FontWeight="SemiBold" Margin="0,0,0,12"/>
+                        <TextBlock x:Name="LblCurrentKeyMask" Text="Stored Key: (none)" Foreground="#34D399" FontSize="13" FontWeight="SemiBold" Margin="0,0,0,10"/>
                         <StackPanel Orientation="Horizontal" Margin="0,0,0,10">
                             <PasswordBox x:Name="PwdNewApiKey" Style="{StaticResource DarkPasswordBox}" Width="350" Height="34"/>
-                            <Button Style="{StaticResource PrimaryButton}" Content="Kaydet" Margin="8,0,0,0" Click="BtnSaveKey_Click"/>
-                            <Button Style="{StaticResource TechButton}" Content="Test Et" Margin="6,0,0,0" Click="BtnTestKey_Click"/>
-                            <Button Style="{StaticResource DangerButton}" Content="Sil" Margin="6,0,0,0" Click="BtnDeleteKey_Click"/>
+                            <Button x:Name="BtnSaveKey" Style="{StaticResource PrimaryButton}" Content="Save" Margin="8,0,0,0" Click="BtnSaveKey_Click"/>
+                            <Button x:Name="BtnTestKey" Style="{StaticResource TechButton}" Content="Test" Margin="6,0,0,0" Click="BtnTestKey_Click"/>
+                            <Button x:Name="BtnDeleteKey" Style="{StaticResource DangerButton}" Content="Delete" Margin="6,0,0,0" Click="BtnDeleteKey_Click"/>
                         </StackPanel>
                         <TextBlock x:Name="TxtKeyTestResult" Foreground="#F1F5F9" FontSize="12.5" TextWrapping="Wrap" Margin="0,0,0,14"/>
                         <Border Background="#0B1324" CornerRadius="10" Padding="14" BorderBrush="#263E63" BorderThickness="1">
                             <StackPanel>
-                                <TextBlock Text="Aktif Ekonomik Model Mimarisi (Esnek Terra + TTS Kapalı):" FontWeight="SemiBold" Foreground="#38BDF8" FontSize="13" Margin="0,0,0,8"/>
+                                <TextBlock x:Name="LblSecModelArch" Text="Active Economic Model Architecture (Elastic Terra + TTS Off):" FontWeight="SemiBold" Foreground="#38BDF8" FontSize="13" Margin="0,0,0,8"/>
                                 <TextBlock x:Name="TxtModelSpecs" Foreground="#FFFFFF" FontSize="12.5" LineHeight="22" TextWrapping="Wrap"/>
                             </StackPanel>
                         </Border>
@@ -85,21 +85,21 @@
             <TabItem x:Name="TabAudio" Header="Mikrofon &amp; Ses">
                 <ScrollViewer VerticalScrollBarVisibility="Auto">
                     <StackPanel Margin="20">
-                        <TextBlock Text="WASAPI Mikrofon &amp; Adaptif Sistem Sesi" Foreground="#FFFFFF" FontSize="17" FontWeight="SemiBold" Margin="0,0,0,14"/>
-                        <CheckBox x:Name="ChkSetMic" Content="Mikrofonu Etkinleştir" Margin="0,6"/>
-                        <TextBlock Text="Ses Algılama Motoru (12 Dil):" Foreground="#FFFFFF" FontSize="13" Margin="0,12,0,4"/>
+                        <TextBlock x:Name="LblSecAudio" Text="WASAPI Microphone &amp; Adaptive System Audio" Foreground="#FFFFFF" FontSize="17" FontWeight="SemiBold" Margin="0,0,0,14"/>
+                        <CheckBox x:Name="ChkSetMic" Content="Enable Microphone" Margin="0,6"/>
+                        <TextBlock x:Name="LblVoiceEngine" Text="Speech Recognition Engine (12 Languages):" Foreground="#FFFFFF" FontSize="13" Margin="0,12,0,4"/>
                         <ComboBox x:Name="CmbVoiceEngine" Width="440" HorizontalAlignment="Left" Height="34">
-                            <ComboBoxItem Content="gpt-transcribe (Önerilen — en yüksek doğruluk, 20x ekonomik)" Tag="TranscribeStt"/>
-                            <ComboBoxItem Content="gpt-realtime-2.1-mini (Canlı WebSocket, yalnızca metin)" Tag="RealtimeMini"/>
+                            <ComboBoxItem Content="gpt-transcribe (Recommended — highest accuracy, 20x economical)" Tag="TranscribeStt"/>
+                            <ComboBoxItem Content="gpt-realtime-2.1-mini (Live WebSocket, text only)" Tag="RealtimeMini"/>
                         </ComboBox>
-                        <TextBlock Text="Mikrofon Aygıtı:" Foreground="#FFFFFF" FontSize="13" Margin="0,12,0,4"/>
+                        <TextBlock x:Name="LblMicDevice" Text="Microphone Device:" Foreground="#FFFFFF" FontSize="13" Margin="0,12,0,4"/>
                         <ComboBox x:Name="CmbSetMic" Width="440" HorizontalAlignment="Left" Height="34"/>
-                        <CheckBox x:Name="ChkSetSysAudio" Content="Sistem Sesini Etkinleştir (WASAPI Loopback — medya bağlamı &amp; adaptif yankı)" Margin="0,14,0,6"/>
-                        <CheckBox x:Name="ChkNoiseGate" Content="Hafif Gürültü Kapısı ve Sessizlik Filtresi" Margin="0,6"/>
-                        <CheckBox x:Name="ChkEchoGate" Content="Adaptif Hoparlör Yankı Koruması (kulaklık &amp; laptop uyumlu)" Margin="0,6"/>
-                        <TextBlock Text="VAD Enerji Eşiği (0.005 - 0.08):" Foreground="#FFFFFF" FontSize="13" Margin="0,14,0,4"/>
+                        <CheckBox x:Name="ChkSetSysAudio" Content="Enable System Audio (WASAPI Loopback — media context &amp; adaptive echo)" Margin="0,14,0,6"/>
+                        <CheckBox x:Name="ChkNoiseGate" Content="Light Noise Gate &amp; Silence Filter" Margin="0,6"/>
+                        <CheckBox x:Name="ChkEchoGate" Content="Adaptive Speaker Echo Protection (headset &amp; laptop friendly)" Margin="0,6"/>
+                        <TextBlock x:Name="LblVadThreshold" Text="VAD Energy Threshold (0.005 - 0.08):" Foreground="#FFFFFF" FontSize="13" Margin="0,14,0,4"/>
                         <Slider x:Name="SldVadThreshold" Minimum="0.005" Maximum="0.08" Width="340" HorizontalAlignment="Left"/>
-                        <TextBlock Text="AI Ses Çıkışı / TTS: KALICI OLARAK KAPALI (Yalnızca animasyonlu yazılı yanıt)." Foreground="#FDE68A" FontSize="12" Margin="0,14,0,0"/>
+                        <TextBlock x:Name="LblTtsNote" Text="AI Voice Output / TTS: PERMANENTLY DISABLED (Animated written responses only)." Foreground="#FDE68A" FontSize="12" Margin="0,14,0,0"/>
                     </StackPanel>
                 </ScrollViewer>
             </TabItem>
@@ -108,23 +108,23 @@
             <TabItem x:Name="TabScreen" Header="Ekran &amp; FPS">
                 <ScrollViewer VerticalScrollBarVisibility="Auto">
                     <StackPanel Margin="20">
-                        <TextBlock Text="Adaptif Ekran Takibi &amp; Görsel Analiz" Foreground="#FFFFFF" FontSize="17" FontWeight="SemiBold" Margin="0,0,0,14"/>
-                        <CheckBox x:Name="ChkSetScreen" Content="Adaptif Ekran Takibini Etkinleştir" Margin="0,6"/>
-                        <CheckBox x:Name="ChkLocalOcr" Content="Yerel Windows OCR Desteği" Margin="0,6"/>
-                        <CheckBox x:Name="ChkExcludeOverlay" Content="CB Desktop Agent Penceresini Ekran Görüntüsünden Gizle (WDA_EXCLUDEFROMCAPTURE)" Margin="0,6"/>
-                        <TextBlock Text="Hedef Monitör:" Foreground="#FFFFFF" FontSize="13" Margin="0,14,0,4"/>
+                        <TextBlock x:Name="LblSecScreen" Text="Adaptive Screen Tracking &amp; Visual Analysis" Foreground="#FFFFFF" FontSize="17" FontWeight="SemiBold" Margin="0,0,0,14"/>
+                        <CheckBox x:Name="ChkSetScreen" Content="Enable Adaptive Screen Tracking" Margin="0,6"/>
+                        <CheckBox x:Name="ChkLocalOcr" Content="Local Windows OCR Support" Margin="0,6"/>
+                        <CheckBox x:Name="ChkExcludeOverlay" Content="Hide CB Desktop Agent Overlay from Screenshots (WDA_EXCLUDEFROMCAPTURE)" Margin="0,6"/>
+                        <TextBlock x:Name="LblMonitor" Text="Target Monitor:" Foreground="#FFFFFF" FontSize="13" Margin="0,14,0,4"/>
                         <ComboBox x:Name="CmbMonitor" Width="420" HorizontalAlignment="Left" Height="34"/>
                         <StackPanel Orientation="Horizontal" Margin="0,16,0,0">
                             <StackPanel Margin="0,0,20,0">
-                                <TextBlock Text="Boşta FPS:" Foreground="#FFFFFF" FontSize="12.5" Margin="0,0,0,4"/>
+                                <TextBlock x:Name="LblIdleFps" Text="Idle FPS:" Foreground="#FFFFFF" FontSize="12.5" Margin="0,0,0,4"/>
                                 <TextBox x:Name="TxtIdleFps" Style="{StaticResource DarkTextBox}" Width="76"/>
                             </StackPanel>
                             <StackPanel Margin="0,0,20,0">
-                                <TextBlock Text="Konuşma FPS:" Foreground="#FFFFFF" FontSize="12.5" Margin="0,0,0,4"/>
+                                <TextBlock x:Name="LblSpeakFps" Text="Speaking FPS:" Foreground="#FFFFFF" FontSize="12.5" Margin="0,0,0,4"/>
                                 <TextBox x:Name="TxtSpeakFps" Style="{StaticResource DarkTextBox}" Width="76"/>
                             </StackPanel>
                             <StackPanel>
-                                <TextBlock Text="İşlem FPS:" Foreground="#FFFFFF" FontSize="12.5" Margin="0,0,0,4"/>
+                                <TextBlock x:Name="LblActFps" Text="Acting FPS:" Foreground="#FFFFFF" FontSize="12.5" Margin="0,0,0,4"/>
                                 <TextBox x:Name="TxtActFps" Style="{StaticResource DarkTextBox}" Width="76"/>
                             </StackPanel>
                         </StackPanel>
@@ -136,25 +136,25 @@
             <TabItem x:Name="TabControl" Header="Kontrol &amp; Yönetici">
                 <ScrollViewer VerticalScrollBarVisibility="Auto">
                     <StackPanel Margin="20">
-                        <TextBlock Text="Bilgisayar Kontrolü, Fare Hızı &amp; Yönetici Modu" Foreground="#FFFFFF" FontSize="17" FontWeight="SemiBold" Margin="0,0,0,14"/>
-                        <CheckBox x:Name="ChkSetControl" Content="Masaüstü Fare ve Klavye Kontrolüne İzin Ver" Margin="0,6"/>
-                        <CheckBox x:Name="ChkPauseUser" Content="Fare veya Klavyeye Dokunulduğunda Anında Duraklat (Ortak Kontrol)" Margin="0,6"/>
-                        <TextBlock Text="Fare Hareket Modu:" Foreground="#FFFFFF" FontSize="13" Margin="0,14,0,4"/>
+                        <TextBlock x:Name="LblSecControl" Text="Computer Control, Mouse Speed &amp; Elevated Mode" Foreground="#FFFFFF" FontSize="17" FontWeight="SemiBold" Margin="0,0,0,14"/>
+                        <CheckBox x:Name="ChkSetControl" Content="Allow Desktop Mouse &amp; Keyboard Control" Margin="0,6"/>
+                        <CheckBox x:Name="ChkPauseUser" Content="Pause Instantly When You Touch Mouse or Keyboard (Shared Control)" Margin="0,6"/>
+                        <TextBlock x:Name="LblMouseSpeed" Text="Mouse Movement Mode:" Foreground="#FFFFFF" FontSize="13" Margin="0,14,0,4"/>
                         <ComboBox x:Name="CmbMouseSpeed" Width="260" HorizontalAlignment="Left" Height="34">
-                            <ComboBoxItem Content="Hızlı (Önerilen)" Tag="Fast"/>
-                            <ComboBoxItem Content="Doğal" Tag="Natural"/>
-                            <ComboBoxItem Content="Anlık (Instant)" Tag="Instant"/>
+                            <ComboBoxItem Content="Fast (Recommended)" Tag="Fast"/>
+                            <ComboBoxItem Content="Natural" Tag="Natural"/>
+                            <ComboBoxItem Content="Instant" Tag="Instant"/>
                         </ComboBox>
-                        <TextBlock Text="Acil Durdurma Kısayolu: Ctrl + Alt + Shift + Escape" Foreground="#FCA5A5" FontSize="12.5" FontWeight="Medium" Margin="0,12,0,0"/>
+                        <TextBlock x:Name="LblEstop" Text="Emergency Stop: Ctrl + Alt + Shift + Escape | Silent Command: Ctrl + Alt + Space" Foreground="#FCA5A5" FontSize="12.5" FontWeight="Medium" Margin="0,12,0,0"/>
 
                         <Border Background="#1A160B" BorderBrush="#F59E0B" BorderThickness="1" CornerRadius="10" Padding="16" Margin="0,18,0,0">
                             <StackPanel>
-                                <TextBlock x:Name="LblElevatedStatus" Text="Yönetici Modu: Standart Kullanıcı" FontWeight="SemiBold" Foreground="#FDE68A" FontSize="14.5"/>
-                                <TextBlock Text="Oturum bazlı Yönetici Modu, standart Windows UAC onayıyla açılır; yönetici düzeyindeki pencereleri UIPI/Secure Desktop kurallarına uyarak kontrol eder."
+                                <TextBlock x:Name="LblElevatedStatus" Text="Elevated Mode: Standard User" FontWeight="SemiBold" Foreground="#FDE68A" FontSize="14.5"/>
+                                <TextBlock x:Name="LblElevatedDesc" Text="Session-based Elevated Mode launches via standard Windows UAC to interact safely with Administrator windows."
                                            Foreground="#F1F5F9" FontSize="12.5" TextWrapping="Wrap" Margin="0,6,0,12"/>
                                 <StackPanel Orientation="Horizontal">
-                                    <Button x:Name="BtnEnableElevated" Style="{StaticResource PrimaryButton}" Content="Yönetici Modunu Aç (UAC)" Margin="0,0,10,0" Click="BtnEnableElevated_Click"/>
-                                    <Button x:Name="BtnRevokeElevated" Style="{StaticResource TechButton}" Content="Standart Kullanıcıya Dön" Click="BtnRevokeElevated_Click"/>
+                                    <Button x:Name="BtnEnableElevated" Style="{StaticResource PrimaryButton}" Content="Enable Elevated Mode (UAC)" Margin="0,0,10,0" Click="BtnEnableElevated_Click"/>
+                                    <Button x:Name="BtnRevokeElevated" Style="{StaticResource TechButton}" Content="Return to Standard User" Click="BtnRevokeElevated_Click"/>
                                 </StackPanel>
                             </StackPanel>
                         </Border>
@@ -166,14 +166,14 @@
             <TabItem x:Name="TabAppearance" Header="Görünüm">
                 <ScrollViewer VerticalScrollBarVisibility="Auto">
                     <StackPanel Margin="20">
-                        <TextBlock Text="Masaüstü Overlay Görünümü" Foreground="#FFFFFF" FontSize="17" FontWeight="SemiBold" Margin="0,0,0,16"/>
-                        <TextBlock Text="Ölçek (0.75x - 1.40x):" Foreground="#FFFFFF" FontSize="13"/>
+                        <TextBlock x:Name="LblSecAppearance" Text="Desktop Overlay Appearance" Foreground="#FFFFFF" FontSize="17" FontWeight="SemiBold" Margin="0,0,0,16"/>
+                        <TextBlock x:Name="LblScale" Text="Scale (0.75x - 1.40x):" Foreground="#FFFFFF" FontSize="13"/>
                         <Slider x:Name="SldScale" Minimum="0.75" Maximum="1.40" Width="320" HorizontalAlignment="Left" Margin="0,6,0,14"/>
-                        <TextBlock Text="Saydamlık (0.50 - 1.00):" Foreground="#FFFFFF" FontSize="13"/>
+                        <TextBlock x:Name="LblOpacity" Text="Opacity (0.50 - 1.00):" Foreground="#FFFFFF" FontSize="13"/>
                         <Slider x:Name="SldOpacity" Minimum="0.50" Maximum="1.00" Width="320" HorizontalAlignment="Left" Margin="0,6,0,14"/>
-                        <CheckBox x:Name="ChkCompactOrbMode" Content="Kompakt Küre Modu (Buton çubuğunu gizle — sadece küre + yanıt/maliyet kartı)" Margin="0,6"/>
-                        <CheckBox x:Name="ChkAutoShrink" Content="Boşta kaldığında kompakt küreye küçült" Margin="0,6"/>
-                        <Button Style="{StaticResource TechButton}" Content="Overlay Konumunu Ana Monitöre Sıfırla" HorizontalAlignment="Left" Margin="0,16,0,0" Click="BtnResetPos_Click"/>
+                        <CheckBox x:Name="ChkCompactOrbMode" Content="Compact Orb Mode (Hide control dock bar)" Margin="0,6"/>
+                        <CheckBox x:Name="ChkAutoShrink" Content="Auto-shrink to compact orb when idle" Margin="0,6"/>
+                        <Button x:Name="BtnResetPos" Style="{StaticResource TechButton}" Content="Reset Overlay Position to Primary Monitor" HorizontalAlignment="Left" Margin="0,16,0,0" Click="BtnResetPos_Click"/>
                     </StackPanel>
                 </ScrollViewer>
             </TabItem>
@@ -187,13 +187,13 @@
                         <RowDefinition Height="*"/>
                         <RowDefinition Height="Auto"/>
                     </Grid.RowDefinitions>
-                    <TextBlock Text="Kalıcı Yerel Hafıza (SQLite + FTS5)" Foreground="#FFFFFF" FontSize="17" FontWeight="SemiBold" Margin="0,0,0,12"/>
+                    <TextBlock x:Name="LblSecMemory" Text="Persistent Local Memory (SQLite + FTS5)" Foreground="#FFFFFF" FontSize="17" FontWeight="SemiBold" Margin="0,0,0,12"/>
                     <StackPanel Grid.Row="1" Orientation="Horizontal" Margin="0,0,0,10">
-                        <TextBox x:Name="TxtMemTopic" Style="{StaticResource DarkTextBox}" Width="140" ToolTip="Konu"/>
-                        <TextBox x:Name="TxtMemContent" Style="{StaticResource DarkTextBox}" Width="290" Margin="6,0" ToolTip="Hafıza içeriği"/>
-                        <Button Style="{StaticResource PrimaryButton}" Content="Ekle" Click="BtnAddMem_Click"/>
-                        <Button Style="{StaticResource DangerButton}" Content="Seçiliyi Sil" Margin="6,0,0,0" Click="BtnDelMem_Click"/>
-                        <Button Style="{StaticResource TechButton}" Content="JSON Dışa Aktar" Margin="6,0,0,0" Click="BtnExportMem_Click"/>
+                        <TextBox x:Name="TxtMemTopic" Style="{StaticResource DarkTextBox}" Width="140" ToolTip="Topic"/>
+                        <TextBox x:Name="TxtMemContent" Style="{StaticResource DarkTextBox}" Width="290" Margin="6,0" ToolTip="Memory content"/>
+                        <Button x:Name="BtnAddMem" Style="{StaticResource PrimaryButton}" Content="Add" Click="BtnAddMem_Click"/>
+                        <Button x:Name="BtnDelMem" Style="{StaticResource DangerButton}" Content="Delete Selected" Margin="6,0,0,0" Click="BtnDelMem_Click"/>
+                        <Button x:Name="BtnExportMem" Style="{StaticResource TechButton}" Content="Export JSON" Margin="6,0,0,0" Click="BtnExportMem_Click"/>
                     </StackPanel>
                     <DataGrid x:Name="GridMemories" Grid.Row="2" AutoGenerateColumns="False" IsReadOnly="True"
                               Background="#0B1324" Foreground="#FFFFFF" RowBackground="#0F182B" AlternatingRowBackground="#142038"
@@ -217,7 +217,7 @@
                         <RowDefinition Height="Auto"/>
                         <RowDefinition Height="*"/>
                     </Grid.RowDefinitions>
-                    <TextBlock Text="Son Görevler" Foreground="#FFFFFF" FontSize="17" FontWeight="SemiBold" Margin="0,0,0,12"/>
+                    <TextBlock x:Name="LblSecHistory" Text="Recent Tasks" Foreground="#FFFFFF" FontSize="17" FontWeight="SemiBold" Margin="0,0,0,12"/>
                     <DataGrid x:Name="GridTasks" Grid.Row="1" AutoGenerateColumns="False" IsReadOnly="True"
                               Background="#0B1324" Foreground="#FFFFFF" RowBackground="#0F182B" AlternatingRowBackground="#142038"
                               BorderBrush="#253C60" HeadersVisibility="Column">
@@ -238,20 +238,20 @@
             <TabItem x:Name="TabBudget" Header="Bütçe &amp; Maliyet">
                 <ScrollViewer VerticalScrollBarVisibility="Auto">
                     <StackPanel Margin="20">
-                        <TextBlock Text="API Maliyet Takibi &amp; Bütçe Koruması" Foreground="#FFFFFF" FontSize="17" FontWeight="SemiBold" Margin="0,0,0,12"/>
+                        <TextBlock x:Name="LblSecBudget" Text="API Cost Tracking &amp; Budget Guard" Foreground="#FFFFFF" FontSize="17" FontWeight="SemiBold" Margin="0,0,0,12"/>
                         <TextBlock x:Name="TxtBudgetStats" Foreground="#34D399" FontSize="13.5" LineHeight="24" Margin="0,0,0,14"/>
                         <StackPanel Orientation="Horizontal" Margin="0,0,0,14">
                             <StackPanel Margin="0,0,20,0">
-                                <TextBlock Text="Günlük Limit ($ USD):" Foreground="#FFFFFF" FontSize="12.5" Margin="0,0,0,4"/>
+                                <TextBlock x:Name="LblDailyBudget" Text="Daily Limit ($ USD):" Foreground="#FFFFFF" FontSize="12.5" Margin="0,0,0,4"/>
                                 <TextBox x:Name="TxtSetDailyBudget" Style="{StaticResource DarkTextBox}" Width="120"/>
                             </StackPanel>
                             <StackPanel>
-                                <TextBlock Text="Aylık Limit ($ USD):" Foreground="#FFFFFF" FontSize="12.5" Margin="0,0,0,4"/>
+                                <TextBlock x:Name="LblMonthlyBudget" Text="Monthly Limit ($ USD):" Foreground="#FFFFFF" FontSize="12.5" Margin="0,0,0,4"/>
                                 <TextBox x:Name="TxtSetMonthlyBudget" Style="{StaticResource DarkTextBox}" Width="120"/>
                             </StackPanel>
                         </StackPanel>
-                        <CheckBox x:Name="ChkSetPauseBudget" Content="Limit dolduğunda yeni ücretli görevleri duraklat" Margin="0,4"/>
-                        <TextBlock Text="Not: Uygulama içi maliyet takibi OpenAI token tarifeleri üzerinden yerel tahmindir; sunucu tarafı fatura limiti değildir."
+                        <CheckBox x:Name="ChkSetPauseBudget" Content="Pause new paid tasks when limit is reached" Margin="0,4"/>
+                        <TextBlock x:Name="LblBudgetNote" Text="Note: In-app cost tracking is a local estimate based on OpenAI token rates; not a server-side billing cap."
                                    Foreground="#FDE68A" FontSize="12" TextWrapping="Wrap" Margin="0,14,0,0"/>
                     </StackPanel>
                 </ScrollViewer>
@@ -265,9 +265,9 @@
                         <RowDefinition Height="Auto"/>
                         <RowDefinition Height="*"/>
                     </Grid.RowDefinitions>
-                    <TextBlock Text="Canlı Telemetri &amp; Tanılama" Foreground="#FFFFFF" FontSize="17" FontWeight="SemiBold" Margin="0,0,0,10"/>
+                    <TextBlock x:Name="LblSecDiag" Text="Live Telemetry &amp; Diagnostics" Foreground="#FFFFFF" FontSize="17" FontWeight="SemiBold" Margin="0,0,0,10"/>
                     <StackPanel Grid.Row="1" Orientation="Horizontal" Margin="0,0,0,10">
-                        <Button Style="{StaticResource TechButton}" Content="Telemetriyi Yenile" Click="BtnRefreshDiag_Click"/>
+                        <Button x:Name="BtnRefreshDiag" Style="{StaticResource TechButton}" Content="Refresh Telemetry" Click="BtnRefreshDiag_Click"/>
                         <TextBlock x:Name="TxtResourcesSummary" Foreground="#7DD3FC" VerticalAlignment="Center" Margin="14,0,0,0" FontSize="12.5"/>
                     </StackPanel>
                     <TextBox x:Name="TxtDiagReport" Grid.Row="2" Style="{StaticResource DarkTextBox}" IsReadOnly="True"
@@ -280,11 +280,11 @@
                 <ScrollViewer VerticalScrollBarVisibility="Auto">
                     <StackPanel Margin="22">
                         <TextBlock Text="CB Desktop Agent" FontSize="24" FontWeight="Bold" Foreground="#FFFFFF"/>
-                        <TextBlock x:Name="LblAboutVersion" Text="v2.0.1 (Windows 10 / 11 x64)" FontSize="14" Foreground="#38BDF8" Margin="0,4,0,14"/>
-                        <TextBlock Text="Geliştirici: Cenk Barut" FontSize="15" FontWeight="SemiBold" Foreground="#10E89A"/>
-                        <TextBlock TextWrapping="Wrap" Foreground="#E2E8F0" Margin="0,16,0,0" LineHeight="22" FontSize="13">
-Mimari: .NET 10 / WPF / Windows UI Automation (1:1 Koordinat) / Win32 SendInput / Adaptif Ekran Yakalama + Yerel OCR / WASAPI Adaptif Ses / SQLite FTS5 Hafıza / Windows DPAPI Şifreleme.
-Modeller: gpt-transcribe (STT), Decisions API (/v1/decisions), GPT-6 Luna Medium (Ana Motor), GPT-6.1 Terra Medium (Esnek Engel Aşma).
+                        <TextBlock x:Name="LblAboutVersion" Text="v2.1.0 (Windows 10 / 11 x64)" FontSize="14" Foreground="#38BDF8" Margin="0,4,0,14"/>
+                        <TextBlock x:Name="LblAboutDev" Text="Developer: Cenk Barut" FontSize="15" FontWeight="SemiBold" Foreground="#10E89A"/>
+                        <TextBlock x:Name="LblAboutArch" TextWrapping="Wrap" Foreground="#E2E8F0" Margin="0,16,0,0" LineHeight="22" FontSize="13">
+Architecture: .NET 10 / WPF / Windows UI Automation (1:1 Coordinates) / Win32 SendInput / Adaptive Screen Capture + Local OCR / WASAPI Per-App &amp; Adaptive Audio / SQLite FTS5 Memory / Windows DPAPI Encryption.
+Models: gpt-transcribe (STT), Decisions API (/v1/decisions), GPT-6 Luna Medium (Primary Engine), GPT-6.1 Terra Medium (Elastic Obstacle Escalation).
                         </TextBlock>
                     </StackPanel>
                 </ScrollViewer>

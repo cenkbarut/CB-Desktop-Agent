@@ -326,6 +326,6 @@ public sealed class V15ReliabilityTests : IDisposable
         Assert.Contains("click_sequence_before_watch", AgentOrchestrator.DesktopInstructions);
         Assert.Contains("TAB PRESERVATION", AgentOrchestrator.DesktopInstructions);
         Assert.Contains("imleci çek", AgentOrchestrator.DesktopInstructions);
-        Assert.Contains("ArrowDown", AgentOrchestrator.DesktopInstructions);
+        Assert.Contains("target_name='youtube'", AgentOrchestrator.DesktopInstructions);
     }
 }

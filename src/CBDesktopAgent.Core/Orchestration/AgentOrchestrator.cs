@@ -83,6 +83,7 @@ public sealed class AgentOrchestrator : IDisposable
     private volatile bool _microphoneStartAttempted;
     private string _activeTaskGoal = string.Empty;
     private string _recentSystemAudioNote = string.Empty;
+    private string _lastUserLanguage = string.Empty;
 
     public event Action<AgentVisualState>? VisualStateChanged;
     public event Action<string, bool>? AssistantStreamUpdated; // (text, isReset)
@@ -107,8 +108,29 @@ public sealed class AgentOrchestrator : IDisposable
         ? (_settings.MicrophoneEnabled ? ((!_microphoneStartAttempted || _audio.IsMicrophoneRunning) ? "STT ✓" : "STT ⚠") : "STT off")
         : (_realtime.IsConnected ? "WS ✓" : "WS —");
 
-    private string L(string key) => LocalizationService.GetForLanguage(_settings.UiLanguage, key);
-    private string LF(string key, params object[] args) => LocalizationService.FormatForLanguage(_settings.UiLanguage, key, args);
+    private string L(string key, string? lang = null) => LocalizationService.GetForLanguage(lang ?? ActiveLanguageFallback, key);
+    private string LF(string key, string? lang, params object[] args) => LocalizationService.FormatForLanguage(lang ?? ActiveLanguageFallback, key, args);
+
+    private string ActiveLanguageFallback => !string.IsNullOrWhiteSpace(_lastUserLanguage) ? _lastUserLanguage : _settings.UiLanguage;
+
+    /// <summary>
+    /// Resolves the exact response/thought-chain/flow language for the current turn:
+    /// - When AiCommandLanguage is explicitly pinned (e.g. "de", "en", "ja"), always obeys that pinned language.
+    /// - When AiCommandLanguage == "auto", dynamically detects the spoken/typed utterance language across all 12
+    ///   supported languages so speaking English with a Turkish UI yields 100% English replies, breadcrumbs, fast-path
+    ///   status, confirmations, and model reasoning!
+    /// </summary>
+    internal string ResolveTurnLanguage(string? userCommand)
+    {
+        var aiLang = (_settings.AiCommandLanguage ?? "auto").Trim();
+        if (!string.IsNullOrWhiteSpace(aiLang) && !aiLang.Equals("auto", StringComparison.OrdinalIgnoreCase))
+            return LocalizationService.NormalizeLanguageCode(aiLang);
+        var fallback = ActiveLanguageFallback;
+        var detected = LocalizationService.DetectLanguageFromUtterance(userCommand, fallback);
+        if (!string.IsNullOrWhiteSpace(userCommand))
+            _lastUserLanguage = detected;
+        return detected;
+    }
 
     public List<string> GetRecentDiagnostics()
     {
@@ -279,7 +301,7 @@ public sealed class AgentOrchestrator : IDisposable
         _realtime.ErrorOccurred += err =>
         {
             LogDiag($"[Realtime Error] {err}");
-            AssistantStreamUpdated?.Invoke($"Ses bağlantısı uyarısı: {err}", true);
+            AssistantStreamUpdated?.Invoke(LF("msg_voice_warning", ActiveLanguageFallback, err), true);
         };
 
         _takeover.UserTakeoverDetected += src =>
@@ -406,7 +428,7 @@ public sealed class AgentOrchestrator : IDisposable
             return;
         if (!_speech.Writer.TryWrite((pcm, duration, Interlocked.Read(ref _epoch))))
         {
-            AssistantStreamUpdated?.Invoke("Ses kuyruğu dolu. Son komutu tekrar eder misin?", true);
+            AssistantStreamUpdated?.Invoke(L("msg_audio_queue_full"), true);
             LogDiag("[STT] Pending audio limit reached.");
         }
     }
@@ -426,9 +448,18 @@ public sealed class AgentOrchestrator : IDisposable
 
     private string? _fragment;
     private long _fragmentAt, _fragmentEpoch;
-    // Only hold genuine trailing unfinished connectors/openers — NEVER swallow complete sentences ending in "kanka", "abi", or "bak"!
-    internal static bool IsIncomplete(string text) => Regex.IsMatch(text.Trim().TrimEnd('.', ','),
-        @"(?i)(?:\b(?:ve|sonra|fakat|şimdi|şuraya|oraya|buraya|doğru|için|adı|ismi|adını|şu olsun bak|and|then|but|named|called)|^tam ekrandan|^önceki videoyu|^yorumları|yorumları be)$");
+    // Only hold genuine trailing unfinished connectors/openers — NEVER swallow complete sentences ending in "kanka", "abi", "bak",
+    // OR directional action commands like "onlara bak bakayım aşağı doğru"!
+    internal static bool IsIncomplete(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return false;
+        var clean = text.Trim().TrimEnd('.', ',');
+        if (clean.EndsWith("doğru", StringComparison.OrdinalIgnoreCase) &&
+            Regex.IsMatch(clean, @"(?i)\b(bak\w*|kaydır\w*|in\w*|çık\w*|git\w*|çek\w*|götür\w*|tıkla\w*)\b"))
+            return false;
+        return Regex.IsMatch(clean,
+            @"(?i)(?:\b(?:ve|sonra|fakat|şimdi|şuraya|oraya|buraya|doğru|için|adı|ismi|adını|şu olsun bak|and|then|but|named|called)|^tam ekrandan|^önceki videoyu|^yorumları|yorumları be)$");
+    }
 
     private async Task HandleSttUtteranceAsync(byte[] pcmBytes, double durationSec, long epoch)
     {
@@ -471,7 +502,7 @@ public sealed class AgentOrchestrator : IDisposable
                     _fragmentEpoch = epoch;
                     _fragmentAt = Environment.TickCount64;
                     if (!_isDesktopTaskActive) SetState(AgentVisualState.Listening);
-                    AssistantStreamUpdated?.Invoke("Devamını dinliyorum…", true);
+                    AssistantStreamUpdated?.Invoke(L("msg_listening_more", ResolveTurnLanguage(text)), true);
                     return;
                 }
             }
@@ -647,7 +678,7 @@ public sealed class AgentOrchestrator : IDisposable
     public static bool IsContinuousLoopRequested(string cmd)
     {
         var lower = (cmd ?? string.Empty).Trim().ToLowerInvariant();
-        return lower.Contains("dur diyene kadar") || lower.Contains("durdur diyene kadar") ||
+        return lower.Contains("dur diyene kadar") || lower.Contains("durdur diyene kadar") || lower.Contains("durduyaka") ||
                lower.Contains("bana durma") || lower.Contains("hiç durma") ||
                lower.Contains("tüm testleri") || lower.Contains("bütün testleri") ||
                lower.Contains("hepsini yap") || lower.Contains("hepsini tamamla") ||
@@ -863,8 +894,9 @@ public sealed class AgentOrchestrator : IDisposable
             or "止めて" or "止まって" or "キャンセル" or "ストップ" or "やめて")
             return (true, null);
 
-        // Urgent repeated / emphatic multi-phrase stop ("Dur dur.", "Neyse dur bekle.", "Tamam, yeterli diyorum.", "çok kötü oynuyorsun bana sal") -> instant <1ms $0 stop!
-        if (Regex.IsMatch(normStop, @"^(?:(?:tamam|tam|hayır|hayir|neyse|lütfen|kanka|abi|hadi|kendine|artık|diyorum|yapmana|gerek|yok|bunu)\s+){0,5}(?:dur|durdur|bekle|bırak|yeter|yeterli|iptal|vazgeç(?:tim)?|stop|stopp|cancel|abort)(?:\s+(?:dur|durdur|bekle|bırak|yeter|yeterli|artık|lütfen|kanka|diyorum|yapmana|gerek|yok|kendine|tamam|neyse|stop|stopp|cancel)){0,12}$"))
+        // Urgent repeated / emphatic multi-phrase stop ("Dur dur.", "Neyse dur bekle.", "Tam vazgeçtim, durur musun?", "Ya niye durdun ki? Neyse dur ya.", "Never mind, stop please.") -> instant <1ms $0 stop!
+        if (Regex.IsMatch(normStop, @"^(?:(?:tamam|tam|hayır|hayir|neyse|lütfen|kanka|abi|ya|hadi|kendine|artık|diyorum|yapmana|gerek|yok|bunu|never\s*mind|forget\s+it|ok|okay|hey|please)\s+){0,5}(?:dur(?:ur\s*musun|abilir\s*misin|ya)?|durdur(?:ur\s*musun)?|bekle|bırak|yeter|yeterli|iptal|vazgeç(?:tim)?|stop|stopp|cancel|abort)(?:\s+(?:dur(?:ur\s*musun|abilir\s*misin)?|durdur(?:ur\s*musun)?|bekle|bırak|yeter|yeterli|artık|lütfen|kanka|ya|diyorum|yapmana|gerek|yok|kendine|tamam|neyse|stop|stopp|cancel|please|now|it)){0,12}$") ||
+            Regex.IsMatch(normStop, @"(?:^|\s)(?:neyse\s+dur(?:\s+ya)?|tam\s+vazgeçtim\s+dur(?:ur\s*musun)?|vazgeçtim\s+dur(?:ur\s*musun)?)$"))
             return (true, null);
 
         // Natural Turkish & English control-handover stop ("çok kötü oynuyorsun bana sal", "sal bana", "bırak ben oynayayım", "kontrolü bana ver", "let me play") -> instant <1ms $0 stop!
@@ -893,6 +925,9 @@ public sealed class AgentOrchestrator : IDisposable
         var history = new TaskHistoryEntry { UserCommand = userCommand, Origin = origin };
         if (origin == InputOrigin.SystemAudioContext || string.IsNullOrWhiteSpace(userCommand) || _lifetime.IsCancellationRequested)
             return history;
+
+        string turnLang = ResolveTurnLanguage(userCommand);
+        string TL(string key) => L(key, turnLang);
 
         TaskHistoryEntry Finish(string model, string message, bool success = false)
         {
@@ -931,7 +966,7 @@ public sealed class AgentOrchestrator : IDisposable
                     UiAutomationEngine.TryFocus(_screen.LastExternalWindowHandle);
                 activeActionReq.Decision.TrySetResult(true);
                 LogDiag($"[ActionConfirm] Approved via {origin} ('{userCommand}') for '{activeActionReq.ActionCategory}'.");
-                return Finish("action-confirm-approved", L("msg_action_approved"), true);
+                return Finish("action-confirm-approved", TL("msg_action_approved"), true);
             }
             if (IsSelfShutdownRejection(userCommand))
             {
@@ -942,7 +977,7 @@ public sealed class AgentOrchestrator : IDisposable
                 _memory.AddSessionTurn("user", userCommand);
                 activeActionReq.Decision.TrySetResult(false);
                 LogDiag($"[ActionConfirm] Declined via {origin} ('{userCommand}') for '{activeActionReq.ActionCategory}'.");
-                return Finish("action-confirm-declined", L("msg_action_declined"), true);
+                return Finish("action-confirm-declined", TL("msg_action_declined"), true);
             }
         }
 
@@ -987,7 +1022,7 @@ public sealed class AgentOrchestrator : IDisposable
                 activeShutdownReq.Decision.TrySetResult(true);
                 _memory.AddSessionTurn("user", userCommand);
                 LogDiag("[SelfShutdown] Confirmed by user -> shutting down CB Desktop Agent cleanly.");
-                var done = Finish("self-shutdown", L("msg_self_shutdown_done"), true);
+                var done = Finish("self-shutdown", TL("msg_self_shutdown_done"), true);
                 TriggerSelfShutdownWithBriefDelay();
                 return done;
             }
@@ -1001,7 +1036,7 @@ public sealed class AgentOrchestrator : IDisposable
                 activeShutdownReq.Decision.TrySetResult(false);
                 _memory.AddSessionTurn("user", userCommand);
                 LogDiag("[SelfShutdown] Cancelled by user.");
-                return Finish("self-shutdown-cancelled", L("msg_self_shutdown_cancel"), true);
+                return Finish("self-shutdown-cancelled", TL("msg_self_shutdown_cancel"), true);
             }
             // User issued a different command instead of confirming -> auto-cancel pending shutdown and proceed normally!
             lock (_diagLock)
@@ -1019,8 +1054,8 @@ public sealed class AgentOrchestrator : IDisposable
             var req = new ConfirmationRequest
             {
                 ActionCategory = "self_shutdown",
-                Title = L("msg_self_shutdown_title"),
-                Description = L("msg_self_shutdown_desc")
+                Title = TL("msg_self_shutdown_title"),
+                Description = TL("msg_self_shutdown_desc")
             };
             lock (_diagLock)
             {
@@ -1069,7 +1104,7 @@ public sealed class AgentOrchestrator : IDisposable
 
             LogDiag("[SelfShutdown] Requested -> awaiting explicit user confirmation.");
             ConfirmationRequested?.Invoke(req);
-            return Finish("self-shutdown-confirm", L("msg_self_shutdown_ask"), true);
+            return Finish("self-shutdown-confirm", TL("msg_self_shutdown_ask"), true);
         }
 
         // Two-step confirmed Windows PC Shutdown / Restart state machine (never tries blind Win+R / Win+X / Ctrl+Alt+Del!)
@@ -1115,9 +1150,9 @@ public sealed class AgentOrchestrator : IDisposable
                 activePowerReq.Decision.TrySetResult(true);
                 _memory.AddSessionTurn("user", userCommand);
                 bool ok = ExecuteConfirmedPcPower(activePowerKind);
-                string doneMsg = activePowerKind == "restart" ? L("msg_pc_power_done_restart") : L("msg_pc_power_done_shutdown");
+                string doneMsg = activePowerKind == "restart" ? TL("msg_pc_power_done_restart") : TL("msg_pc_power_done_shutdown");
                 LogDiag($"[PcPower] Confirmed ({activePowerKind}) -> ok={ok}.");
-                return Finish("pc-power-confirmed", ok ? doneMsg : L("msg_net_generic"), ok);
+                return Finish("pc-power-confirmed", ok ? doneMsg : TL("msg_net_generic"), ok);
             }
             if (IsSelfShutdownRejection(userCommand))
             {
@@ -1129,7 +1164,7 @@ public sealed class AgentOrchestrator : IDisposable
                 activePowerReq.Decision.TrySetResult(false);
                 _memory.AddSessionTurn("user", userCommand);
                 LogDiag("[PcPower] Cancelled by user.");
-                return Finish("pc-power-cancelled", L("msg_pc_power_cancel"), true);
+                return Finish("pc-power-cancelled", TL("msg_pc_power_cancel"), true);
             }
             lock (_diagLock)
             {
@@ -1148,8 +1183,8 @@ public sealed class AgentOrchestrator : IDisposable
             var req = new ConfirmationRequest
             {
                 ActionCategory = isRestart ? "pc_restart" : "pc_shutdown",
-                Title = isRestart ? L("msg_pc_restart_title") : L("msg_pc_shutdown_title"),
-                Description = isRestart ? L("msg_pc_restart_desc") : L("msg_pc_shutdown_desc")
+                Title = isRestart ? TL("msg_pc_restart_title") : TL("msg_pc_shutdown_title"),
+                Description = isRestart ? TL("msg_pc_restart_desc") : TL("msg_pc_shutdown_desc")
             };
             lock (_diagLock)
             {
@@ -1202,7 +1237,7 @@ public sealed class AgentOrchestrator : IDisposable
             LogDiag($"[PcPower] Requested ({powerKind}) -> awaiting explicit user confirmation.");
             ConfirmationRequested?.Invoke(req);
             return Finish("pc-power-confirm",
-                isRestart ? L("msg_pc_restart_ask") : L("msg_pc_shutdown_ask"),
+                isRestart ? TL("msg_pc_restart_ask") : TL("msg_pc_shutdown_ask"),
                 true);
         }
 
@@ -1240,14 +1275,15 @@ public sealed class AgentOrchestrator : IDisposable
         if (stop)
         {
             StopCurrentTaskGracefully(quiet: true);
-            if (next == null) return Finish("local-stop-override", L("msg_task_stopped"), true);
+            if (next == null) return Finish("local-stop-override", TL("msg_task_stopped"), true);
             userCommand = history.UserCommand = next;
+            turnLang = ResolveTurnLanguage(userCommand);
         }
         if (Regex.IsMatch(userCommand, @"(?i)^(?:hayır[,.! ]*|bekle[.! ]*|bunu bırak[.! ]*)+$"))
         {
             StopCurrentTaskGracefully(quiet: true);
             _memory.AddSessionTurn("user", userCommand);
-            return Finish("local-stop-override", L("msg_stopped_short"), true);
+            return Finish("local-stop-override", TL("msg_stopped_short"), true);
         }
         if (ActionSafetyPolicy.IsExplicitNegationCommand(userCommand))
         {
@@ -1272,13 +1308,13 @@ public sealed class AgentOrchestrator : IDisposable
                     }
                 }
                 _memory.AddSessionTurn("user", userCommand);
-                return Finish("live-steering", FormatSteeringAck(userCommand, _settings.UiLanguage), true);
+                return Finish("live-steering", FormatSteeringAck(userCommand, turnLang), true);
             }
             else
             {
                 StopCurrentTaskGracefully(quiet: true);
                 _memory.AddSessionTurn("user", userCommand);
-                return Finish("negation-guard", L("msg_negation_stopped"), true);
+                return Finish("negation-guard", TL("msg_negation_stopped"), true);
             }
         }
 
@@ -1323,7 +1359,7 @@ public sealed class AgentOrchestrator : IDisposable
                     _memory.AddSessionTurn("user", userCommand);
                     ReleaseDispatch();
                     StopCurrentTaskGracefully(quiet: true);
-                    string ackMsg = L("msg_frustration_stop");
+                    string ackMsg = TL("msg_frustration_stop");
                     _memory.AddSessionTurn("assistant", ackMsg);
                     return Finish("frustration-stop", ackMsg, true);
                 }
@@ -1333,7 +1369,7 @@ public sealed class AgentOrchestrator : IDisposable
                     history.RoutingPath = RoutingPath.PathB_ChatOrScreenQa;
                     ReleaseDispatch();
                     return await ExecuteChatOrScreenQaAsync(userCommand, _settings.ScreenTrackingEnabled ? _screen.LatestSnapshot : null,
-                        history, sw).ConfigureAwait(false);
+                        history, sw, turnLang).ConfigureAwait(false);
                 }
                 bool queued = false;
                 lock (_diagLock)
@@ -1375,11 +1411,14 @@ public sealed class AgentOrchestrator : IDisposable
                 {
                     _memory.AddSessionTurn("user", userCommand);
                     LogDiag($"[Steering] Queued {history.TaskId}.");
-                    return Finish("live-steering", FormatSteeringAck(userCommand, _settings.UiLanguage), true);
+                    string steerReply = AdaptiveModelRouter.IsMidTaskPassiveWaitNudge(userCommand)
+                        ? TL("msg_resuming_now")
+                        : FormatSteeringAck(userCommand, turnLang);
+                    return Finish("live-steering", steerReply, true);
                 }
             }
             CheckCurrent();
-            var fast = _localFast.TryMatch(userCommand);
+            var fast = _localFast.TryMatch(userCommand, turnLang);
             var snap = _settings.ScreenTrackingEnabled ? _screen.LatestSnapshot : null;
             var route = await _router.RouteAsync(userCommand, origin, snap, 0, history.TaskId, routing.Token).ConfigureAwait(false);
             CheckCurrent();
@@ -1399,9 +1438,9 @@ public sealed class AgentOrchestrator : IDisposable
                 ReleaseDispatch();
                 if (_settings.ScreenTrackingEnabled && (snap == null || DateTimeOffset.UtcNow - snap.CapturedAt > TimeSpan.FromSeconds(1)))
                     snap = await _screen.CaptureNowAsync(false, _lifetime.Token).ConfigureAwait(false);
-                return await ExecuteChatOrScreenQaAsync(userCommand, snap, history, sw).ConfigureAwait(false);
+                return await ExecuteChatOrScreenQaAsync(userCommand, snap, history, sw, turnLang).ConfigureAwait(false);
             }
-            if (!_settings.ComputerControlEnabled) return Finish("blocked", L("msg_control_disabled"));
+            if (!_settings.ComputerControlEnabled) return Finish("blocked", TL("msg_control_disabled"));
             await _desktopActionGate.WaitAsync(routing.Token).ConfigureAwait(false);
             desktopHeld = true;
             lock (_diagLock)
@@ -1444,7 +1483,7 @@ public sealed class AgentOrchestrator : IDisposable
                 if ((archive && !Regex.IsMatch(active.ProcessName + " " + active.Title, @"(?i)winrar|7zfm|\.zip|\.rar|\.7z")) ||
                     (Regex.IsMatch(userCommand, "(?i)klasör") && !active.ProcessName.Equals("explorer", StringComparison.OrdinalIgnoreCase)))
                 {
-                    history.StatusSummary = "Hedef pencere etkin değil. Hangi pencereyi kapatayım?";
+                    history.StatusSummary = TL("msg_target_not_active");
                     AssistantStreamUpdated?.Invoke(history.StatusSummary, true);
                     return history;
                 }
@@ -1454,7 +1493,7 @@ public sealed class AgentOrchestrator : IDisposable
                 SetState(AgentVisualState.Acting);
                 history.ModelUsed = "local-fast-path";
                 history.FirstResponseMs = sw.ElapsedMilliseconds;
-                StepProgressUpdated?.Invoke(FormatLiveStepLabel(fast.Actions, _settings.UiLanguage, userCommand), false, false);
+                StepProgressUpdated?.Invoke(FormatLiveStepLabel(fast.Actions, turnLang, userCommand), false, false);
                 AssistantStreamUpdated?.Invoke(fast.Description, true);
                 var local = fast.Actions[0];
                 if (local.Type is "scroll" or "continuous_scroll")
@@ -1468,7 +1507,7 @@ public sealed class AgentOrchestrator : IDisposable
                 while (!ct.IsCancellationRequested && remainingLocal.Count > 0)
                 {
                     results = await _computerUse.ExecuteBatchAsync(remainingLocal, snap, RequestUserConfirmationAsync,
-                        null, ct, userCommand).ConfigureAwait(false);
+                        null, ct, userCommand, responseLanguage: turnLang).ConfigureAwait(false);
                     ct.ThrowIfCancellationRequested();
                     history.StepsExecuted.AddRange(results.Select(r => $"{r.LayerUsed}: {r.Message}"));
 
@@ -1492,7 +1531,7 @@ public sealed class AgentOrchestrator : IDisposable
                     if (!resumed)
                     {
                         history.Succeeded = false;
-                        history.StatusSummary = "Kullanıcı kontrolü devraldı; görev duraklatıldı.";
+                        history.StatusSummary = TL("msg_takeover_paused");
                         AssistantStreamUpdated?.Invoke(history.StatusSummary, true);
                         return history;
                     }
@@ -1506,7 +1545,7 @@ public sealed class AgentOrchestrator : IDisposable
                 }
                 history.Succeeded = results.Count > 0 && results.All(r => r.Success);
                 history.StatusSummary = history.Succeeded
-                    ? fast.Description
+                    ? (local.Type is "volume_up" or "volume_down" or "volume_mute" or "set_volume" or "media_state" ? results[0].Message : fast.Description)
                     : string.Join(" ", results.Select(r => r.Message));
                 if (history.Succeeded && local.Type == "open_app" && _settings.ScreenTrackingEnabled)
                 {
@@ -1515,7 +1554,7 @@ public sealed class AgentOrchestrator : IDisposable
                 }
                 bool transientFocusAborted = !history.Succeeded && results.Any(r => r.AbortedByScreenChange);
                 if (history.Succeeded || results.Any(r => r.Blocked || r.AbortedByUserTakeover || r.RequiresConfirmation) ||
-                    (!transientFocusAborted && local.Type is not ("open_app" or "media_state" or "close_window")) || !_settings.ScreenTrackingEnabled)
+                    (!transientFocusAborted && local.Type is not ("open_app" or "media_state" or "close_window" or "volume_up" or "volume_down" or "volume_mute" or "set_volume")) || !_settings.ScreenTrackingEnabled)
                 {
                     AssistantStreamUpdated?.Invoke(history.StatusSummary, true);
                     return history;
@@ -1524,26 +1563,26 @@ public sealed class AgentOrchestrator : IDisposable
             }
             if (!_settings.ScreenTrackingEnabled)
             {
-                history.StatusSummary = L("msg_screen_disabled");
+                history.StatusSummary = TL("msg_screen_disabled");
                 AssistantStreamUpdated?.Invoke(history.StatusSummary, true);
                 return history;
             }
             snap = await _screen.CaptureNowAsync(false, ct).ConfigureAwait(false);
             await AddSystemAudioContextAsync(userCommand, ct).ConfigureAwait(false);
-            await ExecuteAgenticDesktopLoopAsync(userCommand, route, snap, history, sw, ct).ConfigureAwait(false);
+            await ExecuteAgenticDesktopLoopAsync(userCommand, route, snap, history, sw, ct, responseLanguage: turnLang).ConfigureAwait(false);
             return history;
         }
         catch (OperationCanceledException)
         {
             history.Succeeded = false;
             if (string.IsNullOrWhiteSpace(history.StatusSummary))
-                history.StatusSummary = "Görev iptal edildi veya değiştirildi.";
+                history.StatusSummary = TL("msg_task_cancelled");
             return history;
         }
         catch (Exception ex)
         {
             LogDiag($"[Task {history.TaskId}] {ex.Message}");
-            history.StatusSummary = ResponsesClient.FormatFriendlyNetworkError(ex.Message, _settings.UiLanguage);
+            history.StatusSummary = ResponsesClient.FormatFriendlyNetworkError(ex.Message, turnLang);
             AssistantStreamUpdated?.Invoke(history.StatusSummary, true);
             return history;
         }
@@ -1634,12 +1673,14 @@ public sealed class AgentOrchestrator : IDisposable
         string userCommand,
         ScreenSnapshot? screenSnap,
         TaskHistoryEntry history,
-        Stopwatch taskSw)
+        Stopwatch taskSw,
+        string? responseLanguage = null)
     {
+        var turnLang = string.IsNullOrWhiteSpace(responseLanguage) ? ResolveTurnLanguage(userCommand) : responseLanguage;
         if (!_isDesktopTaskActive) SetState(AgentVisualState.Thinking);
         var chatId = Interlocked.Increment(ref _chatId);
         bool parallel = _isDesktopTaskActive;
-        if (!_settings.ScreenTrackingEnabled || Regex.IsMatch(userCommand, @"(?i)^(merhaba|selam|alo|hi|hello|beni duyuyor musun|nasılsın|ne haber)[.!? ]*$"))
+        if (!_settings.ScreenTrackingEnabled || Regex.IsMatch(userCommand, @"(?i)^(merhaba|selam|alo|hi|hello|hallo|bonjour|hola|ciao|olá|привет|բարև|مرحبا|你好|こんにちは|beni duyuyor musun|nasılsın|ne haber)[.!? ]*$"))
             screenSnap = null;
         await AddSystemAudioContextAsync(userCommand, _lifetime.Token).ConfigureAwait(false);
         void Emit(string text, bool reset)
@@ -1654,11 +1695,11 @@ public sealed class AgentOrchestrator : IDisposable
         var modelId = _settings.DefaultComputerUseModelId;
         history.ModelUsed = modelId;
 
-        var prompt = BuildUserTurnPrompt(userCommand, screenSnap, memorySnippet, includeUiaTree: false, stepIndex: 0, priorSteps: null);
+        var prompt = BuildUserTurnPrompt(userCommand, screenSnap, memorySnippet, includeUiaTree: false, stepIndex: 0, priorSteps: null, responseLanguage: turnLang);
         bool firstChunk = true;
         var res = await _responses.RunTurnAsync(
             modelId,
-            BuildStaticSystemInstructions(isComputerUse: false),
+            BuildStaticSystemInstructions(isComputerUse: false, responseLanguage: turnLang),
             prompt,
             screenSnap,
             includeComputerTools: false,
@@ -1703,11 +1744,16 @@ public sealed class AgentOrchestrator : IDisposable
         TaskHistoryEntry history,
         Stopwatch taskSw,
         CancellationToken ct,
-        bool isLikelyPureChat = false)
+        bool isLikelyPureChat = false,
+        string? responseLanguage = null)
     {
+        string turnLang = string.IsNullOrWhiteSpace(responseLanguage) ? ResolveTurnLanguage(userCommand) : responseLanguage;
+        string TL(string key) => L(key, turnLang);
+        string TLF(string key, params object[] args) => LF(key, turnLang, args);
+
         SetState(AgentVisualState.Thinking);
         StepProgressUpdated?.Invoke(string.Empty, false, true);
-        AssistantStreamUpdated?.Invoke(isLikelyPureChat ? string.Empty : L("msg_inspecting_screen"), true);
+        AssistantStreamUpdated?.Invoke(isLikelyPureChat ? string.Empty : TL("msg_inspecting_screen"), true);
 
         string activeModel = initialRoute.PrimaryModel == ModelTier.TerraMedium
             ? _settings.AdvancedComputerUseModelId
@@ -1811,7 +1857,7 @@ public sealed class AgentOrchestrator : IDisposable
 
         void RecordInterruptedSummary(string baseReason, bool emitToUi)
         {
-            var summary = BuildInterruptedProgressSummary(baseReason, lastStepReached, taskNotes, visitedContexts);
+            var summary = BuildInterruptedProgressSummary(baseReason, lastStepReached, taskNotes, visitedContexts, turnLang);
             history.StatusSummary = summary;
             if (!recordedSessionSummary)
             {
@@ -1839,7 +1885,7 @@ public sealed class AgentOrchestrator : IDisposable
         if (continuousLoop)
             LogDiag($"[Reactive Loop] Continuous reactive mode active (unlimited while progressing, turbo={turboMode}; say 'dur' anytime to stop).");
         if (turboMode)
-            AssistantStreamUpdated?.Invoke("⚡ Hızlı Mod aktif...", true);
+            AssistantStreamUpdated?.Invoke(TL("msg_turbo_active"), true);
 
         try
         {
@@ -1850,7 +1896,7 @@ public sealed class AgentOrchestrator : IDisposable
             stepsSinceCompaction++;
             if (!_settings.ScreenTrackingEnabled || !_settings.ComputerControlEnabled)
             {
-                history.StatusSummary = "Kontrol veya ekran takibi kapalı.";
+                history.StatusSummary = TL("msg_control_or_screen_off");
                 return;
             }
             if (!continuousLoop && (stepsWithoutRealProgress >= StagnationCheckpointSteps || step > NonContinuousMaxStepCeiling))
@@ -1931,7 +1977,7 @@ public sealed class AgentOrchestrator : IDisposable
             hasFreshSnapFromVerify = false;
             if (currentSnap == null)
             {
-                history.StatusSummary = "Ekran kullanılamıyor. İşlem yapılmadı.";
+                history.StatusSummary = TL("msg_screen_unavailable");
                 AssistantStreamUpdated?.Invoke(history.StatusSummary, true);
                 return;
             }
@@ -1983,7 +2029,7 @@ public sealed class AgentOrchestrator : IDisposable
                         {
                             turboMode = true;
                             LogDiag($"[Turbo Mode] Activated via live steering at step {step}: fast pacing + local reflex priority!");
-                            AssistantStreamUpdated?.Invoke("⚡ Hızlı Mod aktif — tempo artırıldı!", true);
+                            AssistantStreamUpdated?.Invoke(TL("msg_turbo_boosted"), true);
                         }
                         if (IsContinuousLoopRequested(liveSteering) && !continuousLoop)
                         {
@@ -2028,7 +2074,8 @@ public sealed class AgentOrchestrator : IDisposable
                 isChainedTurn: isChainedTurn, taskNotes: taskNotes,
                 lastSentUiaTree: ref lastSentUiaTree, lastSentOpenWindows: ref lastSentOpenWindows,
                 precomputedOpenWindows: precomputedOpenWindows,
-                activeDirectives: activeDirectives, gamePlaybook: activeGamePlaybook);
+                activeDirectives: activeDirectives, gamePlaybook: activeGamePlaybook,
+                responseLanguage: turnLang);
             obstacleNote = null;
             // ALWAYS reset overlay text cleanly on each new step so old step status lines NEVER stack and bloat the box!
             bool resetNext = true;
@@ -2119,7 +2166,7 @@ public sealed class AgentOrchestrator : IDisposable
                 {
                     turn = await _responses.RunTurnAsync(
                         activeModel,
-                        BuildStaticSystemInstructions(isComputerUse: true),
+                        BuildStaticSystemInstructions(isComputerUse: true, responseLanguage: turnLang),
                         turnPrompt,
                         screenshotForTurn,
                         includeComputerTools: true,
@@ -2338,7 +2385,7 @@ public sealed class AgentOrchestrator : IDisposable
                     }
                 }
 
-                StepProgressUpdated?.Invoke(_settings.UiLanguage == "tr" ? "Anlık ekran olayları kaydediliyor" : "Capturing fleeting visual events", step > 1, false);
+                StepProgressUpdated?.Invoke(TL("step_temporal"), step > 1, false);
                 var temporal = await _screen.CaptureTemporalEventsAsync(roiRect, currentSnap, treq.DurationMs, treq.MaxFrames, preTrigger, ct).ConfigureAwait(false);
                 if (temporal != null)
                 {
@@ -2357,8 +2404,11 @@ public sealed class AgentOrchestrator : IDisposable
                         hasFreshSnapFromVerify = true; // Keep currentSnap as full-screen coordinate frame so click=(x,y) from storyboard maps 1:1!
                         string ledger = temporal.Events.Count == 0
                             ? $"TEMPORAL_STORYBOARD: No transient visual flash/change occurred inside ROI during {temporal.DurationMs}ms ({temporal.SampledFrames} frames). Do NOT guess or hallucinate unseen flashes."
-                            : $"TEMPORAL_STORYBOARD ({temporal.Events.Count} chronological event(s) in {temporal.DurationMs}ms, {temporal.SampledFrames} local frames — ALL click=(x,y) coords are ALREADY in full screenshot 1:1 space ({currentSnap.Width}x{currentSnap.Height}); click them directly in chronological order!): " +
-                              string.Join(" | ", temporal.Events.Select(e => $"#{e.Index} @{e.ElapsedMs}ms click=({e.ImageCenterX},{e.ImageCenterY}) box={e.BoxWidth}x{e.BoxHeight} diff={e.DiffRatio:P1}"));
+                            : $"TEMPORAL_STORYBOARD ({temporal.Events.Count} chronological event(s) in {temporal.DurationMs}ms, {temporal.SampledFrames} local frames — ALL click=(x,y) coords are ALREADY in full screenshot 1:1 space ({currentSnap.Width}x{currentSnap.Height}); click them directly!): " +
+                              string.Join(" | ", temporal.Events.Select(e =>
+                                  e.AllImageTargets is { Count: >= 2 }
+                                      ? $"#{e.Index} @{e.ElapsedMs}ms multi_targets=[{string.Join(", ", e.AllImageTargets.Select(pt => $"({pt.ImageX},{pt.ImageY})"))}] diff={e.DiffRatio:P1}"
+                                      : $"#{e.Index} @{e.ElapsedMs}ms click=({e.ImageCenterX},{e.ImageCenterY}) box={e.BoxWidth}x{e.BoxHeight} diff={e.DiffRatio:P1}"));
                         pendingToolOutputs = turn.ToolCallIds.Select(id => new ToolCallOutputItem(id, ledger)).ToList();
                         obstacleNote = ledger;
                         LogDiag($"[Vision] Temporal storyboard captured {temporal.Events.Count} event(s) in {temporal.DurationMs}ms ({temporal.SampledFrames} frames).");
@@ -2392,7 +2442,7 @@ public sealed class AgentOrchestrator : IDisposable
                 ResetChainForFreshContext();
                 _metrics.RecordEscalation();
                 LogDiag($"[Escalation] Switching to Terra Medium: {turn.EscalationReason}");
-                AssistantStreamUpdated?.Invoke("\n[Gelişmiş çözüm için GPT-6.1 Terra Medium devralıyor...]\n", false);
+                AssistantStreamUpdated?.Invoke("\n" + TL("msg_terra_takeover") + "\n", false);
                 continue;
             }
 
@@ -2402,12 +2452,14 @@ public sealed class AgentOrchestrator : IDisposable
                 if (turn.MemorySaves.Count > 0 && Regex.IsMatch(userCommand, @"(?i)hatırla|hafıza|aklında|unutma|remember|memorize"))
                 {
                     history.Succeeded = true;
-                    history.StatusSummary = "Hafızaya kaydedildi.";
+                    history.StatusSummary = TL("msg_memory_saved");
                     AssistantStreamUpdated?.Invoke(history.StatusSummary, true);
                     return;
                 }
-                // A turn without actions is not proof of completion.
-                bool shouldAutoContinue = ShouldAutoContinueUnfinishedNarration(
+                // A turn without actions is not proof of completion — EXCEPT never force-nudge pure conversational critiques!
+                bool isCritiqueOrFeedback = AdaptiveModelRouter.IsConversationalCommentary(originalGoal) ||
+                    Regex.IsMatch(originalGoal, @"(?i)\b(yavaşsın|hatasın|kötüydü|genel\s+olarak\s+(?:da\s+)?böyle|tepe\s+taklak|too\s+slow|so\s+slow|bad\s+job)\b");
+                bool shouldAutoContinue = !isCritiqueOrFeedback && ShouldAutoContinueUnfinishedNarration(
                     turn.AssistantText,
                     turn.TaskCompleted,
                     history.StepsExecuted.Count,
@@ -2471,10 +2523,10 @@ public sealed class AgentOrchestrator : IDisposable
                     !shouldAutoContinue && !IsFailureOrBlockerSummaryText(turn.AssistantText);
                 history.Succeeded = (turn.TaskCompleted || answeredPureQuestion || cleanDirectChatReply || verifiedStepsDirectReply) && !unverifiedZeroProgress;
                 history.StatusSummary = history.Succeeded
-                    ? (turn.CompletionSummary ?? (turn.AssistantText.Length > 0 ? turn.AssistantText : "Görev tamamlandı."))
+                    ? (turn.CompletionSummary ?? (turn.AssistantText.Length > 0 ? turn.AssistantText : TL("msg_task_done")))
                     : (turn.TaskCompleted && !string.IsNullOrWhiteSpace(turn.CompletionSummary)
-                        ? $"İşlem tam doğrulanamadı: {turn.CompletionSummary}"
-                        : (turn.AssistantText.Length > 0 ? turn.AssistantText : "Sonuç doğrulanamadı."));
+                        ? TLF("msg_result_partial", turn.CompletionSummary)
+                        : (turn.AssistantText.Length > 0 ? turn.AssistantText : TL("msg_result_unverified")));
                 AssistantStreamUpdated?.Invoke(history.StatusSummary, true);
                 recordedSessionSummary = true;
                 // Preserve rich verified findings in session.json so follow-up questions NEVER lose task context!
@@ -2523,7 +2575,7 @@ public sealed class AgentOrchestrator : IDisposable
             {
                 if (repeatedSignatureCount > 2)
                 {
-                    history.StatusSummary = "Aynı sonuçsuz işlem durduruldu.";
+                    history.StatusSummary = TL("msg_repeat_stopped");
                     AssistantStreamUpdated?.Invoke(history.StatusSummary, true);
                     return;
                 }
@@ -2541,7 +2593,7 @@ public sealed class AgentOrchestrator : IDisposable
                 LogDiag($"[Anti-Double-Toggle] Step {step}: blocked blind repeat click on previously clicked coordinate.");
                 if (repeatedSignatureCount > 2)
                 {
-                    history.StatusSummary = "Aynı düğmeye tekrar tekrar basma engellendi; mevcut durumu kontrol edip yeni talimatını bekliyorum.";
+                    history.StatusSummary = TL("msg_double_toggle_blocked");
                     AssistantStreamUpdated?.Invoke(history.StatusSummary, true);
                     return;
                 }
@@ -2557,7 +2609,7 @@ public sealed class AgentOrchestrator : IDisposable
                 if (pingPongWarnings >= 2)
                 {
                     history.Succeeded = false;
-                    RecordInterruptedSummary("Aynı adımlar arasında döngü algılandığı için işlem durduruldu.", emitToUi: true);
+                    RecordInterruptedSummary(TL("msg_pingpong_stopped"), emitToUi: true);
                     return;
                 }
                 recentCoreSignatures.Clear();
@@ -2570,12 +2622,12 @@ public sealed class AgentOrchestrator : IDisposable
             if (continuousLoop && turn.PlannedActions.Any(a => a.Type != "wait_for_screen_change") &&
                 repeatedSignatureCount >= 3 && consecutiveNoEffect >= 3)
             {
-                history.StatusSummary = "Oyun veya uygulama ekranı ardışık denemelerde değişmedi; yeni talimat bekleniyor.";
+                history.StatusSummary = TL("msg_screen_unchanged_game");
                 AssistantStreamUpdated?.Invoke(history.StatusSummary, true);
                 return;
             }
             SetState(AgentVisualState.Acting);
-            var liveLabel = FormatLiveStepLabel(turn.PlannedActions, _settings.UiLanguage, originalGoal);
+            var liveLabel = FormatLiveStepLabel(turn.PlannedActions, turnLang, originalGoal);
             StepProgressUpdated?.Invoke(liveLabel, step > 1, false);
             if (!string.IsNullOrWhiteSpace(liveLabel))
             {
@@ -2665,7 +2717,7 @@ public sealed class AgentOrchestrator : IDisposable
                 batchResults = await _computerUse.ExecuteBatchAsync(turn.PlannedActions, currentSnap,
                     RequestUserConfirmationAsync, msg => { AssistantStreamUpdated?.Invoke(msg, true); return Task.CompletedTask; },
                     batch.Token, userTaskContext: userCommand, turboMode: turboMode || continuousLoop,
-                    approvedCategoriesForTask: approvedCategoriesForTask).ConfigureAwait(false);
+                    approvedCategoriesForTask: approvedCategoriesForTask, responseLanguage: turnLang).ConfigureAwait(false);
             }
             finally { lock (_diagLock) _batchCts = null; }
             ct.ThrowIfCancellationRequested();
@@ -2967,12 +3019,12 @@ public sealed class AgentOrchestrator : IDisposable
                     consecutiveNoEffect = 0;
                     _metrics.RecordEscalation();
                     LogDiag("[Escalation] Repeated physical obstacle (3+ failures across distinct methods); temporarily escalating to Terra Medium.");
-                    AssistantStreamUpdated?.Invoke("\n[Zor engel algılandı — aşmak için GPT-6.1 Terra Medium geçici olarak devralıyor...]\n", false);
+                    AssistantStreamUpdated?.Invoke("\n" + TL("msg_terra_takeover") + "\n", false);
                 }
                 else if (consecutiveFailures >= 6)
                 {
                     history.Succeeded = false;
-                    history.StatusSummary = $"Görev {step} adımda engeli aşamadı. Son durum: {batchResults.Last().Message}";
+                    history.StatusSummary = TLF("msg_obstacle_failed", step, batchResults.Last().Message);
                     AssistantStreamUpdated?.Invoke("\n" + history.StatusSummary, false);
                     return;
                 }
@@ -3009,7 +3061,7 @@ public sealed class AgentOrchestrator : IDisposable
             {
                 string fallbackReason = !string.IsNullOrWhiteSpace(history.StatusSummary)
                     ? history.StatusSummary
-                    : (ct.IsCancellationRequested ? "Görev kullanıcı tarafından durduruldu." : "Görev ara durumda sonlandı.");
+                    : (ct.IsCancellationRequested ? TL("msg_task_user_stopped") : TL("msg_task_paused"));
                 RecordInterruptedSummary(fallbackReason, emitToUi: false);
             }
         }
@@ -3040,14 +3092,14 @@ public sealed class AgentOrchestrator : IDisposable
             {
                 var query = args?["query"]?.GetValue<string>() ?? "all";
                 string summary = string.Equals(query, "all", StringComparison.OrdinalIgnoreCase) || string.IsNullOrWhiteSpace(query)
-                    ? _memory.FormatAllMemoriesSummary(12)
+                    ? _memory.FormatAllMemoriesSummary(12, ActiveLanguageFallback)
                     : _memory.BuildCompactContextSnippet(query, 1000);
                 AssistantStreamUpdated?.Invoke(summary, true);
                 await _realtime.SendFunctionCallOutputAsync(inv.CallId, summary, requestFollowupText: true).ConfigureAwait(false);
             }
             else if (inv.FunctionName == "save_memory")
             {
-                var topic = args?["topic"]?.GetValue<string>() ?? "Kullanıcı Notu";
+                var topic = args?["topic"]?.GetValue<string>() ?? "Note";
                 var content = args?["content"]?.GetValue<string>() ?? "";
                 var kw = args?["keywords"]?.GetValue<string>() ?? topic;
                 if (!string.IsNullOrWhiteSpace(content))
@@ -3062,7 +3114,7 @@ public sealed class AgentOrchestrator : IDisposable
                         Importance = 5
                     });
                     LogDiag($"[Memory Saved] {topic}: {content}");
-                    AssistantStreamUpdated?.Invoke($"Hafızaya kaydedildi: {topic} — {content}", true);
+                    AssistantStreamUpdated?.Invoke(LF("msg_memory_saved_detail", ActiveLanguageFallback, topic, content), true);
                 }
                 await _realtime.SendFunctionCallOutputAsync(inv.CallId, $"Saved to persistent memory: {topic}", requestFollowupText: false).ConfigureAwait(false);
             }
@@ -3209,11 +3261,14 @@ public sealed class AgentOrchestrator : IDisposable
             """;
     }
 
-    private string BuildStaticSystemInstructions(bool isComputerUse)
+    private string BuildStaticSystemInstructions(bool isComputerUse, string? responseLanguage = null)
     {
-        string langRule = _settings.AiCommandLanguage == "auto"
-            ? "Match the user's language naturally."
-            : $"Communicate with the user in language code '{_settings.AiCommandLanguage}'.";
+        var effectiveLang = !string.IsNullOrWhiteSpace(responseLanguage)
+            ? LocalizationService.NormalizeLanguageCode(responseLanguage)
+            : (_settings.AiCommandLanguage == "auto" ? null : LocalizationService.NormalizeLanguageCode(_settings.AiCommandLanguage));
+        string langRule = effectiveLang != null
+            ? $"STRICT RESPONSE LANGUAGE: Always write ALL assistant text, live action descriptions, progress_note, and mark_task_complete summary in {LocalizationService.GetLanguageDisplayName(effectiveLang)} ('{effectiveLang}'), regardless of previous conversation turns!"
+            : "Match the user's current utterance language strictly across assistant text, live action descriptions, progress_note, and summary.";
 
         if (!isComputerUse)
         {
@@ -3242,7 +3297,7 @@ public sealed class AgentOrchestrator : IDisposable
         DRAFT & CONTEXT CONTINUITY RULE: When LAST_ASSISTANT_DRAFT is provided below and the user says 'oraya yaz / bunu yaz / evet / aynen yaz / yapıştır', ALWAYS use that EXACT drafted text directly—NEVER claim you forgot or ask the user to repeat it! And if user said 'gönderme', ONLY paste/type into the box and NEVER press Enter or Send!
         FIRST-TRY SURGICAL CLICK PRECISION RULE: UIA CONTROLS listed below ALREADY have exact screenshot image coordinates click=(x,y) matching the attached image 1:1! When a target button/tab/link/menu/dropdown/email/slider appears in UIA CONTROLS, ALWAYS use its exact click=(x,y) (and include target_name) or ui_invoke on the VERY FIRST try—never guess rough coordinates and correct by trial-and-error!
         PURPOSEFUL CURSOR RULE: Do NOT move the mouse aimlessly to empty areas on your own; move directly onto the exact target button, control, link, input, or in-path obstacle close button. HOWEVER, if the user EXPLICITLY asks to move the cursor away/aside/to an empty area ('imleci çek', 'boş yere götür', 'yazıyı okuyamıyorum'), ALWAYS obey immediately on Step 1 using move(x, y)! Once a keyboard-driven game or editor is focused, keep the mouse still and use keyboard actions.
-        YOUTUBE PLAYER VOLUME & CONTENT BUTTON RULE: On YouTube, to raise/lower video volume by 1 tick ('bir tık kıs/aç'), click the video area once (or focus player) and press ArrowDown / ArrowUp (exact 5% steps) — NEVER click the Mute speaker icon! On web test/app pages, click the main page's Start/Action button — NEVER click top-right header navbar links ('Tests', 'All Tests', 'Home') by mistake!
+        YOUTUBE & APP VOLUME RULE: NEVER click the middle of a YouTube video canvas to adjust volume (clicking the video pauses/plays it!). Instead, ALWAYS use volume_down/volume_up/set_volume with target_name='youtube' (or 'chrome'/'brave'/'spotify'/app name) to adjust the app's Windows WASAPI audio session invisibly in <20ms without switching windows or pausing playback! If explicitly asked to adjust the in-player YouTube slider, hover the bottom-left speaker icon and click/drag ONLY the volume slider — NEVER the video canvas! On web test/app pages, click the main page's Start/Action button — NEVER click top-right header navbar links ('Tests', 'All Tests', 'Home') by mistake!
         Distinguish viewing, drafting and committing. Never send, post, like, extract, move, delete, overwrite, close other windows or search without that intent in the CURRENT goal. 'Çık / çıkar mısın / exit / leave' means back/close, NEVER 'Hedefe Ayıkla / Extract' unless explicitly commanded ('ayıkla / zipten çıkar / extract'). Clarify ambiguous risky targets once.
         Use execute_desktop_actions with surgical precision: click ONLY the exact target once (never spam redundant clicks). BATCH & WAIT HYGIENE RULE: Batch up to 12 smooth sequential actions visible on the SAME screen into ONE call (e.g. clicking & filling multiple visible inputs, ticking multiple checkboxes, typing + Enter, formatting) to minimize round-trips and latency! Do NOT append wait(...) after local typing, key presses, checkbox clicks, or scrolling—ONLY use wait when triggering a real network load, animation, or dialog transition!
         WINDOW SWITCHING & LOCAL FILE EFFICIENCY RULE:
@@ -3260,8 +3315,8 @@ public sealed class AgentOrchestrator : IDisposable
           * LOOP ESCAPE: If an action fails or has zero effect, NEVER repeat the same failing step — immediately pivot to an alternative in-scope tool (browser_tabs, ui_invoke, keyboard shortcut, focus_window, scroll, or request_regional_zoom).
         - DETERMINISTIC BROWSER TAB & DEEP WEB RESEARCH RULE:
           * To open a URL or run a Google web search, ALWAYS prefer navigate_url(url='https://... or search query', new_tab=true/false) instead of fragile Ctrl+L + type_text + Enter sequences!
-          * FAST DEEP READING (`fetch_web_page`): For news, prices, crypto/finance, documentation, or factual research, use fetch_web_page(url='https://...') to cleanly extract full article/table text in ~400ms (immune to cookie banners & ads!) from 2-3 primary sources (Reuters, BBC, AP, AA, CoinMarketCap, CoinGecko, official docs) alongside showing a source in the browser! If a site blocks HTTP GET or is JS-only, immediately read it in the real browser by dismissing the cookie banner and scrolling!
-          * NO SUPERFICIAL BOUNCING: NEVER rely solely on Google's AI Overview, and NEVER open a real news/info site and leave 1 second later without reading it! Read at least 2 primary sources thoroughly, record concrete verified facts/numbers/dates/sources in progress_note, and deliver the COMPLETE structured report inside mark_task_complete(summary=...)!
+          * VISIBLE BROWSER + DEEP READING (`navigate_url` + `fetch_web_page`): NEVER leave the browser stranded on `google.com/search`! On news, research, or current-events requests, open at least 1-2 primary source sites visibly in the browser via `navigate_url(url='https://...', new_tab=false)` so the user sees the real source on screen, AND use `fetch_web_page(url='https://...')` to extract full article text cleanly in ~400ms! When a homepage returns `TOP_ARTICLE_URLS`, open/fetch at least 2 actual article detail URLs — NEVER stop at superficial homepage menus or Google snippets!
+          * NO SUPERFICIAL BOUNCING: NEVER rely solely on Google's AI Overview, and NEVER skim homepage headers without reading actual article details! Read at least 2 primary sources thoroughly, record concrete verified facts/numbers/dates/sources in progress_note, and deliver the COMPLETE structured report inside mark_task_complete(summary=...)!
           * SINGLE RESEARCH TAB & TAB PRESERVATION: To protect the user's existing open tabs (YouTube, Kanal D, Docs, etc.), set new_tab=true ONCE on your first search/site, and then REUSE THAT SAME research tab with new_tab=false for follow-up searches and links — NEVER spawn 5+ duplicate Google search tabs!
           * OBSTACLE PERSISTENCE & FULL READING: On any news/article/research website, if a cookie consent banner ('Kabul et', 'Reddet', 'Accept', 'Reject', 'Kapat'), ad modal, or scroll fold hides details, ALWAYS dismiss the banner AND scroll down (or copy/read the actual article body) BEFORE concluding — NEVER stop halfway claiming 'ayrıntılar görünmüyor' when dismissing a banner or scrolling reveals the content!
           * Whenever switching tabs, listing tabs, closing specific tabs, or keeping 1+ specific tabs ("X ve Y hariç hepsini kapat"), ALWAYS use browser_tabs(mode='list'|'switch'|'close_matching'|'keep_only', tab_index=N, keep_tabs=[...], target_tabs=[...]) or middle_click on a tab! Use exact tab_index from OPEN_TABS when switching among similar titles. When switching tabs to copy text, let the new tab settle and focus page content before Ctrl+A/C so you never copy stale clipboard text from the previous tab.
@@ -3272,9 +3327,9 @@ public sealed class AgentOrchestrator : IDisposable
           * For Aim Trainer / rapid spawning targets inside a region: ALWAYS call watch_and_click_change(x, y, width, height, mode='centroid', repeat_count=30, click_first_x=..., click_first_y=...) in ONE single call (clicks Target #1 and chains all remaining targets locally at ~40-110ms at $0 cost, stopping cleanly on results)! NEVER click 30 targets one-by-one from the cloud!
           * For Click Speed / CPS / timed rapid clicking on one spot: call rapid_click(x, y, duration_ms=5200, interval_ms=18) in ONE single call (~45-50 CPS locally at $0 cost, auto-stops on results screen)!
           * For continuous / endless fast clicking ('hiç durmadan', 'dur diyene kadar seri tıkla', Cookie Clicker grinding): ALWAYS call rapid_click(x, y, continuous=true, interval_ms=18) — runs locally at ~45-50 CPS ($0 cost, ZERO cloud pauses) until the user stops or moves the mouse! NEVER waste turns on passive wait(5000)/wait(10000) during clicker games!
-          * For Reaction Time / color-flip wait: call watch_and_click_change(x, y, width, height, mode='fixed', repeat_count=1, click_first_x=..., click_first_y=...) — clicks Start and reacts on green in ~35-60ms!
-          * For Sequence Memory / multi-level flashing tiles: Level 1 -> capture_temporal_events(roi, click_first_x/y=Start). Level 2+ -> ALWAYS pass click_sequence_before_watch=[{x,y}, ...] containing Level N's answer clicks inside capture_temporal_events so Level N completes and Level N+1's flashes record IMMEDIATELY with 0ms cloud gap! (OMIT click_first_x/y otherwise — NEVER pass 0!).
-          * For typing tests, games, terminals, or web forms that block Ctrl+V paste: use type_text(mode='keystrokes').
+          * For Reaction Time / color-flip wait: ALWAYS start and watch in ONE atomic call: watch_and_click_change(x, y, width, height, mode='fixed', repeat_count=1, click_first_x=..., click_first_y=...) — NEVER split Click Start on Turn 1 and Watch on Turn 2! When the user asks for a single run ('bir kere yap', 'bu testi yap'), STOP and call mark_task_complete as soon as the first score ('XX ms') appears — NEVER click 'Click to keep going' to start a 2nd attempt unless the user explicitly asks for all 5 tries!
+          * For Sequence Memory & Visual Memory flashing tiles: Level 1 -> capture_temporal_events(roi, click_first_x/y=Start). Level 2+ -> ALWAYS pass click_sequence_before_watch=[{x,y}, ...] containing Level N's answer clicks inside capture_temporal_events so Level N completes and Level N+1's flashes record IMMEDIATELY with 0ms cloud gap! When TEMPORAL_STORYBOARD lists multi_targets=[(x1,y1), ...] for simultaneous flashes (Visual Memory), click all reported targets cleanly in one batch! (OMIT click_first_x/y otherwise — NEVER pass 0!).
+          * For typing speed tests (10FastFingers, AgileFingers, m5bilisim, Monkeytype, etc.): use type_text(mode='keystrokes') and type ONLY the words currently visible on screen (~120-240 chars, 1-2 visible lines per turn) — NEVER hallucinate unseen lines or send 500-1000+ blind chars, and NEVER call wait_for_screen_change while the countdown timer is still running! Keep reading the newly scrolled visible words and typing smoothly until the results screen appears!
           * LIVE STATUS RULE: ALWAYS set a crisp 2-5 word user-language description on the first action of EVERY turn (e.g. 'Sol bota yayılıyorum', 'e2->e4 hamlesi', 'Perk seçiliyor', 'Rapor güncelleniyor') so the live 1-line chat breadcrumb shows what you are doing right now in real time!
           * UNIVERSAL ADAPTIVE GAMEPLAY RULE (Works on ANY Steam, PC, or browser game without knowing its name!):
             1. ZERO WASTED DISCOVERY TURNS: Never spend a whole turn just looking — read visible HUD stats (HP, gold/troops/energy, score, objective, key hints) AND immediately execute your FIRST meaningful play/menu action on Turn 1!
@@ -3302,11 +3357,11 @@ public sealed class AgentOrchestrator : IDisposable
         if (desc.Length is >= 3 and <= 76 && !desc.StartsWith('{') && !desc.StartsWith('['))
             return desc;
 
-        // 2. Instant $0 localized fallback based on user language
-        bool turkish = string.Equals(uiLanguage, "tr", StringComparison.OrdinalIgnoreCase) ||
-                       (!string.IsNullOrWhiteSpace(userGoal) && Regex.IsMatch(userGoal,
-                           @"[çğıöşüÇĞİÖŞÜ]|\b(aç|kapat|yaz|oku|rapor|kaydır|tıkla|ekran|müzik|ses|durdur|dosya)\b",
-                           RegexOptions.IgnoreCase));
+        // 2. Instant $0 localized fallback across ALL 12 languages based on active turn/utterance language (NEVER leaks Turkish into English/DE/JA!)
+        string lang = !string.IsNullOrWhiteSpace(userGoal)
+            ? LocalizationService.DetectLanguageFromUtterance(userGoal, uiLanguage ?? "en")
+            : LocalizationService.NormalizeLanguageCode(uiLanguage);
+        string F(string key, params object[] args) => LocalizationService.FormatForLanguage(lang, key, args);
 
         static string Short(string? s, int max = 26)
         {
@@ -3322,46 +3377,38 @@ public sealed class AgentOrchestrator : IDisposable
 
         return primary.Type switch
         {
-            "open_app" => turkish ? $"{(pathName.Length > 0 ? pathName : "Uygulama")} açılıyor" : $"Opening {(pathName.Length > 0 ? pathName : "app")}",
-            "navigate_url" => turkish ? "Sayfa/arama açılıyor" : "Navigating in browser",
-            "fetch_web_page" => turkish ? "Kaynak sayfa metni okunuyor" : "Reading web page content",
-            "rapid_click" => turkish ? "Hızlı seri tıklama yürütülüyor" : "Running local rapid clicks",
-            "hold_keys" => turkish ? $"{(keysStr.Length > 0 ? keysStr : "Hareket")} tuşları basılı tutuluyor" : $"Holding {(keysStr.Length > 0 ? keysStr : "movement")} keys",
-            "mouse_delta" => turkish ? "Kamera yönü çevriliyor" : "Turning 3D camera",
-            "mouse_hold" => turkish ? "Fare tuşu basılı tutuluyor" : "Holding mouse button",
-            "focus_window" => turkish ? $"{(tName.Length > 0 ? tName : "Pencere")} odaklanıyor" : $"Switching to {(tName.Length > 0 ? tName : "window")}",
+            "open_app" => F("step_opening", pathName.Length > 0 ? pathName : "app"),
+            "navigate_url" => F("step_navigating"),
+            "fetch_web_page" => F("step_reading_web"),
+            "rapid_click" => F("step_rapid_click"),
+            "hold_keys" => F("step_hold_keys", keysStr.Length > 0 ? keysStr : "WASD"),
+            "mouse_delta" => F("step_mouse_delta"),
+            "mouse_hold" => F("step_mouse_hold"),
+            "focus_window" => F("step_focusing", tName.Length > 0 ? tName : "window"),
             "browser_tabs" => primary.Mode switch
             {
-                "keep_only" => turkish ? "İstenmeyen sekmeler kapatılıyor" : "Closing unwanted tabs",
-                "close_matching" => turkish ? "Seçili sekmeler kapatılıyor" : "Closing matching tabs",
-                "switch" => turkish ? $"{(tName.Length > 0 ? tName : "Sekme")} sekmesine geçiliyor" : $"Switching to {(tName.Length > 0 ? tName : "tab")}",
-                _ => turkish ? "Açık sekmeler kontrol ediliyor" : "Checking open browser tabs"
+                "keep_only" => F("step_tabs_keep"),
+                "close_matching" => F("step_tabs_close"),
+                "switch" => F("step_tabs_switch", tName.Length > 0 ? tName : "tab"),
+                _ => F("step_tabs_list")
             },
-            "list_directory" => turkish ? $"{(pathName.Length > 0 ? pathName : "Klasör")} listeleniyor" : $"Listing {(pathName.Length > 0 ? pathName : "folder")}",
-            "read_text_file" => turkish ? $"{(pathName.Length > 0 ? pathName : "Dosya")} okunuyor" : $"Reading {(pathName.Length > 0 ? pathName : "file")}",
-            "write_text_file" => turkish ? $"{(pathName.Length > 0 ? pathName : "Dosya")} güncelleniyor" : $"Updating {(pathName.Length > 0 ? pathName : "file")}",
-            "read_clipboard" => turkish ? "Pano içeriği okunuyor" : "Reading clipboard",
-            "copy_latest_download" => turkish ? "Son indirilen dosya kopyalanıyor" : "Copying latest download",
+            "list_directory" => F("step_list_dir", pathName.Length > 0 ? pathName : "folder"),
+            "read_text_file" => F("step_read_file", pathName.Length > 0 ? pathName : "file"),
+            "write_text_file" => F("step_write_file", pathName.Length > 0 ? pathName : "file"),
+            "read_clipboard" => F("step_clipboard"),
+            "copy_latest_download" => F("step_download"),
             "ui_invoke" or "click" or "double_click" or "right_click" or "middle_click" =>
-                tName.Length > 0
-                    ? (turkish ? $"'{tName}' tıklanıyor" : $"Clicking '{tName}'")
-                    : (turkish ? "Hedef öğeye tıklanıyor" : "Clicking target"),
-            "type_text" or "ui_set_value" or "paste" => turkish ? "Metin yazılıyor" : "Typing text",
-            "scroll" or "continuous_scroll" => primary.Direction == "up"
-                ? (turkish ? "Yukarı kaydırılıyor" : "Scrolling up")
-                : (turkish ? "Aşağı kaydırılıyor" : "Scrolling down"),
-            "hotkey" => keysStr.Length > 0
-                ? (turkish ? $"{keysStr} kısayolu uygulanıyor" : $"Pressing {keysStr}")
-                : (turkish ? "Klavye kısayolu uygulanıyor" : "Pressing shortcut"),
-            "media_state" => string.Equals(primary.Text, "play", StringComparison.OrdinalIgnoreCase)
-                ? (turkish ? "Medya başlatılıyor" : "Playing media")
-                : (turkish ? "Arka plan medyası duraklatılıyor" : "Pausing background media"),
-            "volume_up" or "volume_down" or "volume_mute" or "set_volume" => turkish ? "Ses düzeyi ayarlanıyor" : "Adjusting volume",
-            "maximize_window" => turkish ? "Pencere büyütülüyor" : "Maximizing window",
-            "close_window" or "close_all_windows" => turkish ? "Pencere kapatılıyor" : "Closing window",
-            "wait" or "wait_for_screen_change" => turkish ? "Ekran güncellenmesi bekleniyor" : "Waiting for screen update",
-            "watch_and_click_change" => turkish ? "Görsel değişim izlenip tıklanıyor" : "Watching & clicking visual change",
-            _ => turkish ? "İşlem yürütülüyor" : "Executing action"
+                tName.Length > 0 ? F("step_clicking_named", tName) : F("step_clicking"),
+            "type_text" or "ui_set_value" or "paste" => F("step_typing"),
+            "scroll" or "continuous_scroll" => primary.Direction == "up" ? F("step_scroll_up") : F("step_scroll_down"),
+            "hotkey" => keysStr.Length > 0 ? F("step_hotkey", keysStr) : F("step_executing"),
+            "media_state" => string.Equals(primary.Text, "play", StringComparison.OrdinalIgnoreCase) ? F("step_media_play") : F("step_media_pause"),
+            "volume_up" or "volume_down" or "volume_mute" or "set_volume" => F("step_volume"),
+            "maximize_window" => F("step_maximize"),
+            "close_window" or "close_all_windows" => F("step_close"),
+            "wait" or "wait_for_screen_change" => F("step_waiting"),
+            "watch_and_click_change" => F("step_reflex"),
+            _ => F("step_executing")
         };
     }
 
@@ -3993,26 +4040,28 @@ public sealed class AgentOrchestrator : IDisposable
         string reason,
         int stepCount,
         IReadOnlyList<string> taskNotes,
-        IReadOnlyList<string> visitedContexts)
+        IReadOnlyList<string> visitedContexts,
+        string? languageCode = null)
     {
+        var lang = LocalizationService.NormalizeLanguageCode(languageCode ?? "tr");
         var sb = new StringBuilder();
         var baseReason = (reason ?? string.Empty).Trim();
-        if (baseReason.Length == 0) baseReason = "Görev duraklatıldı.";
+        if (baseReason.Length == 0) baseReason = LocalizationService.GetForLanguage(lang, "msg_task_paused");
         sb.Append(baseReason);
         if (stepCount > 0)
-            sb.Append($" ({stepCount} adım)");
+            sb.Append($" ({LocalizationService.FormatForLanguage(lang, "msg_summary_steps", stepCount)})");
 
         if (visitedContexts is { Count: > 0 })
         {
             var shown = visitedContexts.TakeLast(8).ToList();
             string prefix = visitedContexts.Count > shown.Count ? "… → " : string.Empty;
-            sb.Append($" | Gezilen ekranlar ({visitedContexts.Count}): {prefix}{string.Join(" → ", shown)}");
+            sb.Append($" | {LocalizationService.GetForLanguage(lang, "msg_summary_screens")} ({visitedContexts.Count}): {prefix}{string.Join(" → ", shown)}");
         }
 
         if (taskNotes is { Count: > 0 })
         {
             var notes = taskNotes.TakeLast(2).Select(n => n.Length > 110 ? n[..110] + "…" : n);
-            sb.Append($" | İlerleme: {string.Join("; ", notes)}");
+            sb.Append($" | {LocalizationService.GetForLanguage(lang, "msg_summary_progress")}: {string.Join("; ", notes)}");
         }
 
         var result = sb.ToString();
@@ -4104,13 +4153,14 @@ public sealed class AgentOrchestrator : IDisposable
         List<string>? priorSteps,
         bool continuousLoopMode = false,
         string? obstacleNote = null,
-        string? liveSteering = null)
+        string? liveSteering = null,
+        string? responseLanguage = null)
     {
         string? dummyUia = null;
         string? dummyWin = null;
         return BuildUserTurnPrompt(userCommand, snap, memorySnippet, includeUiaTree, stepIndex, priorSteps,
             continuousLoopMode, obstacleNote, liveSteering, isChainedTurn: false, taskNotes: null,
-            lastSentUiaTree: ref dummyUia, lastSentOpenWindows: ref dummyWin);
+            lastSentUiaTree: ref dummyUia, lastSentOpenWindows: ref dummyWin, responseLanguage: responseLanguage);
     }
 
     private string BuildUserTurnPrompt(
@@ -4129,7 +4179,8 @@ public sealed class AgentOrchestrator : IDisposable
         ref string? lastSentOpenWindows,
         string? precomputedOpenWindows = null,
         IReadOnlyList<string>? activeDirectives = null,
-        string? gamePlaybook = null)
+        string? gamePlaybook = null,
+        string? responseLanguage = null)
     {
         var sb = new StringBuilder();
 
@@ -4137,6 +4188,8 @@ public sealed class AgentOrchestrator : IDisposable
         // (conversation history, memory, user paths, prior steps) that the server already holds—cuts per-step new tokens ~55-60%!
         if (!isChainedTurn)
         {
+            if (!string.IsNullOrWhiteSpace(responseLanguage))
+                sb.AppendLine($"TURN_LANGUAGE_LOCK: Current user language is {LocalizationService.GetLanguageDisplayName(responseLanguage)} ({responseLanguage}). Write ALL assistant text, live step 'description' labels, 'progress_note', and 'mark_task_complete' summary strictly in {LocalizationService.GetLanguageDisplayName(responseLanguage)} — NEVER drift into previous turns' language!");
             sb.AppendLine($"USER GOAL: {userCommand}");
             if (activeDirectives != null && activeDirectives.Count > 0)
             {

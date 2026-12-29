@@ -352,7 +352,7 @@ public sealed class UiAutomationEngine
 
         ShowWindow(hwnd, SW_MAXIMIZE);
         TryFocus(hwnd);
-        return (true, "Pencere büyütüldü (sekmeler görünür).");
+        return (true, "Window maximized.");
     }
 
     private static bool IsOwnProcessWindow(IntPtr hwnd)

@@ -465,24 +465,25 @@ public sealed class MemoryStore : IDisposable
         return sb.Length == 0 ? "(No stored memories yet)" : sb.ToString().Trim();
     }
 
-    public string FormatAllMemoriesSummary(int maxItems = 12)
+    public string FormatAllMemoriesSummary(int maxItems = 12, string? languageCode = null)
     {
+        var lang = Localization.LocalizationService.NormalizeLanguageCode(languageCode ?? "en");
         var all = GetAllMemories(maxItems);
         var tasks = GetRecentTasks(5);
         var sb = new StringBuilder();
         if (all.Count == 0)
-            sb.AppendLine("Kayıtlı kalıcı hafıza girişi henüz yok.");
+            sb.AppendLine(Localization.LocalizationService.GetForLanguage(lang, "msg_mem_empty"));
         else
         {
-            sb.AppendLine($"Kayıtlı hafıza ({all.Count} kayıt):");
+            sb.AppendLine(Localization.LocalizationService.FormatForLanguage(lang, "msg_mem_header", all.Count));
             foreach (var m in all)
                 sb.AppendLine($"- [{m.Category}] {m.Topic}: {m.Content}");
         }
         if (tasks.Count > 0)
         {
-            sb.AppendLine($"Son görevler ({tasks.Count}):");
+            sb.AppendLine(Localization.LocalizationService.FormatForLanguage(lang, "msg_mem_recent_tasks", tasks.Count));
             foreach (var t in tasks)
-                sb.AppendLine($"- {(t.Succeeded ? "OK" : "DURDU")}: {t.UserCommand}");
+                sb.AppendLine($"- {(t.Succeeded ? "OK" : "STOP")}: {t.UserCommand}");
         }
         return sb.ToString().Trim();
     }

@@ -113,7 +113,7 @@ public sealed class WasapiAudioEngine : IDisposable
         return result;
     }
 
-    public static (bool Success, int NewPercent, string Message) AdjustMasterVolume(float deltaRatio)
+    public static (bool Success, int NewPercent, string Message) AdjustMasterVolume(float deltaRatio, string? languageCode = null)
     {
         try
         {
@@ -124,15 +124,15 @@ public sealed class WasapiAudioEngine : IDisposable
             float next = Math.Clamp(vol.MasterVolumeLevelScalar + deltaRatio, 0f, 1f);
             vol.MasterVolumeLevelScalar = next;
             int pct = (int)Math.Round(next * 100);
-            return (true, pct, $"Windows sesi %{pct} seviyesine ayarlandı.");
+            return (true, pct, Localization.LocalizationService.FormatForLanguage(languageCode ?? "en", "msg_vol_set", pct));
         }
         catch (Exception ex)
         {
-            return (false, 0, $"Ses seviyesi ayarlanamadı: {ex.Message}");
+            return (false, 0, $"Volume error: {ex.Message}");
         }
     }
 
-    public static (bool Success, int NewPercent, string Message) SetMasterVolumePercent(int percent)
+    public static (bool Success, int NewPercent, string Message) SetMasterVolumePercent(int percent, string? languageCode = null)
     {
         try
         {
@@ -143,15 +143,15 @@ public sealed class WasapiAudioEngine : IDisposable
             if (scalar > 0 && vol.Mute) vol.Mute = false;
             vol.MasterVolumeLevelScalar = scalar;
             int pct = (int)Math.Round(scalar * 100);
-            return (true, pct, $"Windows sesi %{pct} olarak ayarlandı.");
+            return (true, pct, Localization.LocalizationService.FormatForLanguage(languageCode ?? "en", "msg_vol_set", pct));
         }
         catch (Exception ex)
         {
-            return (false, 0, $"Ses seviyesi ayarlanamadı: {ex.Message}");
+            return (false, 0, $"Volume error: {ex.Message}");
         }
     }
 
-    public static (bool Success, bool IsMuted, string Message) SetMasterMute(bool muted = true)
+    public static (bool Success, bool IsMuted, string Message) SetMasterMute(bool muted = true, string? languageCode = null)
     {
         try
         {
@@ -159,11 +159,111 @@ public sealed class WasapiAudioEngine : IDisposable
             using var dev = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
             var vol = dev.AudioEndpointVolume;
             vol.Mute = muted;
-            return (true, vol.Mute, vol.Mute ? "Windows sesi kapatıldı (sessiz)." : $"Windows sesi açıldı (%{(int)Math.Round(vol.MasterVolumeLevelScalar * 100)}).");
+            var lang = languageCode ?? "en";
+            int pct = (int)Math.Round(vol.MasterVolumeLevelScalar * 100);
+            return (true, vol.Mute, vol.Mute
+                ? Localization.LocalizationService.GetForLanguage(lang, "msg_vol_muted")
+                : Localization.LocalizationService.FormatForLanguage(lang, "msg_vol_unmuted", pct));
         }
         catch (Exception ex)
         {
-            return (false, false, $"Sessize alma hatası: {ex.Message}");
+            return (false, false, $"Mute error: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Adjusts or sets Windows per-application audio session volume (ISimpleAudioVolume) in &lt;20ms at $0 cost
+    /// WITHOUT switching windows or clicking inside video players (eliminates accidental YouTube play/pause toggles!).
+    /// Automatically maps web media targets ("youtube", "twitch", "netflix", "video") to the active playing browser session.
+    /// </summary>
+    public static (bool Success, int NewPercent, string Message) AdjustAppVolume(
+        string appQuery,
+        float? deltaRatio = null,
+        int? absolutePercent = null,
+        bool? mute = null,
+        string? languageCode = null)
+    {
+        var q = (appQuery ?? string.Empty).Trim().ToLowerInvariant();
+        if (q.Length == 0)
+            return (false, 0, "Empty app volume target.");
+
+        bool isWebMediaAlias = q is "youtube" or "yt" or "twitch" or "netflix" or "kick" or "video" or "browser" or "tarayıcı" or "tarayici";
+        var browserProcs = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "chrome", "brave", "msedge", "firefox", "opera", "vivaldi", "arc" };
+
+        try
+        {
+            using var enumerator = new MMDeviceEnumerator();
+            using var dev = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+            var sessions = dev.AudioSessionManager.Sessions;
+
+            var matched = new List<(AudioSessionControl Session, string Label, bool IsActive)>();
+            for (int i = 0; i < sessions.Count; i++)
+            {
+                var s = sessions[i];
+                uint pid = s.GetProcessID;
+                string procName = string.Empty;
+                string winTitle = string.Empty;
+                if (pid > 0)
+                {
+                    try
+                    {
+                        using var p = System.Diagnostics.Process.GetProcessById((int)pid);
+                        procName = p.ProcessName ?? string.Empty;
+                        winTitle = p.MainWindowTitle ?? string.Empty;
+                    }
+                    catch { }
+                }
+                string disp = s.DisplayName ?? string.Empty;
+                bool active = s.State == NAudio.CoreAudioApi.Interfaces.AudioSessionState.AudioSessionStateActive;
+                bool directHit =
+                    (!string.IsNullOrEmpty(procName) && (procName.Contains(q, StringComparison.OrdinalIgnoreCase) || q.Contains(procName, StringComparison.OrdinalIgnoreCase))) ||
+                    (!string.IsNullOrEmpty(disp) && disp.Contains(q, StringComparison.OrdinalIgnoreCase)) ||
+                    (!string.IsNullOrEmpty(winTitle) && winTitle.Contains(q, StringComparison.OrdinalIgnoreCase));
+
+                if (directHit || (isWebMediaAlias && !string.IsNullOrEmpty(procName) && browserProcs.Contains(procName)))
+                {
+                    string label = !string.IsNullOrEmpty(procName) ? procName : (disp.Length > 0 ? disp : q);
+                    matched.Add((s, label, active));
+                }
+            }
+
+            // If web media alias matched multiple browsers, prefer actively playing sessions first!
+            var targets = matched.Any(m => m.IsActive) ? matched.Where(m => m.IsActive).ToList() : matched;
+            if (targets.Count == 0)
+                return (false, 0, $"No Windows audio session found for '{q}'.");
+
+            int finalPct = 0;
+            string matchedLabel = isWebMediaAlias ? q : targets[0].Label;
+            foreach (var (s, _, _) in targets)
+            {
+                var sv = s.SimpleAudioVolume;
+                if (mute.HasValue)
+                {
+                    sv.Mute = mute.Value;
+                    finalPct = (int)Math.Round(sv.Volume * 100);
+                }
+                else if (absolutePercent.HasValue)
+                {
+                    float scalar = Math.Clamp(absolutePercent.Value / 100f, 0f, 1f);
+                    if (scalar > 0 && sv.Mute) sv.Mute = false;
+                    sv.Volume = scalar;
+                    finalPct = (int)Math.Round(scalar * 100);
+                }
+                else if (deltaRatio.HasValue)
+                {
+                    if (deltaRatio.Value > 0 && sv.Mute) sv.Mute = false;
+                    float next = Math.Clamp(sv.Volume + deltaRatio.Value, 0f, 1f);
+                    sv.Volume = next;
+                    finalPct = (int)Math.Round(next * 100);
+                }
+            }
+
+            var lang = languageCode ?? "en";
+            return (true, finalPct, Localization.LocalizationService.FormatForLanguage(lang, "msg_app_vol_set", matchedLabel, finalPct));
+        }
+        catch (Exception ex)
+        {
+            return (false, 0, $"App volume error ({appQuery}): {ex.Message}");
         }
     }
 
@@ -376,7 +476,8 @@ public sealed class WasapiAudioEngine : IDisposable
                 isSystemAudioRunning: IsSystemAudioRunning,
                 echoGateEnabled: _settings.EnableSpeakerEchoGate,
                 configuredVadThreshold: _settings.VadEnergyThreshold,
-                currentlySpeaking: _micSpeaking);
+                currentlySpeaking: _micSpeaking,
+                fastLiveTaskMode: FastLiveTaskMode);
             bool isSttMode = _settings.VoiceEngine == VoiceEngineMode.TranscribeStt;
 
             if (isSpeech)

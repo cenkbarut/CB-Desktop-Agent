@@ -67,7 +67,7 @@ public partial class SettingsWindow : Window
     private static string GetAppVersionString()
     {
         var v = typeof(SettingsWindow).Assembly.GetName().Version;
-        return v != null ? $"{v.Major}.{v.Minor}.{Math.Max(0, v.Build)}" : "2.0.1";
+        return v != null ? $"{v.Major}.{v.Minor}.{Math.Max(0, v.Build)}" : "2.1.0";
     }
 
     private void ApplySettingsLocalization()
@@ -94,10 +94,82 @@ public partial class SettingsWindow : Window
         BtnEnableElevated.Content = _loc["btn_enable_elevated"];
         BtnRevokeElevated.Content = _loc["btn_revoke_elevated"];
 
+        // v2.1.0 (L2): Full 12-language localization of all SettingsWindow interior controls
+        LblSecGeneral.Text = _loc["set_sec_general"];
+        ChkStartWithWindows.Content = _loc["set_chk_autostart"];
+        ChkMinimizeToTray.Content = _loc["set_chk_tray"];
+        ChkSaveDiagnostics.Content = _loc["set_chk_diag"];
+        BtnRerunWizard.Content = _loc["set_btn_wizard"];
+
+        LblSecLang.Text = _loc["set_sec_lang"];
+        LblUiLang.Text = _loc["set_lbl_ui_lang"];
+        LblAiLang.Text = _loc["set_lbl_ai_lang"];
+        LblLangNote.Text = _loc["set_lang_note"];
+
+        LblSecApi.Text = _loc["set_sec_api"];
+        BtnSaveKey.Content = _loc["set_btn_save"];
+        BtnTestKey.Content = _loc["set_btn_test"];
+        BtnDeleteKey.Content = _loc["set_btn_delete"];
+        LblSecModelArch.Text = _loc["set_sec_model_arch"];
+
+        LblSecAudio.Text = _loc["set_sec_audio"];
+        ChkSetMic.Content = _loc["set_chk_mic"];
+        LblVoiceEngine.Text = _loc["set_lbl_voice_engine"];
+        LblMicDevice.Text = _loc["set_lbl_mic_device"];
+        ChkSetSysAudio.Content = _loc["set_chk_sysaudio"];
+        ChkNoiseGate.Content = _loc["set_chk_noisegate"];
+        ChkEchoGate.Content = _loc["set_chk_echogate"];
+        LblVadThreshold.Text = _loc["set_lbl_vad"];
+        LblTtsNote.Text = _loc["set_tts_note"];
+
+        LblSecScreen.Text = _loc["set_sec_screen"];
+        ChkSetScreen.Content = _loc["set_chk_screen"];
+        ChkLocalOcr.Content = _loc["set_chk_ocr"];
+        ChkExcludeOverlay.Content = _loc["set_chk_exclude"];
+        LblMonitor.Text = _loc["set_lbl_monitor"];
+        LblIdleFps.Text = _loc["set_lbl_idle_fps"];
+        LblSpeakFps.Text = _loc["set_lbl_speak_fps"];
+        LblActFps.Text = _loc["set_lbl_act_fps"];
+
+        LblSecControl.Text = _loc["set_sec_control"];
+        ChkSetControl.Content = _loc["set_chk_control"];
+        ChkPauseUser.Content = _loc["set_chk_takeover"];
+        LblMouseSpeed.Text = _loc["set_lbl_mouse_speed"];
+        LblEstop.Text = _loc["set_lbl_estop"];
+        LblElevatedDesc.Text = _loc["set_elevated_desc"];
+
+        LblSecAppearance.Text = _loc["set_sec_appearance"];
+        LblScale.Text = _loc["set_lbl_scale"];
+        LblOpacity.Text = _loc["set_lbl_opacity"];
+        ChkCompactOrbMode.Content = _loc["set_chk_compact"];
+        ChkAutoShrink.Content = _loc["set_chk_autoshrink"];
+        BtnResetPos.Content = _loc["set_btn_reset_pos"];
+
+        LblSecMemory.Text = _loc["set_sec_memory"];
+        BtnAddMem.Content = _loc["set_btn_add"];
+        BtnDelMem.Content = _loc["set_btn_del_sel"];
+        BtnExportMem.Content = _loc["set_btn_export"];
+
+        LblSecHistory.Text = _loc["set_sec_history"];
+
+        LblSecBudget.Text = _loc["set_sec_budget"];
+        LblDailyBudget.Text = _loc["set_lbl_daily"];
+        LblMonthlyBudget.Text = _loc["set_lbl_monthly"];
+        ChkSetPauseBudget.Content = _loc["set_chk_pause_budget"];
+        LblBudgetNote.Text = _loc["wizard_budget_note"];
+
+        LblSecDiag.Text = _loc["set_sec_diag"];
+        BtnRefreshDiag.Content = _loc["set_btn_refresh_diag"];
+
+        LblAboutDev.Text = _loc["set_about_dev"];
+
         bool elevated = _elevation.IsCurrentProcessElevated();
         LblElevatedStatus.Text = elevated ? _loc["elevated_active"] : _loc["elevated_standard"];
 
         bool isTurkish = string.Equals(_settings.UiLanguage, "tr", StringComparison.OrdinalIgnoreCase);
+        LblAboutArch.Text = isTurkish
+            ? "Mimari: .NET 10 / WPF / Windows UI Automation (1:1 Koordinat) / Win32 SendInput / Adaptif Ekran Yakalama + Yerel OCR / WASAPI Uygulama Bazlı & Adaptif Ses / SQLite FTS5 Hafıza / Windows DPAPI Şifreleme.\nModeller: gpt-transcribe (STT), Decisions API (/v1/decisions), GPT-6 Luna Medium (Ana Motor), GPT-6.1 Terra Medium (Esnek Engel Aşma)."
+            : "Architecture: .NET 10 / WPF / Windows UI Automation (1:1 Coordinates) / Win32 SendInput / Adaptive Screen Capture + Local OCR / WASAPI Per-App & Adaptive Audio / SQLite FTS5 Memory / Windows DPAPI Encryption.\nModels: gpt-transcribe (STT), Decisions API (/v1/decisions), GPT-6 Luna Medium (Primary Engine), GPT-6.1 Terra Medium (Elastic Obstacle Escalation).";
         TxtModelSpecs.Text = isTurkish
             ? $"• Ses Algılama (STT): {_settings.TranscribeModelId} ($0.0045/dk — 12 dil, varsayılan)\n" +
               $"• Karar & Yönlendirme: {_settings.DecisionsModelId} -> /v1/decisions ($0.10/M in, $0.01/M cache)\n" +

@@ -48,6 +48,7 @@ public sealed class LocalFastPathExecutor
         ["tarayıcıyı"] = ("chrome.exe", ""),
         ["vs code"] = ("Code.exe", ""),
         ["visual studio code"] = ("Code.exe", ""),
+        ["steam"] = ("steam", ""),
     };
 
     private static readonly Regex OpenCommandRegex = new(
@@ -62,13 +63,18 @@ public sealed class LocalFastPathExecutor
         @"(?:her\s+)?(\d{1,2})\s*(?:saniye|sn|sec|second)[^\r\n]{0,20}(aşağı|yukarı|down|up)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
-    public LocalFastMatch TryMatch(string userCommand)
+    public LocalFastMatch TryMatch(string userCommand, string? languageCode = null)
     {
         if (string.IsNullOrWhiteSpace(userCommand))
             return new LocalFastMatch(false, "", new());
 
+        var lang = string.IsNullOrWhiteSpace(languageCode)
+            ? Localization.LocalizationService.DetectLanguageFromUtterance(userCommand, "en")
+            : Localization.LocalizationService.NormalizeLanguageCode(languageCode);
+        string F(string key, params object[] args) => Localization.LocalizationService.FormatForLanguage(lang, key, args);
+
         var cmd = userCommand.Trim();
-        var lower = Regex.Replace(cmd.Replace('’', '\'').Replace('İ', 'i').ToLowerInvariant().TrimEnd('.', '!', '?'), @"\s+", " ");
+        var lower = Regex.Replace(cmd.Replace('’', '\'').Replace('İ', 'i').ToLowerInvariant().TrimEnd('.', '!', '?', '。', '！', '？'), @"\s+", " ");
         lower = Regex.Replace(lower, @"^(?:lütfen |please )| (?:lütfen|please)$", "");
         // Strip natural Turkish politeness suffixes ONLY on unambiguous imperative action verbs
         // (real yes/no questions like "açık mı", "kapalı mı", "var mı" are untouched and still blocked below!)
@@ -81,21 +87,45 @@ public sealed class LocalFastPathExecutor
         lower = Regex.Replace(lower, @"\b(geç)(?:er\s*misin|ebilir\s*misin|sene)\b", "$1");
         lower = Regex.Replace(lower, @"\b(götür)(?:ür\s*müsün|ebilir\s*misin|sene)\b", "$1");
         lower = Regex.Replace(lower, @"\b(çek)(?:er\s*misin|ebilir\s*misin|sene)\b", "$1");
+        lower = Regex.Replace(lower, @"\b(kıs)(?:ar\s*mısın|abilir\s*misin|sana)\b", "$1");
+        lower = Regex.Replace(lower, @"\b(yükselt)(?:ir\s*misin|ebilir\s*misin|sene)\b", "$1");
         lower = Regex.Replace(lower, @"\s+(?:bakayım|bakalım|kanka|abi|sadece)$", "").Trim();
         lower = Regex.Replace(lower, @"^(?:kanka|abi|ya)\s+", "").Trim();
         lower = Regex.Replace(lower, @"\s+(?:bir|bi)$", "").Trim();
         lower = Regex.Replace(lower, @"^(?:bir\s+de|bi\s+de)\s+", "").Trim();
 
-        // Instant cursor move aside ("İmreci çek bakayım bir, boş yere.", "İmleci boş bir yere götür sadece.", "Fareyi kenara çek.") -> <10ms $0!
-        // Checked before the generic comma gate because spoken Turkish inserts a comma before "boş yere", while strictly rejecting any multi-step/negation tokens.
+        // Instant cursor move aside ("İmreci çek bakayım bir, boş yere.", "Move mouse away") -> <10ms $0!
         var cursorNorm = Regex.Replace(lower, @"[,]", " ");
         cursorNorm = Regex.Replace(cursorNorm, @"\s+", " ").Trim();
         if (!Regex.IsMatch(cursorNorm, @"\b(ve|sonra|ama|fakat|yerine|değil|hariç|dışında|mu|mı|mi|mü|tıkla|aç|kapat|yaz|but|instead|except|and|then)\b")
             && (Regex.IsMatch(cursorNorm,
                 @"^(?:(?:lütfen|hadi|tamam|şimdi|bir|bi)\s+){0,2}(?:imleci|imreci|fareyi|mouse'?u|cursor)\s+(?:(?:boş\s+(?:bir\s+)?yere|kenara|sağa|yana|dışarı|oradan|üzerinden|bir|bi)\s+){0,3}(?:çek|götür|kaydır|al|uzaklaştır)(?:\s+(?:bakayım|bakalım|bir|bi|sadece|boş\s+(?:bir\s+)?yere|kenara|sağa|yana|dışarı)){0,4}$")
                 || cursorNorm is "move cursor away" or "move mouse away" or "move mouse aside" or "move cursor aside"))
-            return new LocalFastMatch(true, "İmleç boş kenara çekiliyor.",
-                new() { new DesktopAction { Type = "move", TargetName = "empty_margin", X = 0, Y = 0, Description = "İmleç boş alana çekiliyor" } });
+            return new LocalFastMatch(true, F("fp_cursor_aside"),
+                new() { new DesktopAction { Type = "move", TargetName = "empty_margin", X = 0, Y = 0, Description = F("fp_cursor_aside") } });
+
+        // D6: Emphatic single-direction comma scrolls ("Aşağı kaydır, aşağı.", "Yukarı kaydır, yukarı.", "Aşağı biraz daha kaydır, bakayım.")
+        // -> instant <10ms $0 instead of launching a 23-step cloud scroll loop!
+        if (lower.Contains(',') &&
+            !Regex.IsMatch(cursorNorm, @"\b(ve|sonra|ama|fakat|yerine|değil|hariç|dışında|mu|mı|mi|mü|tıkla|aç|kapat|yaz|ses|dosya|video|and|then|but|instead|except)\b"))
+        {
+            if (Regex.IsMatch(cursorNorm, @"^(?:(?:şimdi|hadi|tamam|tam)\s+)?(?:biraz\s+|daha\s+|biraz\s+daha\s+)?aşağı(?:ya)?(?:\s+(?:biraz|daha))*\s+kaydır(?:\s+(?:aşağı(?:ya)?|bakayım|bakalım))*$"))
+                return new LocalFastMatch(true, F("fp_scroll_down"), new() { new DesktopAction { Type = "scroll", Direction = "down", DeltaY = 720, Description = F("step_scroll_down") } });
+            if (Regex.IsMatch(cursorNorm, @"^(?:(?:şimdi|hadi|tamam|tam)\s+)?(?:biraz\s+|daha\s+|biraz\s+daha\s+)?yukarı(?:ya)?(?:\s+(?:biraz|daha))*\s+kaydır(?:\s+(?:yukarı(?:ya)?|bakayım|bakalım))*$"))
+                return new LocalFastMatch(true, F("fp_scroll_up"), new() { new DesktopAction { Type = "scroll", Direction = "up", DeltaY = 720, Description = F("step_scroll_up") } });
+        }
+
+        // D6: Continuous scroll with STT typo tolerance ("Ben durduyaka durma, aşağı kaydırmada.")
+        if (Regex.IsMatch(cursorNorm, @"\b(dur\s+diyene|durdur\s+diyene|durduyaka|sürekli|until\s+i\s+say\s+stop|keep\s+scrolling)\b") &&
+            (cursorNorm.Contains("kaydır") || cursorNorm.Contains("scroll")))
+        {
+            string dir = (cursorNorm.Contains("yukarı") || cursorNorm.Contains("up")) ? "up" : "down";
+            string spd = (cursorNorm.Contains("hızlı") || cursorNorm.Contains("fast")) ? "fast" : ((cursorNorm.Contains("yavaş") || cursorNorm.Contains("slow")) ? "slow" : "medium");
+            return new LocalFastMatch(
+                true,
+                F(dir == "up" ? "fp_continuous_up" : "fp_continuous_down"),
+                new() { new DesktopAction { Type = "continuous_scroll", Direction = dir, Speed = spd, Description = F(dir == "up" ? "step_scroll_up" : "step_scroll_down") } });
+        }
 
         if (lower.IndexOfAny([',', ';']) >= 0 || Regex.IsMatch(lower, @"\b(ama|fakat|yerine|değil|hariç|dışında|mu|mı|mi|mü|but|instead|except)\b"))
             return new(false, "", new());
@@ -113,8 +143,8 @@ public sealed class LocalFastPathExecutor
             string dir = (dirTok is "yukarı" or "up") ? "up" : "down";
             return new LocalFastMatch(
                 true,
-                $"Her {secs} saniyede bir {(dir == "up" ? "yukarı" : "aşağı")} kaydırıyorum ('dur' demeniz yeterli)...",
-                new() { new DesktopAction { Type = "continuous_scroll", Direction = dir, IntervalMs = secs * 1000, DeltaY = 650, Description = $"Timed scroll {dir} every {secs}s" } });
+                F(dir == "up" ? "fp_continuous_up" : "fp_continuous_down"),
+                new() { new DesktopAction { Type = "continuous_scroll", Direction = dir, IntervalMs = secs * 1000, DeltaY = 650, Description = F(dir == "up" ? "step_scroll_up" : "step_scroll_down") } });
         }
 
         // Instant media / video controls ($0 local, multi-session SMTC: pauses ALL playing background media cleanly without needing screen tracking!)
@@ -125,15 +155,18 @@ public sealed class LocalFastPathExecutor
             || Regex.IsMatch(lower, @"^(?:pause|stop)\s+(?:the\s+)?(?:background\s+)?(?:music|video|audio|media|playback|song)(?:\s+completely)?$")
             || Regex.IsMatch(lower, @"^(?:play|resume)\s+(?:the\s+)?(?:music|video|media|song)$")
             || lower is "duraklat" or "duraklatır mısın" or "pause video" or "play video" or "pause" or "resume video")
-            return new(true, "Medya durumu kontrol ediliyor.", new() { new DesktopAction
+        {
+            bool wantPlay = Regex.IsMatch(lower, @"\b(?:oynat|başlat|devam|play|resume)");
+            return new(true, F("fp_media_ctrl"), new() { new DesktopAction
             {
-                Type = "media_state", Text = Regex.IsMatch(lower, @"\b(?:oynat|başlat|devam|play|resume)") ? "play" : "pause",
-                Description = Regex.IsMatch(lower, @"\b(?:oynat|başlat|devam|play|resume)") ? "Medya başlatılıyor" : "Arka plan medyası duraklatılıyor"
+                Type = "media_state", Text = wantPlay ? "play" : "pause",
+                Description = F(wantPlay ? "step_media_play" : "step_media_pause")
             }});
+        }
         if (lower is "ileri sar" or "videoyu ileri sar" or "10 saniye ileri" or "ileri sarar mısın")
-            return new LocalFastMatch(true, "Video ileri sarılıyor.", new() { new DesktopAction { Type = "hotkey", Keys = new() { "L" } } });
+            return new LocalFastMatch(true, F("fp_forward"), new() { new DesktopAction { Type = "hotkey", Keys = new() { "L" } } });
         if (lower is "geri sar" or "videoyu geri sar" or "10 saniye geri" or "geri sarar mısın")
-            return new LocalFastMatch(true, "Video geri sarılıyor.", new() { new DesktopAction { Type = "hotkey", Keys = new() { "J" } } });
+            return new LocalFastMatch(true, F("fp_back"), new() { new DesktopAction { Type = "hotkey", Keys = new() { "J" } } });
 
         // Continuous scroll ("dur diyene kadar aşağı kaydır", "sürekli aşağı kaydır", "kaydırmaya devam et")
         if ((lower.Contains("kaydır") || lower.Contains("scroll")) &&
@@ -143,74 +176,108 @@ public sealed class LocalFastPathExecutor
             string spd = (lower.Contains("hızlı") || lower.Contains("fast")) ? "fast" : ((lower.Contains("yavaş") || lower.Contains("slow")) ? "slow" : "medium");
             return new LocalFastMatch(
                 true,
-                $"Dur diyene kadar {(dir == "up" ? "yukarı" : "aşağı")} kaydırıyorum... ('dur' demeniz veya Durdur'a basmanız yeterli)",
-                new() { new DesktopAction { Type = "continuous_scroll", Direction = dir, Speed = spd, Description = $"Continuous scroll {dir}" } });
+                F(dir == "up" ? "fp_continuous_up" : "fp_continuous_down"),
+                new() { new DesktopAction { Type = "continuous_scroll", Direction = dir, Speed = spd, Description = F(dir == "up" ? "step_scroll_up" : "step_scroll_down") } });
         }
 
-        // Single quick scroll / page navigation commands ("aşağı iner misin", "biraz daha indirir misin", "yukarı çıkar mısın", "yorumlara in")
-        if (TryMatchSingleScroll(lower, out var scrollMatch))
+        // Single quick scroll / page navigation commands ("aşağı iner misin", "tam en aşağı iner misin", "sayfanın en yukarısına çıkar mısın", "scroll down")
+        if (TryMatchSingleScroll(lower, lang, out var scrollMatch))
             return scrollMatch;
 
         // Direct website URL open ("chess.com aç", "youtube aç", "google aç")
         if (lower is "youtube aç" or "youtube'u aç" or "youtube u aç" or "open youtube")
-            return MatchOpenUrl("https://www.youtube.com", "YouTube açılıyor.");
+            return MatchOpenUrl("https://www.youtube.com", F("fp_opening", "YouTube"));
         if (lower is "chess.com aç" or "chess aç" or "satranç aç" or "open chess.com")
-            return MatchOpenUrl("https://www.chess.com", "Chess.com açılıyor.");
+            return MatchOpenUrl("https://www.chess.com", F("fp_opening", "Chess.com"));
         if (lower is "lichess aç" or "lichess.org aç" or "open lichess")
-            return MatchOpenUrl("https://lichess.org", "Lichess açılıyor.");
+            return MatchOpenUrl("https://lichess.org", F("fp_opening", "Lichess"));
         if (lower is "google aç" or "google'ı aç" or "open google")
-            return MatchOpenUrl("https://www.google.com", "Google açılıyor.");
+            return MatchOpenUrl("https://www.google.com", F("fp_opening", "Google"));
+
+        // D1: Per-app background volume control ($0 / <20ms via Windows WASAPI ISimpleAudioVolume — NEVER switches windows or pauses YouTube!)
+        var appVolMatch = Regex.Match(lower,
+            @"^(?:(?:arka\s*plan(?:da|daki)?|arkada(?:ki)?)\s+)?(youtube|spotify|chrome|brave|edge|firefox|twitch|netflix|steam|vlc)(?:'?[ıiuü]n|'?(?:un|in|ün|nın|nin|nun))?\s+(?:videosunun\s+|müziğinin\s+)?(?:sesi|sesini|volume)\s+(.+)$|" +
+            @"^(?:turn\s+(?:up|down)|lower|raise|increase|decrease|mute|unmute|max|full|set)\s+(?:the\s+)?(?:background\s+)?(youtube|spotify|chrome|brave|edge|firefox|twitch|netflix|steam|vlc)(?:\s+(?:volume|audio|sound))?(.*)$",
+            RegexOptions.IgnoreCase);
+        if (appVolMatch.Success && !Regex.IsMatch(lower, @"\b(?:kısık|kaç|nasıl|ne|niye|neden|değiştirme|kısma|açma|kapatma|why|how)\b"))
+        {
+            string appTarget = (appVolMatch.Groups[1].Success ? appVolMatch.Groups[1].Value : appVolMatch.Groups[3].Value).Trim().ToLowerInvariant();
+            if (TryParseVolumePercent(lower, out int appPct))
+            {
+                appPct = Math.Clamp(appPct, 0, 100);
+                return new LocalFastMatch(true, F("msg_app_vol_set", appTarget, appPct),
+                    new() { new DesktopAction { Type = "set_volume", TargetName = appTarget, DeltaY = appPct, Description = F("step_volume") } });
+            }
+            if (Regex.IsMatch(lower, @"\b(full+e|maksimum|en\s+yüksek|full|max)\b"))
+                return new LocalFastMatch(true, F("fp_vol_max"),
+                    new() { new DesktopAction { Type = "set_volume", TargetName = appTarget, DeltaY = 100, Description = F("step_volume") } });
+            if (Regex.IsMatch(lower, @"\b(yükselt|artır|arttır|aç|turn\s+up|raise|increase)\b"))
+                return new LocalFastMatch(true, F("fp_vol_up"),
+                    new() { new DesktopAction { Type = "volume_up", TargetName = appTarget, Description = F("step_volume") } });
+            if (Regex.IsMatch(lower, @"\b(kıs|azalt|düşür|alçalt|turn\s+down|lower|decrease)\b"))
+                return new LocalFastMatch(true, F("fp_vol_down"),
+                    new() { new DesktopAction { Type = "volume_down", TargetName = appTarget, Description = F("step_volume") } });
+            if (Regex.IsMatch(lower, @"\b(unmute)\b"))
+                return new LocalFastMatch(true, F("fp_vol_up"),
+                    new() { new DesktopAction { Type = "volume_mute", TargetName = appTarget, Text = "unmute", Description = F("step_volume") } });
+            if (Regex.IsMatch(lower, @"\b(sessiz|kapat|mute)\b"))
+                return new LocalFastMatch(true, F("fp_vol_mute"),
+                    new() { new DesktopAction { Type = "volume_mute", TargetName = appTarget, Description = F("step_volume") } });
+        }
 
         // Direct Windows WASAPI Master Volume control (fast, reliable, no taskbar click!)
-        // Supports BOTH digits ("sesi %50 yap") AND Turkish spoken numbers ("sesi yüzde yüz yap", "sesi yüzde elli yap")!
-        if (Regex.IsMatch(lower, @"^(?:(?:windows|sistem|bilgisayar) )?(?:ses(?:i|ini)?|volume|mute|sessiz|turn (?:up|down) (?:the )?volume)\b") &&
+        if (Regex.IsMatch(lower, @"^(?:(?:windows|sistem|bilgisayar)\s+)?(?:ses(?:i|ini)?|volume|mute|unmute|sessiz|max\s+volume|full\s+volume|turn\s+(?:up|down)\s+(?:the\s+)?volume)\b") &&
             !Regex.IsMatch(lower, @"\b(?:kısık|kaç|nasıl|ne|değiştirme|kısma|açma|kapatma)\b"))
         {
             if (TryParseVolumePercent(lower, out int pct))
             {
                 pct = Math.Clamp(pct, 0, 100);
-                return new LocalFastMatch(true, $"Windows sesi %{pct} olarak ayarlanıyor.",
-                    new() { new DesktopAction { Type = "set_volume", DeltaY = pct, Description = $"Set volume {pct}%" } });
+                return new LocalFastMatch(true, F("msg_vol_set", pct),
+                    new() { new DesktopAction { Type = "set_volume", DeltaY = pct, Description = F("step_volume") } });
             }
 
-            if (lower.Contains("fulle") || lower.Contains("maksimum") || lower.Contains("en yüksek") || lower.Contains("full"))
-                return new LocalFastMatch(true, "Windows sesi %100 yapılıyor.",
-                    new() { new DesktopAction { Type = "set_volume", DeltaY = 100, Description = "Set volume 100%" } });
+            if (lower.Contains("fulle") || lower.Contains("fullle") || lower.Contains("maksimum") || lower.Contains("en yüksek") || lower.Contains("full") || lower.Contains("max"))
+                return new LocalFastMatch(true, F("fp_vol_max"),
+                    new() { new DesktopAction { Type = "set_volume", DeltaY = 100, Description = F("step_volume") } });
+
+            if (lower.Contains("unmute"))
+                return new LocalFastMatch(true, F("fp_vol_up"),
+                    new() { new DesktopAction { Type = "volume_mute", Text = "unmute", Description = F("step_volume") } });
 
             if (lower.Contains("yükselt") || lower.Contains("artır") || lower.Contains("arttır") || lower == "sesi aç" || lower.Contains("volume up") || lower.Contains("turn up"))
-                return new LocalFastMatch(true, "Windows sesi yükseltiliyor.",
-                    new() { new DesktopAction { Type = "volume_up", Description = "Increase Windows master volume" } });
+                return new LocalFastMatch(true, F("fp_vol_up"),
+                    new() { new DesktopAction { Type = "volume_up", Description = F("step_volume") } });
 
             if (lower.Contains("kıs") || lower.Contains("azalt") || lower.Contains("düşür") || lower.Contains("alçalt") || lower.Contains("volume down") || lower.Contains("turn down"))
-                return new LocalFastMatch(true, "Windows sesi azaltılıyor.",
-                    new() { new DesktopAction { Type = "volume_down", Description = "Decrease Windows master volume" } });
+                return new LocalFastMatch(true, F("fp_vol_down"),
+                    new() { new DesktopAction { Type = "volume_down", Description = F("step_volume") } });
 
             if (lower.Contains("sessiz") || lower.Contains("sesi kapat") || lower.Contains("mute"))
-                return new LocalFastMatch(true, "Windows sesi kapatılıyor.",
-                    new() { new DesktopAction { Type = "volume_mute", Description = "Mute Windows audio" } });
+                return new LocalFastMatch(true, F("fp_vol_mute"),
+                    new() { new DesktopAction { Type = "volume_mute", Description = F("step_volume") } });
         }
 
         // Universal 12-language instant $0 fast-paths (DE, FR, ES, IT, PT, RU, HY, AR, ZH, JA)
-        if (TryMatchMultilingualCoreFastPath(lower, out var mlFast))
+        if (TryMatchMultilingualCoreFastPath(lower, lang, out var mlFast))
             return mlFast;
 
         // Folder shortcuts
         if (lower is "belgeleri aç" or "belgeler klasörünü aç" or "open documents")
-            return MatchOpenPath(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Belgeler klasörü açılıyor.");
+            return MatchOpenPath(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), F("fp_opening", "Documents"));
         if (lower is "masaüstünü aç" or "open desktop")
-            return MatchOpenPath(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "Masaüstü klasörü açılıyor.");
+            return MatchOpenPath(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), F("fp_opening", "Desktop"));
         if (lower is "indirilenleri aç" or "open downloads")
-            return MatchOpenPath(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads"), "İndirilenler klasörü açılıyor.");
+            return MatchOpenPath(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads"), F("fp_opening", "Downloads"));
 
         // Common direct keyboard shortcuts
         if (lower is "kopyala" or "copy")
-            return new LocalFastMatch(true, "Kopyalanıyor (Ctrl+C).", new() { new DesktopAction { Type = "copy" } });
+            return new LocalFastMatch(true, "Ctrl+C", new() { new DesktopAction { Type = "copy" } });
         if (lower is "yapıştır" or "paste")
-            return new LocalFastMatch(true, "Yapıştırılıyor (Ctrl+V).", new() { new DesktopAction { Type = "paste" } });
+            return new LocalFastMatch(true, "Ctrl+V", new() { new DesktopAction { Type = "paste" } });
         if (lower is "hepsini seç" or "tümünü seç" or "select all")
-            return new LocalFastMatch(true, "Tümü seçiliyor (Ctrl+A).", new() { new DesktopAction { Type = "select_all" } });
+            return new LocalFastMatch(true, "Ctrl+A", new() { new DesktopAction { Type = "select_all" } });
         if (lower is "geri al" or "undo")
-            return new LocalFastMatch(true, "Geri alınıyor (Ctrl+Z).", new() { new DesktopAction { Type = "hotkey", Keys = new() { "Ctrl", "Z" } } });
+            return new LocalFastMatch(true, "Ctrl+Z", new() { new DesktopAction { Type = "hotkey", Keys = new() { "Ctrl", "Z" } } });
 
         // Normalize natural Turkish casual fillers ("bir / bi / bir tane / hadi") for instant $0 browser navigation shortcuts
         var navNorm = Regex.Replace(lower, @"^(?:(?:hadi|şimdi)\s+)?(?:bir\s+tane|bi\s+tane|bir|bi)\s+", "").Trim();
@@ -218,46 +285,47 @@ public sealed class LocalFastPathExecutor
         navNorm = Regex.Replace(navNorm, @"\b(?:bir|bi)\s+(geri|ileri|yenile)\b", "$1").Trim();
 
         if (navNorm is "geri gel" or "geri dön" or "geri git" or "önceki sayfaya dön" or "önceki sayfaya git" or "go back")
-            return new LocalFastMatch(true, "Önceki sayfaya dönülüyor (Alt+Left).", new() { new DesktopAction { Type = "hotkey", Keys = new() { "Alt", "Left" }, Description = "Önceki sayfaya dönülüyor" } });
+            return new LocalFastMatch(true, F("fp_back"), new() { new DesktopAction { Type = "hotkey", Keys = new() { "Alt", "Left" }, Description = F("fp_back") } });
         if (navNorm is "ileri git" or "sonraki sayfaya git" or "go forward")
-            return new LocalFastMatch(true, "Sonraki sayfaya gidiliyor (Alt+Right).", new() { new DesktopAction { Type = "hotkey", Keys = new() { "Alt", "Right" }, Description = "Sonraki sayfaya gidiliyor" } });
-        if (navNorm is "sayfayı yenile" or "sayfa yenile" or "yenile" or "refresh" or "refresh page" or "reload page")
-            return new LocalFastMatch(true, "Sayfa yenileniyor (F5).", new() { new DesktopAction { Type = "hotkey", Keys = new() { "F5" }, Description = "Sayfa yenileniyor" } });
+            return new LocalFastMatch(true, F("fp_forward"), new() { new DesktopAction { Type = "hotkey", Keys = new() { "Alt", "Right" }, Description = F("fp_forward") } });
+        if (navNorm is "sayfayı yenile" or "sayfa yenile" or "yenile" or "refresh" or "refresh page" or "reload page" or "reload")
+            return new LocalFastMatch(true, F("fp_refresh"), new() { new DesktopAction { Type = "hotkey", Keys = new() { "F5" }, Description = F("fp_refresh") } });
         if (navNorm is "yeni sekme aç" or "yeni sekme" or "new tab" or "open new tab")
-            return new LocalFastMatch(true, "Yeni sekme açılıyor (Ctrl+T).", new() { new DesktopAction { Type = "hotkey", Keys = new() { "Ctrl", "T" }, Description = "Yeni sekme açılıyor" } });
+            return new LocalFastMatch(true, F("fp_new_tab"), new() { new DesktopAction { Type = "hotkey", Keys = new() { "Ctrl", "T" }, Description = F("fp_new_tab") } });
         if (navNorm is "kapattığım sekmeyi geri aç" or "son kapatılan sekmeyi aç" or "kapatılan sekmeyi geri aç" or "kapatılan sekmeyi aç" or "yanlışlıkla kapattığım sekmeyi geri aç" or "sekmeyi geri aç" or "reopen closed tab")
-            return new LocalFastMatch(true, "Son kapatılan sekme geri açılıyor (Ctrl+Shift+T).", new() { new DesktopAction { Type = "hotkey", Keys = new() { "Ctrl", "Shift", "T" }, Description = "Kapatılan sekme geri açılıyor" } });
+            return new LocalFastMatch(true, F("fp_reopen_tab"), new() { new DesktopAction { Type = "hotkey", Keys = new() { "Ctrl", "Shift", "T" }, Description = F("fp_reopen_tab") } });
         if (navNorm is "sonraki sekmeye geç" or "sonraki sekme" or "next tab")
-            return new LocalFastMatch(true, "Sonraki sekmeye geçiliyor (Ctrl+Tab).", new() { new DesktopAction { Type = "hotkey", Keys = new() { "Ctrl", "Tab" }, Description = "Sonraki sekmeye geçiliyor" } });
+            return new LocalFastMatch(true, F("step_tabs_switch", "Next"), new() { new DesktopAction { Type = "hotkey", Keys = new() { "Ctrl", "Tab" }, Description = F("step_tabs_switch", "Next") } });
         if (navNorm is "önceki sekmeye geç" or "önceki sekme" or "previous tab")
-            return new LocalFastMatch(true, "Önceki sekmeye geçiliyor (Ctrl+Shift+Tab).", new() { new DesktopAction { Type = "hotkey", Keys = new() { "Ctrl", "Shift", "Tab" }, Description = "Önceki sekmeye geçiliyor" } });
+            return new LocalFastMatch(true, F("step_tabs_switch", "Prev"), new() { new DesktopAction { Type = "hotkey", Keys = new() { "Ctrl", "Shift", "Tab" }, Description = F("step_tabs_switch", "Prev") } });
         if (lower is "pencereyi sola yasla" or "sola yasla" or "snap left")
-            return new LocalFastMatch(true, "Pencere sola yaslanıyor (Win+Left).", new() { new DesktopAction { Type = "hotkey", Keys = new() { "Win", "Left" }, Description = "Pencere sola yaslanıyor" } });
+            return new LocalFastMatch(true, F("fp_snap_left"), new() { new DesktopAction { Type = "hotkey", Keys = new() { "Win", "Left" }, Description = F("fp_snap_left") } });
         if (lower is "pencereyi sağa yasla" or "sağa yasla" or "snap right")
-            return new LocalFastMatch(true, "Pencere sağa yaslanıyor (Win+Right).", new() { new DesktopAction { Type = "hotkey", Keys = new() { "Win", "Right" }, Description = "Pencere sağa yaslanıyor" } });
+            return new LocalFastMatch(true, F("fp_snap_right"), new() { new DesktopAction { Type = "hotkey", Keys = new() { "Win", "Right" }, Description = F("fp_snap_right") } });
         if (lower is "tam ekran" or "tam ekrana" or "tam ekran yap" or "tam ekrana al" or "tam ekran yapar mısın"
-            or "ekranı büyüt" or "ekranı büyütür müsün" or "pencereyi büyüt" or "pencereyi büyütür müsün" or "büyüt" or "büyütür müsün" or "maximize")
-            return new LocalFastMatch(true, "Aktif pencere büyütülüyor (sekmeler görünür).", new() { new DesktopAction { Type = "maximize_window", Description = "Maximize active window without hiding tabs" } });
+            or "ekranı büyüt" or "ekranı büyütür müsün" or "pencereyi büyüt" or "pencereyi büyütür müsün" or "büyüt" or "büyütür müsün" or "maximize" or "maximize window")
+            return new LocalFastMatch(true, F("msg_window_maximized"), new() { new DesktopAction { Type = "maximize_window", Description = F("step_maximize") } });
         if (lower is "pencereyi kapat" or "pencereyi kapatır mısın" or "close window"
             or "zipi kapat" or "zip'i kapat" or "zipi kapatır mısın" or "zip'i kapatır mısın"
             or "winrarı kapat" or "winrar'ı kapat" or "arşivi kapat" or "klasörü kapat"
             or "çık oradan" or "oradan çık" or "buradan çık" or "tamam çık" or "tamam neyse çık"
             or "tamam neyse çık oradan" or "tamam neyse çık oradan kanka" or "neyse çık oradan"
             or "kanka çık" or "kanka çıkar mısın" or "çıkar mısın" or "oradan çıkar mısın" or "buradan çıkar mısın")
-            return new LocalFastMatch(true, "Aktif pencereden çıkılıyor (kapatılıyor).", new() { new DesktopAction { Type = "close_window", Description = "Close active external window" } });
+            return new LocalFastMatch(true, F("step_close"), new() { new DesktopAction { Type = "close_window", Description = F("step_close") } });
         if (Regex.IsMatch(lower, @"^(?:(?:tüm|bütün) )?chrome(?:'u| pencerelerini)? (?:tamamen |hepsini )?kapat(?:ır mısın)?$") &&
             Regex.IsMatch(lower, @"\b(tüm|bütün|tamamen|hepsini)\b"))
-            return new LocalFastMatch(true, "Tüm Chrome pencereleri kapatılıyor.", new() { new DesktopAction { Type = "close_all_windows", TargetName = "chrome", Description = "Close all Chrome windows" } });
+            return new LocalFastMatch(true, F("fp_closing", "Chrome"), new() { new DesktopAction { Type = "close_all_windows", TargetName = "chrome", Description = F("fp_closing", "Chrome") } });
 
         // A named application does not imply permission to close every window.
-        var closeAppMatch = Regex.Match(lower, @"^(not\s+defteri(?:ni)?|notepad(?:'i)?|hesap\s+makinesi(?:ni)?|paint(?:'i)?|vs\s*code(?:'u)?|visual\s+studio\s+code(?:'u)?|winrar(?:'ı)?|edge(?:'i)?|chrome(?:'u)?|brave(?:'i|'yi)?|firefox(?:'u)?|tarayıcı(?:yı)?)\s+(?:kapat(?:ır\s*mısın|sana)?)$", RegexOptions.IgnoreCase);
+        var closeAppMatch = Regex.Match(lower, @"^(not\s+defteri(?:ni)?|notepad(?:'i)?|hesap\s+makinesi(?:ni)?|paint(?:'i)?|vs\s*code(?:'u)?|visual\s+studio\s+code(?:'u)?|winrar(?:'ı)?|edge(?:'i)?|chrome(?:'u)?|brave(?:'i|'yi)?|firefox(?:'u)?|steam(?:'i)?|tarayıcı(?:yı)?)\s+(?:kapat(?:ır\s*mısın|sana)?)$|^close\s+(notepad|calculator|paint|vs\s*code|edge|chrome|brave|firefox|steam|browser)$", RegexOptions.IgnoreCase);
         if (closeAppMatch.Success)
         {
-            var appLabel = Regex.Replace(closeAppMatch.Groups[1].Value.Trim(), @"'[a-zçğıöşü]+$", "", RegexOptions.IgnoreCase);
-            return new(true, $"'{appLabel}' kapatılıyor.", new() { new DesktopAction { Type = "close_window", TargetName = appLabel } });
+            var rawApp = (closeAppMatch.Groups[1].Success ? closeAppMatch.Groups[1].Value : closeAppMatch.Groups[2].Value).Trim();
+            var appLabel = Regex.Replace(rawApp, @"'[a-zçğıöşü]+$", "", RegexOptions.IgnoreCase);
+            return new(true, F("fp_closing", appLabel), new() { new DesktopAction { Type = "close_window", TargetName = appLabel } });
         }
         if (lower is "sekmeyi kapat" or "sayfayı kapat" or "bu sekmeyi kapat" or "bu sayfayı kapat" or "close tab" or "close page")
-            return new LocalFastMatch(true, "Aktif sekme kapatılıyor (Ctrl+W).", new() { new DesktopAction { Type = "hotkey", Keys = new() { "Ctrl", "W" } } });
+            return new LocalFastMatch(true, F("fp_closing_tab"), new() { new DesktopAction { Type = "hotkey", Keys = new() { "Ctrl", "W" } } });
 
         // App launch match (with Turkish suffix normalization like "chrome u", "chrome'u", "chromu")
         var m = OpenCommandRegex.Match(lower);
@@ -269,8 +337,8 @@ public sealed class LocalFastPathExecutor
             {
                 return new LocalFastMatch(
                     true,
-                    $"'{normalized}' açılıyor.",
-                    new() { new DesktopAction { Type = "open_app", AppOrPath = app.Exe, Arguments = app.Args, Description = $"Open {normalized}" } });
+                    F("fp_opening", normalized),
+                    new() { new DesktopAction { Type = "open_app", AppOrPath = app.Exe, Arguments = app.Args, Description = F("step_opening", normalized) } });
             }
         }
 
@@ -278,23 +346,24 @@ public sealed class LocalFastPathExecutor
     }
 
     private static readonly Regex ScrollDownFastRegex = new(
-        @"^(?:(?:şimdi|hadi|tamam)\s+)?(?:(?:bir|bi)\s+)?(?:(?:sayfayı|ekranı|yorumlara|yorumları)\s+)?(?:biraz\s+|daha\s+|biraz\s+daha\s+|hızlı\s+|çok\s+)?(?:aşağı(?:ya)?\s+)?(?:kaydır(?:ır\s*mısın|abilir\s*misin|sana)?|in(?:er\s*misin|ebilir\s*misin|sene)?|indir(?:ir\s*misin|ebilir\s*misin|sene)?|scroll\s+down)$",
+        @"^(?:(?:şimdi|hadi|tamam|tam)\s+)?(?:(?:bir|bi)\s+)?(?:(?:sayfayı|ekranı|yorumlara|yorumları)\s+)?(?:biraz\s+|daha\s+|biraz\s+daha\s+|hızlı\s+|çok\s+)?(?:aşağı(?:ya)?\s+)?(?:kaydır(?:ır\s*mısın|abilir\s*misin|sana)?|in(?:er\s*misin|ebilir\s*misin|sene)?|indir(?:ir\s*misin|ebilir\s*misin|sene)?|scroll\s+down)$",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex ScrollUpFastRegex = new(
-        @"^(?:(?:şimdi|hadi|tamam)\s+)?(?:(?:bir|bi)\s+)?(?:(?:sayfayı|ekranı)\s+)?(?:biraz\s+|daha\s+|biraz\s+daha\s+|hızlı\s+|çok\s+)?(?:yukarı(?:ya)?\s+)(?:kaydır(?:ır\s*mısın|abilir\s*misin|sana)?|çık(?:ar\s*mısın|abilir\s*misin|sana)?|kaldır(?:ır\s*mısın)?)$|^scroll\s+up$",
+        @"^(?:(?:şimdi|hadi|tamam|tam)\s+)?(?:(?:bir|bi)\s+)?(?:(?:sayfayı|ekranı)\s+)?(?:biraz\s+|daha\s+|biraz\s+daha\s+|hızlı\s+|çok\s+)?(?:yukarı(?:ya)?\s+)(?:kaydır(?:ır\s*mısın|abilir\s*misin|sana)?|çık(?:ar\s*mısın|abilir\s*misin|sana)?|kaldır(?:ır\s*mısın)?)$|^scroll\s+up$",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex ScrollBottomFastRegex = new(
-        @"^(?:(?:şimdi|hadi|tamam)\s+)?(?:sayfanın\s+)?(?:en\s+alta|en\s+altına|en\s+aşağı(?:ya)?)\s+(?:in(?:er\s*misin|ebilir\s*misin|sene)?|kaydır(?:ır\s*mısın|sana)?|git)$|^scroll\s+to\s+bottom$",
+        @"^(?:(?:şimdi|hadi|tamam|tam)\s+)?(?:sayfanın\s+)?(?:en\s+alta|en\s+altına|en\s+aşağı(?:ya|sına)?)\s+(?:in(?:er\s*misin|ebilir\s*misin|sene)?|kaydır(?:ır\s*mısın|sana)?|git)$|^(?:scroll\s+all\s+the\s+way\s+down|scroll\s+(?:all\s+the\s+way\s+)?to\s+(?:the\s+)?bottom|go\s+to\s+(?:the\s+)?bottom)$",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex ScrollTopFastRegex = new(
-        @"^(?:(?:şimdi|hadi|tamam)\s+)?(?:sayfanın\s+)?(?:en\s+üste|en\s+üstüne|en\s+yukarı(?:ya)?)\s+(?:çık(?:ar\s*mısın|abilir\s*misin|sana)?|kaydır(?:ır\s*mısın|sana)?|git)$|^scroll\s+to\s+top$",
+        @"^(?:(?:şimdi|hadi|tamam|tam)\s+)?(?:sayfanın\s+)?(?:en\s+üste|en\s+üstüne|en\s+yukarı(?:ya|sına)?)\s+(?:çık(?:ar\s*mısın|abilir\s*misin|sana)?|kaydır(?:ır\s*mısın|sana)?|git)$|^(?:scroll\s+all\s+the\s+way\s+up|scroll\s+(?:all\s+the\s+way\s+)?to\s+(?:the\s+)?top|go\s+to\s+(?:the\s+)?top)$",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
-    private static bool TryMatchSingleScroll(string lower, out LocalFastMatch match)
+    private static bool TryMatchSingleScroll(string lower, string lang, out LocalFastMatch match)
     {
+        string F(string key) => Localization.LocalizationService.GetForLanguage(lang, key);
         // Exclude volume phrases ("sesi indir" is handled by WASAPI volume below) or file downloads ("dosya indir")
         if (lower.Contains("ses") || lower.Contains("dosya") || lower.Contains("video indir") || lower.Contains("uygulama"))
         {
@@ -305,22 +374,22 @@ public sealed class LocalFastPathExecutor
         if (ScrollBottomFastRegex.IsMatch(lower))
         {
             // Scroll wheel burst handles SPA chat panes (ChatGPT/Slack/Discord/Gmail) where focused textarea swallows plain End!
-            match = new LocalFastMatch(true, "Sayfanın en altına iniliyor.",
+            match = new LocalFastMatch(true, F("fp_scroll_bottom"),
                 new()
                 {
-                    new DesktopAction { Type = "scroll", Direction = "down", DeltaY = 2600, Description = "Scroll to bottom" },
-                    new DesktopAction { Type = "scroll", Direction = "down", DeltaY = 2600, Description = "Scroll to bottom (settle)" }
+                    new DesktopAction { Type = "scroll", Direction = "down", DeltaY = 2600, Description = F("fp_scroll_bottom") },
+                    new DesktopAction { Type = "scroll", Direction = "down", DeltaY = 2600, Description = F("fp_scroll_bottom") }
                 });
             return true;
         }
 
         if (ScrollTopFastRegex.IsMatch(lower))
         {
-            match = new LocalFastMatch(true, "Sayfanın en üstüne çıkılıyor.",
+            match = new LocalFastMatch(true, F("fp_scroll_top"),
                 new()
                 {
-                    new DesktopAction { Type = "scroll", Direction = "up", DeltaY = 2600, Description = "Scroll to top" },
-                    new DesktopAction { Type = "scroll", Direction = "up", DeltaY = 2600, Description = "Scroll to top (settle)" }
+                    new DesktopAction { Type = "scroll", Direction = "up", DeltaY = 2600, Description = F("fp_scroll_top") },
+                    new DesktopAction { Type = "scroll", Direction = "up", DeltaY = 2600, Description = F("fp_scroll_top") }
                 });
             return true;
         }
@@ -328,8 +397,8 @@ public sealed class LocalFastPathExecutor
         if (ScrollUpFastRegex.IsMatch(lower))
         {
             int mag = (lower.Contains("hızlı") || lower.Contains("çok")) ? 1200 : (lower.Contains("biraz") ? 420 : 720);
-            match = new LocalFastMatch(true, "Yukarı kaydırıldı.",
-                new() { new DesktopAction { Type = "scroll", Direction = "up", DeltaY = mag, Description = "scroll up" } });
+            match = new LocalFastMatch(true, F("fp_scroll_up"),
+                new() { new DesktopAction { Type = "scroll", Direction = "up", DeltaY = mag, Description = F("step_scroll_up") } });
             return true;
         }
 
@@ -342,8 +411,8 @@ public sealed class LocalFastPathExecutor
                 return false;
             }
             int mag = (lower.Contains("hızlı") || lower.Contains("çok")) ? 1200 : (lower.Contains("biraz") ? 420 : 720);
-            match = new LocalFastMatch(true, "Aşağı kaydırıldı.",
-                new() { new DesktopAction { Type = "scroll", Direction = "down", DeltaY = mag, Description = "scroll down" } });
+            match = new LocalFastMatch(true, F("fp_scroll_down"),
+                new() { new DesktopAction { Type = "scroll", Direction = "down", DeltaY = mag, Description = F("step_scroll_down") } });
             return true;
         }
 
@@ -390,8 +459,9 @@ public sealed class LocalFastPathExecutor
     /// Compact, universal 12-language $0 fast-path matcher (DE, FR, ES, IT, PT, RU, HY, AR, ZH, JA)
     /// giving every supported language the exact same <10ms / $0 responsiveness on core desktop shortcuts!
     /// </summary>
-    private static bool TryMatchMultilingualCoreFastPath(string lower, out LocalFastMatch match)
+    private static bool TryMatchMultilingualCoreFastPath(string lower, string lang, out LocalFastMatch match)
     {
+        string F(string key) => Localization.LocalizationService.GetForLanguage(lang, key);
         match = new LocalFastMatch(false, "", new());
         if (string.IsNullOrWhiteSpace(lower) || lower.Length > 48) return false;
 
@@ -407,37 +477,37 @@ public sealed class LocalFastPathExecutor
 
         // 2. Browser Navigation: Back / Forward / Refresh / New Tab / Close Tab / Reopen Tab
         if (lower is "zurück" or "geh zurück" or "retour" or "revenir en arrière" or "atrás" or "volver" or "indietro" or "voltar" or "назад" or "ետ" or "رجوع" or "后退" or "返回" or "戻る")
-        { match = new(true, "Alt+Left", new() { new DesktopAction { Type = "hotkey", Keys = new() { "Alt", "Left" } } }); return true; }
+        { match = new(true, F("fp_back"), new() { new DesktopAction { Type = "hotkey", Keys = new() { "Alt", "Left" } } }); return true; }
         if (lower is "vorwärts" or "avancer" or "adelante" or "avanti" or "avançar" or "вперёд" or "вперед" or "առաջ" or "للأمام" or "前进" or "進む")
-        { match = new(true, "Alt+Right", new() { new DesktopAction { Type = "hotkey", Keys = new() { "Alt", "Right" } } }); return true; }
+        { match = new(true, F("fp_forward"), new() { new DesktopAction { Type = "hotkey", Keys = new() { "Alt", "Right" } } }); return true; }
         if (lower is "aktualisieren" or "neu laden" or "actualiser" or "rafraîchir" or "actualizar" or "recargar" or "aggiorna" or "atualizar" or "обновить" or "обнови страницу" or "թարմացնել" or "تحديث" or "刷新" or "更新" or "リロード")
-        { match = new(true, "F5", new() { new DesktopAction { Type = "hotkey", Keys = new() { "F5" } } }); return true; }
+        { match = new(true, F("fp_refresh"), new() { new DesktopAction { Type = "hotkey", Keys = new() { "F5" } } }); return true; }
         if (lower is "neuer tab" or "neuen tab öffnen" or "nouvel onglet" or "nueva pestaña" or "nuova scheda" or "nova aba" or "новая вкладка" or "открой новую вкладку" or "նոր ներդիր" or "تبويب جديد" or "新标签页" or "打开新标签页" or "新しいタブ" or "新しいタブを開く")
-        { match = new(true, "Ctrl+T", new() { new DesktopAction { Type = "hotkey", Keys = new() { "Ctrl", "T" } } }); return true; }
+        { match = new(true, F("fp_new_tab"), new() { new DesktopAction { Type = "hotkey", Keys = new() { "Ctrl", "T" } } }); return true; }
         if (lower is "tab schließen" or "fermer l'onglet" or "cerrar pestaña" or "chiudi scheda" or "fechar aba" or "закрыть вкладку" or "закрой вкладку" or "փակել ներդիրը" or "إغلاق التبويب" or "关闭标签页" or "タブを閉じる")
-        { match = new(true, "Ctrl+W", new() { new DesktopAction { Type = "hotkey", Keys = new() { "Ctrl", "W" } } }); return true; }
+        { match = new(true, F("fp_closing_tab"), new() { new DesktopAction { Type = "hotkey", Keys = new() { "Ctrl", "W" } } }); return true; }
 
         // 3. Volume Up / Down / Mute
         if (lower is "lauter" or "ton lauter" or "monter le son" or "monte le son" or "subir volumen" or "subir el volumen" or "alza il volume" or "aumentar volume" or "громче" or "прибавь громкость" or "բարձրացրու ձայնը" or "ارفع الصوت" or "调大音量" or "音量大一点" or "音量を上げて" or "音量を上げる")
-        { match = new(true, "Volume +", new() { new DesktopAction { Type = "volume_up" } }); return true; }
+        { match = new(true, F("fp_vol_up"), new() { new DesktopAction { Type = "volume_up" } }); return true; }
         if (lower is "leiser" or "ton leiser" or "baisser le son" or "baisse le son" or "bajar volumen" or "bajar el volumen" or "abbassa il volume" or "diminuir volume" or "тише" or "убавь громкость" or "իջեցրու ձայնը" or "اخفض الصوت" or "调小音量" or "音量小一点" or "音量を下げて" or "音量を下げる")
-        { match = new(true, "Volume -", new() { new DesktopAction { Type = "volume_down" } }); return true; }
+        { match = new(true, F("fp_vol_down"), new() { new DesktopAction { Type = "volume_down" } }); return true; }
         if (lower is "stumm" or "stummschalten" or "muet" or "couper le son" or "silenciar" or "muto" or "silenciar som" or "выключи звук" or "без звука" or "անջատիր ձայնը" or "كتم الصوت" or "静音" or "ミュート")
-        { match = new(true, "Mute", new() { new DesktopAction { Type = "volume_mute" } }); return true; }
+        { match = new(true, F("fp_vol_mute"), new() { new DesktopAction { Type = "volume_mute" } }); return true; }
 
         // 4. Scroll Down / Up
         if (lower is "runterscrollen" or "nach unten scrollen" or "descendre" or "défiler vers le bas" or "bajar" or "desplazar abajo" or "scorri giù" or "rolar para baixo" or "прокрути вниз" or "пролистай вниз" or "իջեցրու էջը" or "مرر لأسفل" or "向下滚动" or "往下滑" or "下にスクロール" or "下へスクロール" or "スクロールダウン")
-        { match = new(true, "Scroll down", new() { new DesktopAction { Type = "scroll", Direction = "down", DeltaY = 720 } }); return true; }
+        { match = new(true, F("fp_scroll_down"), new() { new DesktopAction { Type = "scroll", Direction = "down", DeltaY = 720 } }); return true; }
         if (lower is "hochscrollen" or "nach oben scrollen" or "monter" or "défiler vers le haut" or "subir" or "desplazar arriba" or "scorri su" or "rolar para cima" or "прокрути вверх" or "пролистай вверх" or "բարձրացրու էջը" or "مرر لأعلى" or "向上滚动" or "往上滑" or "上にスクロール" or "上へスクロール" or "スクロールアップ")
-        { match = new(true, "Scroll up", new() { new DesktopAction { Type = "scroll", Direction = "up", DeltaY = 720 } }); return true; }
+        { match = new(true, F("fp_scroll_up"), new() { new DesktopAction { Type = "scroll", Direction = "up", DeltaY = 720 } }); return true; }
 
         // 5. Media Play / Pause & Maximize
         if (lower is "pausieren" or "video pausieren" or "mettre en pause" or "pausar" or "pausar video" or "metti in pausa" or "пауза" or "поставь на паузу" or "դադար" or "إيقاف مؤقت" or "暂停" or "暂停播放" or "一時停止")
-        { match = new(true, "Pause media", new() { new DesktopAction { Type = "media_state", Text = "pause" } }); return true; }
+        { match = new(true, F("step_media_pause"), new() { new DesktopAction { Type = "media_state", Text = "pause" } }); return true; }
         if (lower is "abspielen" or "weiter abspielen" or "lire" or "reprendre" or "reproducir" or "riproduci" or "reproduzir" or "воспроизвести" or "продолжи воспроизведение" or "նվագարկել" or "تشغيل" or "播放" or "继续播放" or "再生")
-        { match = new(true, "Play media", new() { new DesktopAction { Type = "media_state", Text = "play" } }); return true; }
+        { match = new(true, F("step_media_play"), new() { new DesktopAction { Type = "media_state", Text = "play" } }); return true; }
         if (lower is "maximieren" or "vollbild" or "agrandir" or "plein écran" or "maximizar" or "pantalla completa" or "ingrandisci" or "развернуть" or "на весь экран" or "մեծացնել" or "تكبير النافذة" or "最大化" or "全屏" or "最大化して" or "全画面")
-        { match = new(true, "Maximize window", new() { new DesktopAction { Type = "maximize_window" } }); return true; }
+        { match = new(true, F("msg_window_maximized"), new() { new DesktopAction { Type = "maximize_window" } }); return true; }
 
         return false;
     }

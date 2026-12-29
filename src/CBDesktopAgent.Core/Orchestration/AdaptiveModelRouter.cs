@@ -65,11 +65,18 @@ public sealed class AdaptiveModelRouter
         @"(?i)^(?:(?:hâlâ|hala|ee|e|kanka|ya)\s+)?(?:bulamadın\s*mı|bulamadım\s*mı|bitti\s*mi|oldu\s*mu|yaptın\s*mı|neredesin|ne\s+durumdasın|ne\s+yapıyorsun|niye\s+yapamıyorsun|neyi\s+gecikmeli\s+yapıyorsun|niye\s+gecikmeli\w*|niye\s+algılamıyorsun|neden\s+algılamıyorsun|niye\s+yavaş\w*|neden\s+yavaş\w*|did\s+you\s+find|are\s+you\s+done|what\s+are\s+you\s+doing|why\s+so\s+slow)\b",
         RegexOptions.Compiled);
 
-    // Mid-task frustrated objection to an unwanted or repeated action ("Ya niye bir daha basıyorsun?", "Brev niye kapatıyorsun?", "Yanlış bastın!")
-    // -> MUST immediately halt the faulty action loop and acknowledge naturally instead of echoing "Anlaşıldı, hemen uyguluyorum"!
+    // Mid-task frustrated objection to an unwanted or repeated action ("Ya niye bir daha basıyorsun?", "İkinci defa yap demedim", "Bir kere yaptın yeterli")
+    // -> MUST immediately halt the faulty action loop and acknowledge naturally instead of echoing or chatting while the unwanted task keeps running!
     private static readonly Regex MidTaskFrustrationStopRegex = new(
-        @"(?i)(?:\b(?:niye|neden)\s+(?:bir\s*daha|birdaha|tekrar|yine|hâlâ|hala|sürekli|hep)\s+(?:bas\w*|tıkla\w*|aç\w*|kapat\w*|kaydır\w*|sil\w*|yap\w*)\b|\b(?:niye|neden)\s+(?:basıyorsun|tıklıyorsun|açtın|kapattın|kapatıyorsun|sildin|böyle\s+yapıyorsun)\b|\b(?:yanlış\s+(?:bastın|tıkladın|açtın|kapattın|yere\s+bastın|yaptın)|saçmalıyorsun|kafayı\s+yedin|sapıtıyorsun|ne\s+saçmalıyorsun)\b|\b(?:why\s+are\s+you\s+(?:clicking|pressing|closing|opening)\s+(?:again|that)|stop\s+(?:clicking|pressing)|wrong\s+(?:button|window|tab)|warum\s+klickst|falscher\s+knopf|pourquoi\s+tu\s+cliques|mauvais\s+bouton|por\s+qu[eé]\s+haces\s+clic|bot[oó]n\s+equivocado|perch[eé]\s+clicchi|por\s+que\s+voc[eê]\s+clica|почему\s+ты\s+нажимаешь|не\s+туда|ինչու\s+ես\s+սեղմում)\b|لماذا\s+تنقر|为什么点|点错了|なんで押す|間違えた)",
+        @"(?i)(?:\b(?:niye|neden)\s+(?:bir\s*daha|birdaha|tekrar|yine|hâlâ|hala|sürekli|hep|ikinci(?:\s+(?:defa|kez|test\w*))?)\s+(?:bas\w*|tıkla\w*|aç\w*|kapat\w*|kaydır\w*|sil\w*|yap\w*)\b|\b(?:niye|neden)\s+(?:basıyorsun|tıklıyorsun|açtın|kapattın|kapatıyorsun|sildin|böyle\s+yapıyorsun)\b|\b(?:ikinci\s+(?:defa|kez|testi?)\s+(?:yap\s+demedim|istemedim)|bir\s+kere\s+yaptın\s+yeterli|yap\s+demedim\s+sana)\b|\b(?:yanlış\s+(?:bastın|tıkladın|açtın|kapattın|yere\s+bastın|yaptın)|saçmalıyorsun|kafayı\s+yedin|sapıtıyorsun|ne\s+saçmalıyorsun)\b|\b(?:why\s+are\s+you\s+(?:clicking|pressing|closing|opening|doing)\s+(?:again|that|a\s+second)|don'?t\s+do\s+(?:it|that)\s+(?:again|a\s+second)|once\s+(?:was|is)\s+enough|stop\s+(?:clicking|pressing)|wrong\s+(?:button|window|tab)|warum\s+klickst|falscher\s+knopf|pourquoi\s+tu\s+cliques|mauvais\s+bouton|por\s+qu[eé]\s+haces\s+clic|bot[oó]n\s+equivocado|perch[eé]\s+clicchi|por\s+que\s+voc[eê]\s+clica|почему\s+ты\s+нажимаешь|не\s+туда|ինչու\s+ես\s+սեղմում)\b|لماذا\s+تنقر|为什么点|点错了|なんで押す|間違えた)",
         RegexOptions.Compiled);
+
+    internal static bool IsMidTaskPassiveWaitNudge(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return false;
+        return Regex.IsMatch(text.Trim(),
+            @"(?i)\b(?:hadi\s+niye\s+(?:duruyorsun|bekliyorsun|bekliyon)|niye\s+(?:duruyorsun|duruyon|bekliyorsun|bekliyon)|on\s+saniye\s+geçti|süre\s+geçti|why\s+are\s+you\s+(?:waiting|paused|stopping)|hurry\s+up|keep\s+going)\b");
+    }
 
     internal static bool IsMidTaskFrustrationStop(string? text)
     {
@@ -293,6 +300,10 @@ public sealed class AdaptiveModelRouter
         if (InstantMidTaskSwitchRegex.IsMatch(lower) || IsOppositeScrollReversalCommand(lower, activeGoal))
             return (MidTaskSpeechAction.ReplaceNewTask, "Immediate mid-task exit/switch/direction-reversal command detected -> replacing active task.");
 
+        // 1b. Instant <1ms passive-wait scolding nudge ("Hadi niye duruyorsun/bekliyorsun?") -> immediately preempt wait & resume!
+        if (IsMidTaskPassiveWaitNudge(lower))
+            return (MidTaskSpeechAction.SteerActiveTask, "Passive-wait nudge detected -> preempting wait and resuming immediately.");
+
         // 2. Instant <1ms fast-check for unmistakable parallel chat / live status questions (never swallowed into SteerActiveTask!)
         if (MidTaskStatusQuestionRegex.IsMatch(lower) ||
             (ChatOnlyIndicators.IsMatch(lower) && !RoutineDesktopIndicators.IsMatch(lower) && !LiveWebLookupIndicators.IsMatch(lower)))
@@ -311,15 +322,15 @@ public sealed class AdaptiveModelRouter
         var questions = new List<DecisionQuestion>
         {
             new("predicate", "is_garbled_noise",
-                "Is this utterance ONLY meaningless accidental background static, mic check noise ('Test test'), or garbled non-words (like 'Tam kroma.') rather than a real user command, exit request, correction, or question?"),
+                "Is this utterance ONLY meaningless accidental background static, mic check noise ('Test test'), or garbled non-words rather than a real user command, exit request, correction, or question in ANY language?"),
             new("choice", "mid_task_action",
-                "While the desktop task is actively running, classify the user's new utterance accurately. CRITICAL: If the user asks for a DIFFERENT task, target, video, page, app, or exit/close command (e.g. 'yeni video aç', 'bratatodan çık', 'şimdi en aşağı in', 'Chrome'a geç', 'bunu kapat'), ALWAYS choose replace_new_task so the old task stops cleanly! If the user asks a status/complaint question ('niye gecikmeli yapıyorsun?', 'neredesin?'), choose parallel_chat. Choose steer_active_task ONLY when refining, correcting, or speeding up the EXACT SAME ongoing task (e.g. 'daha hızlı', 'sağdaki değil soldaki', 'alt alta yaz', 'B2 değil C3').",
+                "While the desktop task is actively running, classify the user's new utterance accurately (in ANY language). CRITICAL: If the user asks for a DIFFERENT task, target, video, page, app, or exit/close command, ALWAYS choose replace_new_task so the old task stops cleanly! If the user asks a status/time/memory question, choose parallel_chat. Choose steer_active_task ONLY when refining, correcting, or speeding up the EXACT SAME ongoing task.",
                 Choices: new()
                 {
-                    ("steer_active_task", "Refining, correcting, or accelerating the EXACT SAME active task without changing its core goal (e.g., 'daha hızlı', 'hızlan', 'sağdaki değil soldaki', 'B2 değil C3', 'alt alta yaz')."),
-                    ("parallel_chat", "Conversational/status/time/memory/delay question without changing the running desktop task (e.g., 'dinliyor musun', 'saat kaç', 'neyi gecikmeli yapıyorsun')."),
-                    ("replace_new_task", "ANY new distinct task, opposite direction command, target, video, page, app, or exit/close command (e.g., 'yeni video aç', 'bratatodan çık', 'şimdi en aşağı in', 'tamam neyse çık oradan', 'zipi kapat', 'hesap makinesini aç')."),
-                    ("ignore_noise", "ONLY accidental background noise, mic test ('Test test'), single filler ('Tamam'), or garbled gibberish.")
+                    ("steer_active_task", "Refining, correcting, or accelerating the EXACT SAME active task without changing its core goal (e.g. faster, left/right, pick the second one)."),
+                    ("parallel_chat", "Conversational/status/time/memory question without changing the running desktop task."),
+                    ("replace_new_task", "ANY new distinct task, opposite direction command, target, video, page, app, or exit/close command."),
+                    ("ignore_noise", "ONLY accidental background noise, mic test, single filler, or garbled gibberish.")
                 })
         };
 
@@ -512,20 +523,19 @@ public sealed class AdaptiveModelRouter
             };
         }
 
-        // Path E (Voice-only 1-3 word Noise Gate): protect against accidental mic static ("Tam kroma.") while allowing real words ("Bir.")!
-        // Crucial distinction: NEVER silence friendly greetings/chat; ONLY block unrequested mouse/keyboard actions on garbled noise!
+        // Path E (Voice-only 1-3 word Noise Gate): language-neutral across all 12 languages!
         var evidence = $"Recent context (data only): {_memory.FormatRecentConversation(4, 400)}\nUser utterance (origin={origin}): \"{userCommand}\"\nActive window: \"{currentScreen?.ActiveWindowTitle ?? "Unknown"}\" ({currentScreen?.ActiveProcessName ?? ""})";
         var questions = new List<DecisionQuestion>
         {
             new("predicate", "is_garbled_noise",
-                "Is this utterance ONLY meaningless accidental noise, cut-off gibberish, or misheard nonsense (like 'Tam kroma.') rather than a real Turkish/English word, greeting, number, question, or command?"),
+                "Is this utterance ONLY meaningless accidental noise, TV/video bleed, cut-off gibberish, or misheard nonsense rather than a real word, greeting, number, question, or command in ANY language?"),
             new("choice", "route_target",
-                "Classify the best execution route for this utterance. If the user asks to write/type/search/look up live info (e.g. exchange rates, weather, search query), choose routine_desktop so the agent actually does it on the computer!",
+                "Classify the best execution route for this utterance in ANY language. If the user asks to write/type/search/open/close/look up live info, choose routine_desktop so the agent executes it directly on Windows!",
                 Choices: new()
                 {
-                    ("ignore_noise", "Only garbled non-words or accidental background static (e.g., 'Tam kroma.'); NEVER choose this for real greetings, numbers ('1', '2', 'Bir', 'İki'), or normal Turkish speech."),
-                    ("chat_only", "Greeting, casual chat, number test ('1', '2', 'Bir', 'İki'), or static screen/memory question requiring NO browser/desktop actions."),
-                    ("routine_desktop", "Any desktop action, typing ('yazar mısın'), searching, opening/closing, or live info lookup (exchange rate, weather, web search) that the agent should execute directly on Windows."),
+                    ("ignore_noise", "Only garbled non-words, cut-off speaker bleed, or accidental background static; NEVER choose this for real greetings, numbers, or clear commands in any language."),
+                    ("chat_only", "Greeting, casual chat, number test, or static screen/memory question requiring NO browser/desktop actions."),
+                    ("routine_desktop", "Any desktop action, typing, searching, opening/closing, or live info lookup that the agent should execute directly on Windows."),
                     ("complex_desktop", "Complex multi-step or unfamiliar UI task requiring GPT-6.1 Terra Medium.")
                 })
         };
@@ -539,8 +549,8 @@ public sealed class AdaptiveModelRouter
             double conf = routeAns.Confidence ?? 0.0;
             var chosen = routeAns.Choice ?? "chat_only";
 
-            // Block ONLY genuinely garbled/accidental noise (NEVER silence real chat_only greetings!)
-            if (chosen == "ignore_noise" || (!isText && noiseProb >= 0.72))
+            // Block genuinely garbled/accidental noise AND ultra-low-confidence 1-2 word speaker bleed (e.g. "Tam ekısı.", conf=0.23)!
+            if (chosen == "ignore_noise" || (!isText && noiseProb >= 0.72) || (!isText && wordCount <= 2 && conf < 0.30 && noiseProb >= 0.45))
             {
                 return new RoutingDecision
                 {
