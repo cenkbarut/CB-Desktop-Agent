@@ -25,6 +25,7 @@ public sealed class WasapiAudioEngine : IDisposable
 
     private WasapiCapture? _micCapture;
     private MMDevice? _micDevice;
+    private volatile string? _activeMicDeviceId;
     private WasapiLoopbackCapture? _loopbackCapture;
     private readonly Queue<byte[]> _preSpeechRing = new();
     private int _preSpeechBytes;
@@ -98,21 +99,30 @@ public sealed class WasapiAudioEngine : IDisposable
         }
     }
 
-    private void OnAudioDeviceTopologyChanged(DataFlow? flow, string? deviceId)
+    private void OnAudioDeviceTopologyChanged(DataFlow? flow, string? deviceId, DeviceState? newState = null)
     {
         if (_disposed) return;
-        bool affectsMic = flow is null or DataFlow.Capture;
-        bool affectsSys = flow is null or DataFlow.Render;
 
-        if (affectsMic && _micDesiredRunning &&
-            (string.IsNullOrWhiteSpace(_settings.SelectedMicrophoneDeviceId) ||
-             string.IsNullOrEmpty(deviceId) ||
-             string.Equals(_settings.SelectedMicrophoneDeviceId, deviceId, StringComparison.OrdinalIgnoreCase)))
+        // Only restart a healthy running microphone when:
+        // 1) Windows changed the default Capture endpoint while using System Default, OR
+        // 2) The changed deviceId IS our currently active or selected microphone, OR
+        // 3) The microphone is currently down and a device just became Active!
+        // Never tear down an active mic because an unrelated HDMI monitor or Bluetooth speaker changed state!
+        if (_micDesiredRunning)
         {
-            ScheduleMicRecovery(immediateRestart: true);
+            string? activeId = _activeMicDeviceId;
+            string selectedId = _settings.SelectedMicrophoneDeviceId ?? string.Empty;
+            bool isTargetMic = !string.IsNullOrEmpty(deviceId) &&
+                ((!string.IsNullOrEmpty(activeId) && string.Equals(activeId, deviceId, StringComparison.OrdinalIgnoreCase)) ||
+                 (!string.IsNullOrEmpty(selectedId) && string.Equals(selectedId, deviceId, StringComparison.OrdinalIgnoreCase)));
+            bool defaultCaptureSwitched = flow == DataFlow.Capture && string.IsNullOrWhiteSpace(selectedId);
+            bool micOfflineAndDeviceAppeared = !IsMicrophoneRunning && newState is null or DeviceState.Active;
+
+            if (defaultCaptureSwitched || isTargetMic || micOfflineAndDeviceAppeared)
+                ScheduleMicRecovery(immediateRestart: true);
         }
 
-        if (affectsSys && _sysDesiredRunning)
+        if (_sysDesiredRunning && (flow == DataFlow.Render || (!IsSystemAudioRunning && newState is null or DeviceState.Active)))
         {
             ScheduleSystemRecovery(immediateRestart: true);
         }
@@ -123,19 +133,19 @@ public sealed class WasapiAudioEngine : IDisposable
         public void OnDeviceStateChanged(string deviceId, DeviceState newState)
         {
             if (newState is DeviceState.Active or DeviceState.Unplugged or DeviceState.Disabled or DeviceState.NotPresent)
-                owner.OnAudioDeviceTopologyChanged(null, deviceId);
+                owner.OnAudioDeviceTopologyChanged(null, deviceId, newState);
         }
 
         public void OnDeviceAdded(string pwstrDeviceId)
-            => owner.OnAudioDeviceTopologyChanged(null, pwstrDeviceId);
+            => owner.OnAudioDeviceTopologyChanged(null, pwstrDeviceId, DeviceState.Active);
 
         public void OnDeviceRemoved(string deviceId)
-            => owner.OnAudioDeviceTopologyChanged(null, deviceId);
+            => owner.OnAudioDeviceTopologyChanged(null, deviceId, DeviceState.NotPresent);
 
         public void OnDefaultDeviceChanged(DataFlow flow, Role role, string defaultDeviceId)
         {
             if (role is Role.Console or Role.Multimedia)
-                owner.OnAudioDeviceTopologyChanged(flow, defaultDeviceId);
+                owner.OnAudioDeviceTopologyChanged(flow, defaultDeviceId, DeviceState.Active);
         }
 
         public void OnPropertyValueChanged(string pwstrDeviceId, PropertyKey key) { }
@@ -420,6 +430,7 @@ public sealed class WasapiAudioEngine : IDisposable
                 device ??= GetPreferredCaptureDevice(enumerator);
 
                 _micDevice = device;
+                _activeMicDeviceId = device.ID;
                 _micCapture = new WasapiCapture(device);
                 _micCapture.DataAvailable += OnMicDataAvailable;
                 _micCapture.RecordingStopped += OnMicRecordingStopped;
@@ -464,6 +475,7 @@ public sealed class WasapiAudioEngine : IDisposable
         }
         _micDevice?.Dispose();
         _micDevice = null;
+        _activeMicDeviceId = null;
         bool wasRunning = IsMicrophoneRunning;
         IsMicrophoneRunning = false;
         _micSpeaking = false;

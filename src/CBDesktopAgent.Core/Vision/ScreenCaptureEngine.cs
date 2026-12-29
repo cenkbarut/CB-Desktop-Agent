@@ -38,7 +38,7 @@ public sealed class ScreenCaptureEngine : IDisposable
     private long _screenEpoch;
     private IntPtr _watcherLastHwnd;
     private string _watcherLastTitle = string.Empty;
-    private ulong _watcherLastHash;
+    private byte[]? _watcherLastProbeRgb;
     private ExternalWindowIdentity _lastExternal = new(IntPtr.Zero, string.Empty, string.Empty);
     private OcrEngine? _ocrEngine;
 
@@ -191,17 +191,22 @@ public sealed class ScreenCaptureEngine : IDisposable
         if (!changed)
         {
             var bounds = ResolveCaptureBounds();
-            if (bounds.Width > 0 && bounds.Height > 0 && TryCaptureDownscaledProbeHash(bounds, out ulong hash))
+            if (bounds.Width > 0 && bounds.Height > 0 && TryCaptureAdaptiveProbeRgb(bounds, out var curRgb))
             {
-                if (_watcherLastHash != 0 && System.Numerics.BitOperations.PopCount(hash ^ _watcherLastHash) >= 10)
+                bool highSensitivity = _currentMode is AgentVisualState.Acting or AgentVisualState.Thinking;
+                if (_watcherLastProbeRgb != null &&
+                    EvaluateAdaptiveProbeChange(_watcherLastProbeRgb, curRgb, highSensitivity).Changed)
+                {
                     changed = true;
-                _watcherLastHash = hash;
+                }
+                _watcherLastProbeRgb = curRgb;
             }
         }
         else
         {
             _watcherLastHwnd = hwnd;
             _watcherLastTitle = title;
+            _watcherLastProbeRgb = null;
         }
 
         if (changed)
@@ -1414,26 +1419,157 @@ public sealed class ScreenCaptureEngine : IDisposable
     /// Zero-4K-allocation screen probe: uses GDI StretchBlt directly from the desktop DC into a 16x9 bitmap
     /// (~432 bytes instead of 25 MB/tick on 4K displays!) to compute a 64-bit perceptual dHash cheaply.
     /// </summary>
-    internal static bool TryCaptureDownscaledProbeHash(Rectangle bounds, out ulong hash)
+    internal const int AdaptiveProbeWidth = 64;
+    internal const int AdaptiveProbeHeight = 36;
+    internal const int AdaptiveProbeByteCount = AdaptiveProbeWidth * AdaptiveProbeHeight * 3;
+
+    internal readonly record struct AdaptiveProbeDiff(
+        bool Changed,
+        int ChangedCells,
+        int PeakClusterCells,
+        int MaxRgbDelta);
+
+    /// <summary>
+    /// Evaluates a compact 64x36 HALFTONE-averaged RGB probe frame (~6.9 KB vs 25 MB 4K bitmap = 99.97% savings).
+    /// Detects:
+    /// 1) Broad visual shifts across the desktop,
+    /// 2) Small UI elements (buttons, badges, validation banners, Windows Toast popups via localized 3x3 cluster density),
+    /// 3) Pure color transitions at identical luminance (e.g. red #D32F2F -> green #388E3C) via per-channel RGB delta,
+    /// while staying immune to 1px blinking carets and subtle subpixel jitter!
+    /// </summary>
+    internal static AdaptiveProbeDiff EvaluateAdaptiveProbeChange(
+        ReadOnlySpan<byte> prevRgb,
+        ReadOnlySpan<byte> curRgb,
+        bool highSensitivity = true)
     {
-        hash = 0;
+        if (prevRgb.Length != AdaptiveProbeByteCount || curRgb.Length != AdaptiveProbeByteCount)
+            return new AdaptiveProbeDiff(false, 0, 0, 0);
+
+        // Per-cell RGB Manhattan threshold (|dR|+|dG|+|dB|):
+        // High sensitivity (Acting/Thinking): 38 (~12.7 per channel avg) catches subtle badges/buttons/color flips.
+        // Normal/Idle: 48 (~16 per channel avg) avoids waking on slight compression/subpixel noise.
+        int rgbThreshold = highSensitivity ? 38 : 48;
+        int cellCount = AdaptiveProbeWidth * AdaptiveProbeHeight;
+        Span<byte> mask = stackalloc byte[cellCount];
+
+        int changedCells = 0;
+        int maxDelta = 0;
+        for (int i = 0; i < cellCount; i++)
+        {
+            int off = i * 3;
+            int delta = Math.Abs(prevRgb[off] - curRgb[off]) +
+                        Math.Abs(prevRgb[off + 1] - curRgb[off + 1]) +
+                        Math.Abs(prevRgb[off + 2] - curRgb[off + 2]);
+            if (delta > maxDelta) maxDelta = delta;
+            if (delta >= rgbThreshold)
+            {
+                mask[i] = 1;
+                changedCells++;
+            }
+        }
+
+        if (changedCells == 0)
+            return new AdaptiveProbeDiff(false, 0, 0, maxDelta);
+
+        // Localized 3x3 neighborhood density: distinguishes real small UI controls/toasts (>=2 adjacent changed cells)
+        // from an isolated 1-cell cursor blink or single-digit clock tick.
+        int peakCluster = 0;
+        for (int y = 0; y < AdaptiveProbeHeight; y++)
+        {
+            int rowOff = y * AdaptiveProbeWidth;
+            for (int x = 0; x < AdaptiveProbeWidth; x++)
+            {
+                if (mask[rowOff + x] == 0) continue;
+                int local = 0;
+                int y0 = Math.Max(0, y - 1), y1 = Math.Min(AdaptiveProbeHeight - 1, y + 1);
+                int x0 = Math.Max(0, x - 1), x1 = Math.Min(AdaptiveProbeWidth - 1, x + 1);
+                for (int yy = y0; yy <= y1; yy++)
+                {
+                    int r = yy * AdaptiveProbeWidth;
+                    for (int xx = x0; xx <= x1; xx++)
+                        local += mask[r + xx];
+                }
+                if (local > peakCluster) peakCluster = local;
+            }
+        }
+
+        int globalMinCells = highSensitivity ? 4 : 7;
+        bool localizedHit = peakCluster >= (highSensitivity ? 2 : 3) && maxDelta >= (highSensitivity ? 54 : 72);
+        bool strongSingleCellColorFlip = highSensitivity && maxDelta >= 135; // e.g. tiny 30x30 red->green status indicator
+        bool changed = changedCells >= globalMinCells || localizedHit || strongSingleCellColorFlip;
+        return new AdaptiveProbeDiff(changed, changedCells, peakCluster, maxDelta);
+    }
+
+    /// <summary>
+    /// Extracts a 64x36 area-averaged RGB buffer from an in-memory Bitmap (for deterministic testing &amp; offline verification).
+    /// </summary>
+    internal static unsafe byte[] ExtractAdaptiveProbeRgbFromBitmap(Bitmap source)
+    {
+        using var scaled = new Bitmap(AdaptiveProbeWidth, AdaptiveProbeHeight, PixelFormat.Format24bppRgb);
+        using (var g = Graphics.FromImage(scaled))
+        {
+            g.InterpolationMode = InterpolationMode.HighQualityBilinear;
+            g.PixelOffsetMode = PixelOffsetMode.Half;
+            g.DrawImage(source, 0, 0, AdaptiveProbeWidth, AdaptiveProbeHeight);
+        }
+        return CopyBitmap24ToTightRgb(scaled);
+    }
+
+    private static unsafe byte[] CopyBitmap24ToTightRgb(Bitmap bmp)
+    {
+        int w = bmp.Width;
+        int h = bmp.Height;
+        var rgb = new byte[w * h * 3];
+        var rect = new Rectangle(0, 0, w, h);
+        var data = bmp.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+        try
+        {
+            byte* basePtr = (byte*)data.Scan0;
+            int stride = data.Stride;
+            int dst = 0;
+            for (int y = 0; y < h; y++)
+            {
+                byte* row = basePtr + y * stride;
+                for (int x = 0; x < w; x++)
+                {
+                    int off = x * 3;
+                    rgb[dst++] = row[off + 2]; // R
+                    rgb[dst++] = row[off + 1]; // G
+                    rgb[dst++] = row[off];     // B
+                }
+            }
+        }
+        finally
+        {
+            bmp.UnlockBits(data);
+        }
+        return rgb;
+    }
+
+    /// <summary>
+    /// Captures a compact 64x36 HALFTONE-averaged RGB probe directly from the desktop GDI DC (~6.9 KB vs 25 MB 4K bitmap)
+    /// without allocating a full-resolution bitmap. Area-averaging HALFTONE prevents nearest-neighbor aliasing holes!
+    /// </summary>
+    internal static bool TryCaptureAdaptiveProbeRgb(Rectangle bounds, out byte[] rgb)
+    {
+        rgb = Array.Empty<byte>();
         if (bounds.Width <= 0 || bounds.Height <= 0) return false;
-        const int pw = 16, ph = 9;
         IntPtr srcDc = IntPtr.Zero;
         try
         {
-            using var tiny = new Bitmap(pw, ph, PixelFormat.Format24bppRgb);
+            using var probe = new Bitmap(AdaptiveProbeWidth, AdaptiveProbeHeight, PixelFormat.Format24bppRgb);
             bool blitted = false;
             srcDc = GetDC(IntPtr.Zero);
             if (srcDc != IntPtr.Zero)
             {
-                using (var g = Graphics.FromImage(tiny))
+                using (var g = Graphics.FromImage(probe))
                 {
                     IntPtr dstDc = g.GetHdc();
                     try
                     {
-                        SetStretchBltMode(dstDc, COLORONCOLOR);
-                        blitted = StretchBlt(dstDc, 0, 0, pw, ph, srcDc, bounds.Left, bounds.Top, bounds.Width, bounds.Height, SRCCOPY);
+                        SetStretchBltMode(dstDc, HALFTONE);
+                        SetBrushOrgEx(dstDc, 0, 0, IntPtr.Zero);
+                        blitted = StretchBlt(dstDc, 0, 0, AdaptiveProbeWidth, AdaptiveProbeHeight, srcDc, bounds.Left, bounds.Top, bounds.Width, bounds.Height, SRCCOPY);
                     }
                     finally
                     {
@@ -1443,31 +1579,7 @@ public sealed class ScreenCaptureEngine : IDisposable
             }
             if (!blitted) return false;
 
-            // Compute 64-bit dHash directly from the 16x9 GDI surface after ReleaseHdc (zero extra bitmap allocation!)
-            var luma = new byte[pw * ph];
-            int idx = 0;
-            for (int y = 0; y < ph; y++)
-            {
-                for (int x = 0; x < pw; x++)
-                {
-                    var c = tiny.GetPixel(x, y);
-                    luma[idx++] = (byte)((c.R * 30 + c.G * 59 + c.B * 11) / 100);
-                }
-            }
-            ulong h = 0;
-            int bit = 0;
-            for (int y = 0; y < 8; y++)
-            {
-                for (int x = 0; x < 8; x++)
-                {
-                    int colA = (x * 15) / 8;
-                    int colB = ((x + 1) * 15) / 8;
-                    if (luma[y * pw + colA] > luma[y * pw + colB])
-                        h |= 1UL << bit;
-                    bit++;
-                }
-            }
-            hash = h;
+            rgb = CopyBitmap24ToTightRgb(probe);
             return true;
         }
         catch { }
@@ -1476,6 +1588,52 @@ public sealed class ScreenCaptureEngine : IDisposable
             if (srcDc != IntPtr.Zero) ReleaseDC(IntPtr.Zero, srcDc);
         }
         return false;
+    }
+
+    /// <summary>
+    /// Computes a 64-bit dHash directly from the HALFTONE-averaged 64x36 probe surface (zero 4K bitmap allocation).
+    /// </summary>
+    internal static bool TryCaptureDownscaledProbeHash(Rectangle bounds, out ulong hash)
+    {
+        hash = 0;
+        if (!TryCaptureAdaptiveProbeRgb(bounds, out var rgb) || rgb.Length != AdaptiveProbeByteCount)
+            return false;
+
+        Span<byte> luma16x9 = stackalloc byte[16 * 9];
+        for (int gy = 0; gy < 9; gy++)
+        {
+            for (int gx = 0; gx < 16; gx++)
+            {
+                int sum = 0;
+                for (int dy = 0; dy < 4; dy++)
+                {
+                    int py = gy * 4 + dy;
+                    int rowOff = py * AdaptiveProbeWidth;
+                    for (int dx = 0; dx < 4; dx++)
+                    {
+                        int off = (rowOff + gx * 4 + dx) * 3;
+                        sum += (rgb[off] * 30 + rgb[off + 1] * 59 + rgb[off + 2] * 11) / 100;
+                    }
+                }
+                luma16x9[gy * 16 + gx] = (byte)(sum / 16);
+            }
+        }
+
+        ulong h = 0;
+        int bit = 0;
+        for (int y = 0; y < 8; y++)
+        {
+            for (int x = 0; x < 8; x++)
+            {
+                int colA = (x * 15) / 8;
+                int colB = ((x + 1) * 15) / 8;
+                if (luma16x9[y * 16 + colA] > luma16x9[y * 16 + colB])
+                    h |= 1UL << bit;
+                bit++;
+            }
+        }
+        hash = h;
+        return true;
     }
 
     internal static bool IsSystemShellWindow(IntPtr hwnd, string title, string procName)
@@ -1784,8 +1942,11 @@ public sealed class ScreenCaptureEngine : IDisposable
         try { Task.Run(StopAsync).Wait(1500); } catch { }
     }
 
-    private const int COLORONCOLOR = 3;
+    private const int HALFTONE = 4;
     private const uint SRCCOPY = 0x00CC0020;
+
+    [DllImport("gdi32.dll")]
+    private static extern bool SetBrushOrgEx(IntPtr hdc, int x, int y, IntPtr lppt);
 
     [DllImport("user32.dll")]
     private static extern bool IsIconic(IntPtr hWnd);

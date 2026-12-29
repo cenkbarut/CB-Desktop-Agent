@@ -372,12 +372,15 @@ public sealed class NativeInputEngine
         var plan = PlanKeystrokes(text, ch => VkKeyScanEx(ch, hkl), capsLockOn);
         if (plan.Count == 0) return;
 
-        // Tiered batching:
+        // Adaptive clipboard-free SendInput pacing:
         // - forceKeystrokes (typing tests/games): 4 INPUTs (~1-2 chars) per flush, 2ms pace.
-        // - normal mode (URLs, forms, paragraphs, zero clipboard): 48 INPUTs (~20-24 chars) per flush, 1ms inter-chunk pace.
-        int flushThreshold = forceKeystrokes ? 4 : 48;
+        // - short/medium normal text (<=120 chars, URLs/inputs): 48 INPUTs (~20-24 chars) per flush.
+        // - long paragraphs (>120 chars, zero clipboard mutation!): 96 INPUTs (~44-48 chars) per flush with 3ms
+        //   high-res micro-pace (avoids Windows' 15.6ms Task.Delay(1) timer quantization -> ~8x faster long typing!).
+        int flushThreshold = forceKeystrokes ? 4 : (plan.Count > 120 ? 96 : 48);
         var batch = new List<INPUT>(Math.Max(16, flushThreshold + 4));
         ushort shiftScan = MapScanCode(0x10, hkl);
+        int chunksFlushed = 0;
 
         async Task FlushBatchAsync(bool waitAfter)
         {
@@ -386,8 +389,26 @@ public sealed class NativeInputEngine
             if (GetForegroundWindow() != target.Hwnd) throw new InvalidOperationException("Keyboard target changed.");
             Dispatch(batch.ToArray());
             batch.Clear();
-            if (waitAfter)
-                await Task.Delay(forceKeystrokes ? 2 : 1, ct).ConfigureAwait(false);
+            chunksFlushed++;
+            if (!waitAfter) return;
+
+            if (forceKeystrokes)
+            {
+                await Task.Delay(2, ct).ConfigureAwait(false);
+            }
+            else
+            {
+                // 3ms high-precision inter-chunk breath lets Chromium/WinUI/Office drain input queues without
+                // paying 15.6ms/chunk Windows timer quantization (~110-150ms for 1,500 chars vs ~1,100ms!).
+                var paceSw = System.Diagnostics.Stopwatch.StartNew();
+                while (paceSw.Elapsed.TotalMilliseconds < 3.0)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    Thread.Sleep(0);
+                }
+                if ((chunksFlushed & 3) == 0)
+                    await Task.Yield();
+            }
         }
 
         for (int idx = 0; idx < plan.Count; idx++)

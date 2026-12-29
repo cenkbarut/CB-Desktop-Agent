@@ -746,6 +746,244 @@ public sealed class V220CompletionAndHardeningTests : IDisposable
         }
     }
 
+    // ─── 9. Independent Adversarial Verification: Adaptive Probe, Reflex FP Rate, NTFS Junction & Resource Stability ───
+
+    [DllImport("user32.dll")]
+    private static extern uint GetGuiResources(IntPtr hProcess, uint uiFlags);
+
+    [Fact]
+    public void AdaptiveProbe_DetectsSmallButtonToastAndPureColorFlip_WhileIgnoringBlinkingCaret()
+    {
+        using var baseBmp = new Bitmap(1920, 1080, PixelFormat.Format24bppRgb);
+        using (var g = Graphics.FromImage(baseBmp))
+        {
+            g.Clear(Color.FromArgb(24, 28, 36));
+            // Existing red button (#D32F2F, luma ~101)
+            using var redBrush = new SolidBrush(Color.FromArgb(211, 47, 47));
+            g.FillRectangle(redBrush, 600, 420, 88, 36);
+            // Existing tiny status dot (30x30 red)
+            g.FillRectangle(redBrush, 1200, 300, 32, 32);
+        }
+        var baseRgb = ScreenCaptureEngine.ExtractAdaptiveProbeRgbFromBitmap(baseBmp);
+
+        // 1. Small 88x36 button state change -> MUST detect
+        using (var btnBmp = (Bitmap)baseBmp.Clone())
+        {
+            using (var g = Graphics.FromImage(btnBmp))
+            using (var blueBrush = new SolidBrush(Color.FromArgb(40, 140, 255)))
+                g.FillRectangle(blueBrush, 900, 500, 88, 36);
+            var diff = ScreenCaptureEngine.EvaluateAdaptiveProbeChange(baseRgb, ScreenCaptureEngine.ExtractAdaptiveProbeRgbFromBitmap(btnBmp), highSensitivity: true);
+            Assert.True(diff.Changed, $"Small 88x36 button missed! cells={diff.ChangedCells}, peak={diff.PeakClusterCells}, maxDelta={diff.MaxRgbDelta}");
+        }
+
+        // 2. Windows Toast notification (360x110 bottom-right) -> MUST detect
+        using (var toastBmp = (Bitmap)baseBmp.Clone())
+        {
+            using (var g = Graphics.FromImage(toastBmp))
+            using (var toastBg = new SolidBrush(Color.FromArgb(45, 52, 66)))
+            using (var accent = new SolidBrush(Color.FromArgb(240, 240, 245)))
+            {
+                g.FillRectangle(toastBg, 1540, 910, 360, 110);
+                g.FillRectangle(accent, 1560, 930, 220, 18);
+            }
+            var diff = ScreenCaptureEngine.EvaluateAdaptiveProbeChange(baseRgb, ScreenCaptureEngine.ExtractAdaptiveProbeRgbFromBitmap(toastBmp), highSensitivity: true);
+            Assert.True(diff.Changed, $"Windows Toast missed! cells={diff.ChangedCells}, peak={diff.PeakClusterCells}, maxDelta={diff.MaxRgbDelta}");
+        }
+
+        // 3. Equal-luminance pure color flip (red #D32F2F luma~101 -> green #388E3C luma~104) -> MUST detect!
+        using (var colorBmp = (Bitmap)baseBmp.Clone())
+        {
+            using (var g = Graphics.FromImage(colorBmp))
+            using (var greenBrush = new SolidBrush(Color.FromArgb(56, 142, 60)))
+                g.FillRectangle(greenBrush, 600, 420, 88, 36);
+            var diff = ScreenCaptureEngine.EvaluateAdaptiveProbeChange(baseRgb, ScreenCaptureEngine.ExtractAdaptiveProbeRgbFromBitmap(colorBmp), highSensitivity: true);
+            Assert.True(diff.Changed, $"Equal-luminance red->green flip missed! cells={diff.ChangedCells}, maxDelta={diff.MaxRgbDelta}");
+        }
+
+        // 4. Tiny 32x32 red->green status indicator dot -> MUST detect in high-sensitivity mode
+        using (var dotBmp = (Bitmap)baseBmp.Clone())
+        {
+            using (var g = Graphics.FromImage(dotBmp))
+            using (var greenBrush = new SolidBrush(Color.FromArgb(56, 142, 60)))
+                g.FillRectangle(greenBrush, 1200, 300, 32, 32);
+            var diff = ScreenCaptureEngine.EvaluateAdaptiveProbeChange(baseRgb, ScreenCaptureEngine.ExtractAdaptiveProbeRgbFromBitmap(dotBmp), highSensitivity: true);
+            Assert.True(diff.Changed, $"Tiny 32x32 status dot missed! cells={diff.ChangedCells}, maxDelta={diff.MaxRgbDelta}");
+        }
+
+        // 5. Blinking 2x20 text caret -> MUST NOT false-trigger!
+        using (var caretBmp = (Bitmap)baseBmp.Clone())
+        {
+            using (var g = Graphics.FromImage(caretBmp))
+                g.FillRectangle(Brushes.White, 400, 300, 2, 20);
+            var diff = ScreenCaptureEngine.EvaluateAdaptiveProbeChange(baseRgb, ScreenCaptureEngine.ExtractAdaptiveProbeRgbFromBitmap(caretBmp), highSensitivity: true);
+            Assert.False(diff.Changed, $"2x20 blinking caret falsely triggered! cells={diff.ChangedCells}, maxDelta={diff.MaxRgbDelta}");
+        }
+    }
+
+    [Fact]
+    public void ReflexEngine_AccuracyAndFalsePositiveRate_UnderNoiseCaretCounterAndTargets()
+    {
+        using var baseline = new Bitmap(1280, 720, PixelFormat.Format24bppRgb);
+        using (var g = Graphics.FromImage(baseline)) g.Clear(Color.FromArgb(24, 32, 48));
+
+        // Part A: 15 target positions with simultaneous corner counter tick + residual click fade -> 100% hit accuracy <= 5px error
+        var rng = new Random(2026);
+        int hitsWithin5Px = 0;
+        for (int i = 0; i < 15; i++)
+        {
+            int tx = rng.Next(120, 1140);
+            int ty = rng.Next(120, 600);
+            int prevX = tx > 640 ? 220 : 1040;
+            int prevY = 360;
+
+            using var probe = (Bitmap)baseline.Clone();
+            using (var g = Graphics.FromImage(probe))
+            {
+                // Small counter tick in top-center (12x16)
+                g.FillRectangle(Brushes.LightGray, 620, 16, 12, 16);
+                // Residual fade near previous click
+                g.FillEllipse(Brushes.DimGray, prevX - 18, prevY - 18, 36, 36);
+                // Real 64x64 bullseye target at (tx, ty)
+                g.FillEllipse(Brushes.White, tx - 32, ty - 32, 64, 64);
+            }
+
+            var dec = ComputerUseEngine.EvaluateReflexFrame(baseline, probe, fixedCenterMode: false, prevX, prevY, clicksDone: 1, elapsedSinceLastClickMs: 30);
+            Assert.True(dec.ShouldClick);
+            Assert.False(dec.IsPageTransitionStop);
+            double err = double.Hypot(dec.LocalX - tx, dec.LocalY - ty);
+            if (err <= 5.0) hitsWithin5Px++;
+        }
+        Assert.Equal(15, hitsWithin5Px);
+
+        // Part B: Noise & false-positive checks -> 0% false positives!
+        using (var caretFrame = (Bitmap)baseline.Clone())
+        {
+            using (var g = Graphics.FromImage(caretFrame))
+                g.FillRectangle(Brushes.White, 500, 300, 2, 20); // 2x20 blinking caret
+            var dec = ComputerUseEngine.EvaluateReflexFrame(baseline, caretFrame, fixedCenterMode: false, null, null, clicksDone: 0, elapsedSinceLastClickMs: 100);
+            Assert.False(dec.ShouldClick, "Blinking caret must not trigger reflex click.");
+        }
+
+        using (var shimmerFrame = new Bitmap(1280, 720, PixelFormat.Format24bppRgb))
+        {
+            // Subtle ±8 RGB uniform shimmer (below 26 threshold) -> 0% false positives
+            using (var g = Graphics.FromImage(shimmerFrame)) g.Clear(Color.FromArgb(30, 38, 54));
+            var dec = ComputerUseEngine.EvaluateReflexFrame(baseline, shimmerFrame, fixedCenterMode: false, null, null, clicksDone: 0, elapsedSinceLastClickMs: 100);
+            Assert.False(dec.ShouldClick, "Subtle ±8 RGB shimmer must not trigger reflex click.");
+        }
+
+        // Part C: Full-page / results-screen transition after 1+ hit -> MUST stop cleanly!
+        using (var resultsFrame = new Bitmap(1280, 720, PixelFormat.Format24bppRgb))
+        {
+            using (var g = Graphics.FromImage(resultsFrame)) g.Clear(Color.FromArgb(43, 135, 209));
+            var dec = ComputerUseEngine.EvaluateReflexFrame(baseline, resultsFrame, fixedCenterMode: false, 300, 300, clicksDone: 5, elapsedSinceLastClickMs: 40);
+            Assert.False(dec.ShouldClick);
+            Assert.True(dec.IsPageTransitionStop);
+        }
+
+        // Part D: Equal-luminance Red -> Green Reaction Time flip in fixedCenterMode -> MUST trigger!
+        using var redScreen = new Bitmap(400, 300, PixelFormat.Format24bppRgb);
+        using var greenScreen = new Bitmap(400, 300, PixelFormat.Format24bppRgb);
+        using (var g = Graphics.FromImage(redScreen)) g.Clear(Color.FromArgb(206, 38, 54));
+        using (var g = Graphics.FromImage(greenScreen)) g.Clear(Color.FromArgb(75, 219, 106));
+        var reactDec = ComputerUseEngine.EvaluateReflexFrame(redScreen, greenScreen, fixedCenterMode: true, null, null, clicksDone: 0, elapsedSinceLastClickMs: 120);
+        Assert.True(reactDec.ShouldClick);
+    }
+
+    [Fact]
+    public void NtfsHandleSecurity_BlocksRealNtfsDirectoryJunction_EndToEnd()
+    {
+        string junctionPath = Path.Combine(_work.FullName, "sys_junction");
+        string targetSystemDir = Environment.SystemDirectory; // C:\Windows\System32
+
+        using var proc = Process.Start(new ProcessStartInfo
+        {
+            FileName = "cmd.exe",
+            Arguments = $"/c mklink /J \"{junctionPath}\" \"{targetSystemDir}\"",
+            CreateNoWindow = true,
+            UseShellExecute = false
+        });
+        proc!.WaitForExit(5000);
+        Assert.Equal(0, proc.ExitCode);
+        Assert.True(Directory.Exists(junctionPath));
+
+        try
+        {
+            // Direct directory handle check MUST reject NTFS junction
+            Assert.False(ActionSafetyPolicy.TryVerifyDirectoryHandle(junctionPath, out _, out var dirErr));
+            Assert.False(string.IsNullOrWhiteSpace(dirErr));
+
+            // Listing, reading, and writing through the junction MUST all be blocked!
+            var (listOk, _) = ComputerUseEngine.ListUserDirectorySafely(junctionPath);
+            Assert.False(listOk);
+
+            var (readOk, _) = ComputerUseEngine.ReadUserTextFileSafely(Path.Combine(junctionPath, "drivers\\etc\\hosts"));
+            Assert.False(readOk);
+
+            var (writeOk, _, _) = ComputerUseEngine.WriteUserTextFileSafely(Path.Combine(junctionPath, "pwn.txt"), "nope", "create");
+            Assert.False(writeOk);
+        }
+        finally
+        {
+            try { Directory.Delete(junctionPath, false); } catch { }
+        }
+    }
+
+    [Fact]
+    public void LongRunningStress_ProbeReflexMemoryBudget_NoGdiUserOrHandleLeak()
+    {
+        using var bmpA = new Bitmap(1280, 720, PixelFormat.Format24bppRgb);
+        using var bmpB = new Bitmap(1280, 720, PixelFormat.Format24bppRgb);
+        using (var g = Graphics.FromImage(bmpA)) g.Clear(Color.FromArgb(20, 26, 36));
+        using (var g = Graphics.FromImage(bmpB))
+        {
+            g.Clear(Color.FromArgb(20, 26, 36));
+            g.FillEllipse(Brushes.White, 820, 340, 64, 64);
+        }
+
+        var bounds = System.Windows.Forms.SystemInformation.VirtualScreen;
+        using var memory = new MemoryStore(_work.FullName);
+        memory.UpsertMemory(new MemoryEntry { Category = "preference", Topic = "stress", Keywords = "stress gpu", Content = "RTX 5090 benchmark notes" });
+        string longSample = string.Concat(Enumerable.Repeat("Türkçe şğüöçıİ & ASCII 12345!\n", 50));
+
+        // Warmup so GDI/COM/SQLite pools settle
+        for (int i = 0; i < 5; i++)
+        {
+            ScreenCaptureEngine.TryCaptureAdaptiveProbeRgb(bounds, out _);
+            ScreenCaptureEngine.AnalyzeDominantDiffClusterTiered(bmpA, bmpB, 24, 4, 300, 300, 62, 38);
+            _ = WasapiAudioEngine.ListMicrophoneDevices();
+            _ = memory.SearchRelevant("stress gpu", 4);
+            _ = NativeInputEngine.PlanKeystrokes(longSample);
+        }
+        GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
+
+        using var proc = Process.GetCurrentProcess();
+        uint gdiBefore = GetGuiResources(proc.Handle, 0);
+        uint userBefore = GetGuiResources(proc.Handle, 1);
+
+        for (int i = 0; i < 120; i++)
+        {
+            Assert.True(ScreenCaptureEngine.TryCaptureAdaptiveProbeRgb(bounds, out var rgb));
+            var diff = ScreenCaptureEngine.EvaluateAdaptiveProbeChange(rgb, rgb, highSensitivity: true);
+            Assert.False(diff.Changed);
+            var tiered = ScreenCaptureEngine.AnalyzeDominantDiffClusterTiered(bmpA, bmpB, 24, 4, 300, 300, 62, 38);
+            Assert.True(tiered.Outer.Changed);
+            _ = NativeInputEngine.PlanKeystrokes(longSample);
+            if (i % 6 == 0)
+            {
+                _ = WasapiAudioEngine.ListMicrophoneDevices();
+                _ = memory.SearchRelevant("stress gpu", 4);
+            }
+        }
+
+        GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
+        uint gdiAfter = GetGuiResources(proc.Handle, 0);
+        uint userAfter = GetGuiResources(proc.Handle, 1);
+
+        Assert.True((int)gdiAfter - (int)gdiBefore <= 8, $"GDI handle leak detected: before={gdiBefore}, after={gdiAfter}");
+        Assert.True((int)userAfter - (int)userBefore <= 8, $"USER handle leak detected: before={userBefore}, after={userAfter}");
+    }
+
     public void Dispose()
     {
         SqliteConnection.ClearAllPools();

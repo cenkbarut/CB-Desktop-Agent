@@ -115,7 +115,7 @@ public sealed class UiAutomationEngine
             var sw = System.Diagnostics.Stopwatch.StartNew();
             var cacheReq = new CacheRequest
             {
-                TreeScope = TreeScope.Element | TreeScope.Children,
+                TreeScope = TreeScope.Element,
                 AutomationElementMode = AutomationElementMode.Full,
                 TreeFilter = System.Windows.Automation.Automation.ControlViewCondition
             };
@@ -139,10 +139,10 @@ public sealed class UiAutomationEngine
                 queue.Enqueue((root, 0));
                 int visited = 0;
 
-                while (queue.Count > 0 && rawResults.Count < scanCap && visited < 450 && sw.ElapsedMilliseconds < 300)
+                while (queue.Count > 0 && rawResults.Count < scanCap && visited < 550 && sw.ElapsedMilliseconds < 350)
                 {
                     var (el, depth) = queue.Dequeue();
-                    if (depth > 7) continue;
+                    if (depth > 10) continue;
                     visited++;
 
                     try
@@ -175,13 +175,13 @@ public sealed class UiAutomationEngine
                             }
                         }
 
-                        if (depth < 7 && sw.ElapsedMilliseconds < 300)
+                        if (depth < 10 && sw.ElapsedMilliseconds < 350)
                         {
                             AutomationElementCollection? children = null;
-                            try { children = el.CachedChildren; } catch { }
+                            try { children = el.FindAll(TreeScope.Children, System.Windows.Automation.Automation.ControlViewCondition); } catch { }
                             if (children != null)
                             {
-                                int childCount = Math.Min(children.Count, 50);
+                                int childCount = Math.Min(children.Count, 100);
                                 for (int i = 0; i < childCount; i++)
                                 {
                                     var child = children[i];
@@ -638,7 +638,7 @@ public sealed class UiAutomationEngine
             var sw = System.Diagnostics.Stopwatch.StartNew();
             var cacheReq = new CacheRequest
             {
-                TreeScope = TreeScope.Element | TreeScope.Children,
+                TreeScope = TreeScope.Element,
                 AutomationElementMode = AutomationElementMode.Full,
                 TreeFilter = System.Windows.Automation.Automation.ControlViewCondition
             };
@@ -659,7 +659,7 @@ public sealed class UiAutomationEngine
                 queue.Enqueue((root, 0));
                 int visited = 0;
 
-                while (queue.Count > 0 && visited < 600 && sw.ElapsedMilliseconds < 300)
+                while (queue.Count > 0 && visited < 900 && sw.ElapsedMilliseconds < 350)
                 {
                     var (el, depth) = queue.Dequeue();
                     visited++;
@@ -681,13 +681,13 @@ public sealed class UiAutomationEngine
                             }
                         }
 
-                        if (depth < 10 && sw.ElapsedMilliseconds < 300)
+                        if (depth < 14 && sw.ElapsedMilliseconds < 350)
                         {
                             AutomationElementCollection? children = null;
-                            try { children = el.CachedChildren; } catch { }
+                            try { children = el.FindAll(TreeScope.Children, System.Windows.Automation.Automation.ControlViewCondition); } catch { }
                             if (children != null)
                             {
-                                int childCap = Math.Min(children.Count, 80);
+                                int childCap = Math.Min(children.Count, 100);
                                 for (int i = 0; i < childCap; i++)
                                 {
                                     var ch = children[i];
@@ -782,7 +782,7 @@ public sealed class UiAutomationEngine
         var sw = System.Diagnostics.Stopwatch.StartNew();
         var cacheReq = new CacheRequest
         {
-            TreeScope = TreeScope.Element | TreeScope.Children,
+            TreeScope = TreeScope.Element,
             AutomationElementMode = AutomationElementMode.Full,
             TreeFilter = System.Windows.Automation.Automation.ControlViewCondition
         };
@@ -800,7 +800,7 @@ public sealed class UiAutomationEngine
             queue.Enqueue((root, 0));
             int visited = 0;
 
-            while (queue.Count > 0 && visited < 260 && sw.ElapsedMilliseconds < 250)
+            while (queue.Count > 0 && visited < 320 && sw.ElapsedMilliseconds < 250)
             {
                 var (el, depth) = queue.Dequeue();
                 visited++;
@@ -859,10 +859,10 @@ public sealed class UiAutomationEngine
                         continue;
                     }
 
-                    if (depth < 8 && sw.ElapsedMilliseconds < 250)
+                    if (depth < 10 && sw.ElapsedMilliseconds < 250)
                     {
                         AutomationElementCollection? children = null;
-                        try { children = el.CachedChildren; } catch { }
+                        try { children = el.FindAll(TreeScope.Children, System.Windows.Automation.Automation.ControlViewCondition); } catch { }
                         if (children != null)
                         {
                             int cap = Math.Min(children.Count, 48);
