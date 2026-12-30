@@ -102,6 +102,11 @@ public sealed class LocalFastPathExecutor
     private static readonly Regex NavDirFillerRx = new(@"\b(?:bir|bi)\s+(geri|ileri|yenile)\b", RxOpts, RxTimeout);
     private static readonly Regex CloseAllChromeRx = new(@"^(?:(?:tüm|bütün) )?chrome(?:'u| pencerelerini)? (?:tamamen |hepsini )?kapat(?:ır mısın)?$", RxOpts, RxTimeout);
     private static readonly Regex CloseAllScopeRx = new(@"\b(tüm|bütün|tamamen|hepsini)\b", RxOpts, RxTimeout);
+    private static readonly Regex FocusWindowFastRx = new(
+        @"^(?:(?:tamam|şimdi|hadi)\s+)?(?:steam(?:'?(?:e|in\s+ekranına))?|chrome(?:'a)?|brave(?:'e)?|edge(?:'e)?|firefox(?:'a)?|excel(?:'e)?|not\s+defteri(?:ne)?|notepad(?:'e)?|vs\s*code(?:'a)?|discord(?:'a)?|spotify(?:'a)?)\s+(?:dön|geç|gel|odaklan)$|" +
+        @"^(?:switch\s+to|return\s+to|focus|go\s+back\s+to)\s+(steam|chrome|brave|edge|firefox|excel|notepad|vs\s*code|discord|spotify)$",
+        RxOpts, RxTimeout);
+
     private static readonly Regex CloseAppRx = new(
         @"^(not\s+defteri(?:ni)?|notepad(?:'i)?|hesap\s+makinesi(?:ni)?|paint(?:'i)?|vs\s*code(?:'u)?|visual\s+studio\s+code(?:'u)?|winrar(?:'ı)?|edge(?:'i)?|chrome(?:'u)?|brave(?:'i|'yi)?|firefox(?:'u)?|steam(?:'i)?|tarayıcı(?:yı)?)\s+(?:kapat(?:ır\s*mısın|sana)?)$|^close\s+(notepad|calculator|paint|vs\s*code|edge|chrome|brave|firefox|steam|browser)$", RxOpts, RxTimeout);
     private static readonly Regex ApostropheSuffixRx = new(@"'[a-zçğıöşü]+$", RxOpts, RxTimeout);
@@ -397,6 +402,19 @@ public sealed class LocalFastPathExecutor
         }
         if (lower is "sekmeyi kapat" or "sayfayı kapat" or "bu sekmeyi kapat" or "bu sayfayı kapat" or "close tab" or "close page")
             return new LocalFastMatch(true, F("fp_closing_tab"), new() { new DesktopAction { Type = "hotkey", Keys = new() { "Ctrl", "W" } } });
+
+        // $0 deterministic window focus switching ("Steam'e dön", "Steam'in ekranına döner misin?", "Return to Steam")
+        var focusWinMatch = FocusWindowFastRx.Match(lower);
+        if (focusWinMatch.Success)
+        {
+            string targetWin = focusWinMatch.Groups[1].Success
+                ? focusWinMatch.Groups[1].Value.Trim()
+                : Regex.Match(lower, @"\b(steam|chrome|brave|edge|firefox|excel|not\s+defteri|notepad|vs\s*code|discord|spotify)\b", RxOpts, RxTimeout).Value.Trim();
+            if (targetWin.Equals("not defteri", StringComparison.OrdinalIgnoreCase)) targetWin = "Notepad";
+            if (!string.IsNullOrEmpty(targetWin))
+                return new LocalFastMatch(true, F("step_opening", targetWin),
+                    new() { new DesktopAction { Type = "focus_window", TargetName = targetWin, Description = F("step_opening", targetWin) } });
+        }
 
         // App launch match (with Turkish suffix normalization)
         var m = OpenCommandRegex.Match(lower);

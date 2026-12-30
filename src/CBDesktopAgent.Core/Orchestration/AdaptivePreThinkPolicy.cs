@@ -24,6 +24,7 @@ public sealed class AdaptiveExecutionCalibrator
     private readonly object _latLock = new();
     private double _modelLatencyMsEwma = 2400.0;
     private double _captureOverheadMsEwma = 65.0;
+    private double _nonHoldBatchBiasRatio = 1.0;
 
     public double ModelLatencyMsEwma
     {
@@ -33,6 +34,30 @@ public sealed class AdaptiveExecutionCalibrator
     public double CaptureOverheadMsEwma
     {
         get { lock (_latLock) return _captureOverheadMsEwma; }
+    }
+
+    public double NonHoldBatchBiasRatio
+    {
+        get { lock (_latLock) return _nonHoldBatchBiasRatio; }
+    }
+
+    /// <summary>
+    /// Calibrates real observed desktop batch duration against predicted batch duration so
+    /// consistently fast UI batches never spawn zero-overlap speculative Pre-Think calls.
+    /// </summary>
+    public void RecordObservedBatchDuration(IReadOnlyList<DesktopAction>? actions, long actualBatchMs)
+    {
+        if (actions == null || actions.Count == 0 || actualBatchMs <= 0 || actualBatchMs > 25_000) return;
+        bool hasExplicitDurationAction = actions.Any(a => a.Type is "hold_keys" or "mouse_hold" or "wait" or "wait_for_screen_change" or "rapid_click");
+        if (hasExplicitDurationAction) return;
+
+        int rawEst = 0;
+        foreach (var a in actions) rawEst += EstimateActionDurationMs(a);
+        if (rawEst <= 0) return;
+
+        double ratio = Math.Clamp((double)actualBatchMs / rawEst, 0.35, 1.85);
+        lock (_latLock)
+            _nonHoldBatchBiasRatio = Math.Clamp(_nonHoldBatchBiasRatio * (1.0 - Alpha) + ratio * Alpha, 0.40, 1.75);
     }
 
     public void RecordActionDuration(string? actionType, long actualMs)
@@ -101,9 +126,16 @@ public sealed class AdaptiveExecutionCalibrator
     {
         if (actions == null || actions.Count == 0) return 0;
         int totalMs = 0;
+        bool hasExplicitDurationAction = false;
         foreach (var a in actions)
+        {
             totalMs += EstimateActionDurationMs(a);
-        return totalMs;
+            if (a.Type is "hold_keys" or "mouse_hold" or "wait" or "wait_for_screen_change" or "rapid_click")
+                hasExplicitDurationAction = true;
+        }
+        if (!hasExplicitDurationAction)
+            totalMs = (int)Math.Round(totalMs * NonHoldBatchBiasRatio);
+        return Math.Max(1, totalMs);
     }
 
     internal static int DefaultActionDurationMs(string type, DesktopAction a) => type switch
@@ -132,7 +164,9 @@ public sealed class AdaptivePreThinkTracker
     private const int MinSamplesForThrottle = 4;
     private const double FaultRateThreshold = 0.45;
     private readonly Queue<bool> _recentPolicyOutcomes = new(); // true = consumed & valid, false = PolicyFault
+    private readonly Queue<long> _recentSteeringCancelTicksMs = new();
     private int _cooldownSkipsRemaining;
+    private int _steeringBurstSkipsRemaining;
     private int _consecutiveTrips;
     private int _totalPolicyFaults;
     private int _totalConsumed;
@@ -143,6 +177,7 @@ public sealed class AdaptivePreThinkTracker
         ? 0.0
         : (double)PolicyFaultCount / _recentPolicyOutcomes.Count;
     public int CooldownSkipsRemaining => _cooldownSkipsRemaining;
+    public int SteeringBurstSkipsRemaining => _steeringBurstSkipsRemaining;
     public int TotalConsumed => _totalConsumed;
     public int TotalPolicyFaults => _totalPolicyFaults;
 
@@ -151,7 +186,24 @@ public sealed class AdaptivePreThinkTracker
         _totalConsumed++;
         EnqueueOutcome(true);
         _cooldownSkipsRemaining = 0;
+        _steeringBurstSkipsRemaining = 0;
         _consecutiveTrips = 0;
+    }
+
+    /// <summary>
+    /// Tracks rapid live user steering bursts separately from PolicyFaults:
+    /// when 2+ live steering cancellations happen inside ~3.5x model latency, briefly pauses
+    /// speculation for 1-2 turns to prevent cancelled-HTTP waste, then auto-resumes on steady play.
+    /// </summary>
+    public void RecordSteeringBurstCancellation(long? nowTickMs = null, double expectedModelLatMs = 2400.0)
+    {
+        long now = nowTickMs ?? Environment.TickCount64;
+        long windowMs = (long)Math.Clamp(expectedModelLatMs * 3.5, 6_000.0, 14_000.0);
+        _recentSteeringCancelTicksMs.Enqueue(now);
+        while (_recentSteeringCancelTicksMs.Count > 0 && now - _recentSteeringCancelTicksMs.Peek() > windowMs)
+            _recentSteeringCancelTicksMs.Dequeue();
+        if (_recentSteeringCancelTicksMs.Count >= 2)
+            _steeringBurstSkipsRemaining = Math.Min(2, _recentSteeringCancelTicksMs.Count - 1);
     }
 
     public void RecordInvalidation(PreThinkInvalidationKind kind)
@@ -176,6 +228,12 @@ public sealed class AdaptivePreThinkTracker
     /// </summary>
     public bool TryAllowEligibleBatch(out string? blockReason)
     {
+        if (_steeringBurstSkipsRemaining > 0)
+        {
+            int left = _steeringBurstSkipsRemaining--;
+            blockReason = $"steering_burst_cooldown(skipsLeft={left})";
+            return false;
+        }
         if (_cooldownSkipsRemaining > 0)
         {
             int left = _cooldownSkipsRemaining--;
@@ -382,12 +440,24 @@ public sealed class AdaptivePreThinkPolicy
                 return new(false, 0, estDurationMs, 0.20, false, $"high_stale_waste_rate({faultRate:P0})");
         }
 
-        // Compute lead delay proportional to batch execution so the speculative capture happens early enough
-        // to overlap real cloud reasoning while still reflecting meaningful in-flight progress!
+        // Adaptive lead delay computed from real measured model latency, capture overhead, batch duration,
+        // and recent volatility (never tied to a rigid static 850ms ceiling!):
+        // aims to finish speculative cloud reasoning right as the local batch finishes so neither AI nor motor waits.
         bool hasContinuousHold = ctx.PlannedActions.Any(a => a.Type is "hold_keys" or "mouse_hold");
-        int leadDelayMs = (ctx.IsRealtimeGame || hasContinuousHold)
-            ? Math.Clamp((int)Math.Round(estDurationMs * 0.36), 160, 850)
-            : Math.Clamp((int)Math.Round(estDurationMs * 0.28), 120, 520);
+        int leadDelayMs;
+        if (ctx.IsRealtimeGame || hasContinuousHold)
+        {
+            double coverageTarget = Math.Clamp(0.86 - (faultRate * 0.25), 0.62, 0.88);
+            int targetLead = (int)Math.Round(estDurationMs - (expectedModelLatMs * coverageTarget) - captureOverheadMs);
+            int minAdaptiveLead = (int)Math.Round(Math.Clamp(estDurationMs * 0.12, 110.0, 260.0));
+            int maxAdaptiveLead = (int)Math.Round(Math.Clamp(estDurationMs * 0.32, 240.0, 560.0));
+            leadDelayMs = Math.Clamp(targetLead, minAdaptiveLead, maxAdaptiveLead);
+        }
+        else
+        {
+            double baseRatio = 0.24 + (faultRate * 0.12) + (Math.Clamp(ctx.RecentScreenMotionRatio, 0.0, 0.4) * 0.15);
+            leadDelayMs = Math.Clamp((int)Math.Round(estDurationMs * baseRatio), 110, 480);
+        }
 
         // True expected parallel overlap (ms): time the cloud request actually runs concurrently with remaining local execution!
         int remainingAfterCaptureMs = Math.Max(0, estDurationMs - leadDelayMs - captureOverheadMs);

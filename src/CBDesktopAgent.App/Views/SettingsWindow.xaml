@@ -21,7 +21,7 @@
                 </Border>
                 <TextBlock Text="CB Desktop Agent" FontSize="16" FontWeight="SemiBold" Foreground="#FFFFFF" VerticalAlignment="Center"/>
                 <Border Background="#132A46" BorderBrush="#2A4A73" BorderThickness="1" CornerRadius="6" Padding="7,2" Margin="10,0,0,0" VerticalAlignment="Center">
-                    <TextBlock x:Name="LblVersionBadge" Text="v2.2.0" FontSize="11" Foreground="#7DD3FC" FontWeight="SemiBold"/>
+                    <TextBlock x:Name="LblVersionBadge" Text="v2.3.3" FontSize="11" Foreground="#7DD3FC" FontWeight="SemiBold"/>
                 </Border>
             </StackPanel>
             <TextBlock Text="Cenk Barut" Foreground="#CBD5E1" FontSize="12" VerticalAlignment="Center" HorizontalAlignment="Right"/>
@@ -139,6 +139,7 @@
                         <TextBlock x:Name="LblSecControl" Text="Computer Control, Mouse Speed &amp; Elevated Mode" Foreground="#FFFFFF" FontSize="17" FontWeight="SemiBold" Margin="0,0,0,14"/>
                         <CheckBox x:Name="ChkSetControl" Content="Allow Desktop Mouse &amp; Keyboard Control" Margin="0,6"/>
                         <CheckBox x:Name="ChkPauseUser" Content="Pause Instantly When You Touch Mouse or Keyboard (Shared Control)" Margin="0,6"/>
+                        <CheckBox x:Name="ChkAutoResumeOsApproval" Content="Automatically resume task after manual Windows (UAC) approval" Margin="0,6"/>
                         <TextBlock x:Name="LblMouseSpeed" Text="Mouse Movement Mode:" Foreground="#FFFFFF" FontSize="13" Margin="0,14,0,4"/>
                         <ComboBox x:Name="CmbMouseSpeed" Width="260" HorizontalAlignment="Left" Height="34">
                             <ComboBoxItem x:Name="CmbMouseFast" Content="Fast (Recommended)" Tag="Fast"/>
@@ -280,7 +281,7 @@
                 <ScrollViewer VerticalScrollBarVisibility="Auto">
                     <StackPanel Margin="22">
                         <TextBlock Text="CB Desktop Agent" FontSize="24" FontWeight="Bold" Foreground="#FFFFFF"/>
-                        <TextBlock x:Name="LblAboutVersion" Text="v2.2.0 (Windows 10 / 11 x64)" FontSize="14" Foreground="#38BDF8" Margin="0,4,0,14"/>
+                        <TextBlock x:Name="LblAboutVersion" Text="v2.3.3 (Windows 10 / 11 x64)" FontSize="14" Foreground="#38BDF8" Margin="0,4,0,14"/>
                         <TextBlock x:Name="LblAboutDev" Text="Developer: Cenk Barut" FontSize="15" FontWeight="SemiBold" Foreground="#10E89A"/>
                         <TextBlock x:Name="LblAboutArch" TextWrapping="Wrap" Foreground="#E2E8F0" Margin="0,16,0,0" LineHeight="22" FontSize="13">
 Architecture: .NET 10 / WPF / Windows UI Automation (1:1 Coordinates) / Win32 SendInput / Adaptive Screen Capture + Local OCR / WASAPI Per-App &amp; Adaptive Audio / SQLite FTS5 Memory / Windows DPAPI Encryption.

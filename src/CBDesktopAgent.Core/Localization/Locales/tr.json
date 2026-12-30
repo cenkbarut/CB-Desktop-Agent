@@ -349,5 +349,13 @@
   "msg_no_progress_with_note": "İşlem ek ilerleme sağlayamadı. Son durum: {0}",
   "msg_no_progress": "İşlemde yeni ilerleme doğrulanamadı.",
   "msg_verified_notes_label": "Doğrulanan notlar",
-  "msg_policy_prompt_rejected": "Bu adım sağlayıcının kullanım politikası filtresine takıldığı için görev durduruldu. İsterseniz isteği farklı bir şekilde ifade edebilirsiniz."
+  "msg_policy_prompt_rejected": "Bu adım sağlayıcının kullanım politikası filtresine takıldığı için görev durduruldu. İsterseniz isteği farklı bir şekilde ifade edebilirsiniz.",
+  "msg_uac_user_approval_needed": "Windows güvenlik (UAC) onay penceresi açık. Güvenliğiniz için bu ekrana otomatik tıklayamam. Lütfen onayı kendiniz verin veya iptal edin; onayladığınızda kaldığım yerden otomatik devam edeceğim.",
+  "msg_uipi_elevated_app_blocked": "\"{0}\" penceresi Yönetici yetkisiyle çalışıyor (Windows UIPI sınırı). Bu adımı kendiniz yapabilir veya gerekirse Ayarlar'dan oturum bazlı Yönetici Modu'nu etkinleştirebilirsiniz.",
+  "msg_uac_auto_resuming": "Windows onayı tamamlandı ve hedef pencere erişilebilir. Otomatik olarak devam ediyorum...",
+  "msg_uac_user_denied": "Windows onayı reddedildi veya iptal edildi; işlem durduruldu.",
+  "set_auto_resume_os_approval": "Manuel Windows (UAC) onayı sonrasında göreve otomatik devam et",
+  "set_budget_confirmed_fmt": "Kesinleşmiş API Harcaması (Bugün / Ay): ${0:F4} / ${1:F4}",
+  "set_budget_cancelled_est_fmt": "Tahmini İptal Maliyeti (bu ay {2} çağrı, kesin fatura değildir): bugün ${0:F4} / ay ${1:F4}",
+  "set_budget_total_est_fmt": "Tahmini Toplam Harcama (Bugün / Ay): ${0:F4} / ${1:F4} (Limit: ${2:F2} / ${3:F2})"
 }

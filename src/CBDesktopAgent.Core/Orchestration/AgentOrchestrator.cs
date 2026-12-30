@@ -87,6 +87,8 @@ public sealed class AgentOrchestrator : IDisposable
     private long _lastTargetAt;
     private readonly Queue<string> _recentDiagnostics = new();
     private readonly Queue<string> _midLoopSteeringQueue = new();
+    private readonly List<string> _liveTaskNotesSnapshot = new();
+    private readonly List<string> _liveRecentStepsSnapshot = new();
     private readonly object _diagLock = new();
     private CancellationTokenSource? _activeTaskCts;
     private TaskCompletionSource<bool>? _takeoverResumeTcs;
@@ -98,6 +100,36 @@ public sealed class AgentOrchestrator : IDisposable
     private DateTimeOffset _pendingPcPowerAtUtc;
     private string _pendingPcPowerKind = string.Empty;
     private int _pcPowerPromptHandled;
+    internal sealed record PendingOsApprovalCheckpoint(
+        string OriginalGoal,
+        IntPtr BlockedHwnd,
+        string BlockedTitle,
+        string BlockedProcess,
+        ElevationBoundaryKind BoundaryKind,
+        string TurnLang,
+        List<string> ActiveDirectives,
+        List<string> TaskNotes,
+        DateTimeOffset CreatedAtUtc);
+
+    internal sealed record OsApprovalProbeSample(
+        bool IsSecureDesktop,
+        IntPtr ForegroundHwnd,
+        string ForegroundTitle,
+        string ForegroundProcess,
+        ElevationBoundaryKind ElevationBoundary,
+        string? OcrOrTextHint = null);
+
+    private PendingOsApprovalCheckpoint? _pendingOsApproval;
+    private TaskCompletionSource<OsApprovalWaitOutcome>? _osApprovalWakeTcs;
+    private GoalContract? _lastSessionGoalContract;
+    private readonly object _goalContractLock = new();
+    internal Func<string, string?>? GoalContractDirectoryResolverForTest { get; set; }
+    internal static int OsApprovalAutoWaitTimeoutMs = 90_000;
+    internal static int OsApprovalPollIntervalMs = 300;
+    internal static int OsApprovalSettleMs = 650;
+    internal static int PendingOsApprovalTtlSeconds = 180;
+    internal Func<OsApprovalProbeSample>? OsApprovalProbeOverrideForTest { get; set; }
+
     internal static Func<string, bool>? PcPowerExecutorOverride;
     internal static int ConfirmationAutoExpireMs = 30_000;
     private volatile bool _isDesktopTaskActive;
@@ -518,7 +550,40 @@ public sealed class AgentOrchestrator : IDisposable
         try
         {
             if (_settings.ScreenTrackingEnabled && !string.IsNullOrWhiteSpace(_screen.LastExternalWindowTitle))
-                terms.Add(_screen.LastExternalWindowTitle.Length > 45 ? _screen.LastExternalWindowTitle[..45] : _screen.LastExternalWindowTitle);
+            {
+                var winTitle = DpapiSecretStore.RedactSecrets(_screen.LastExternalWindowTitle);
+                terms.Add(winTitle.Length > 45 ? winTitle[..45] : winTitle);
+                foreach (var tok in Regex.Split(winTitle, @"[\s\-—–|:/()]+"))
+                {
+                    if (tok.Length >= 3 && tok.Length <= 24 && !tok.All(char.IsDigit))
+                        terms.Add(tok);
+                }
+            }
+
+            string activeGoalSnapshot;
+            string[] liveNotesSnap;
+            lock (_diagLock)
+            {
+                activeGoalSnapshot = _activeTaskGoal;
+                liveNotesSnap = _liveTaskNotesSnapshot.TakeLast(3).ToArray();
+            }
+            if (!string.IsNullOrWhiteSpace(activeGoalSnapshot))
+            {
+                var redactedGoal = DpapiSecretStore.RedactSecrets(activeGoalSnapshot);
+                foreach (var tok in Regex.Split(redactedGoal, @"[\s,.;:!?()\[\]""']+"))
+                {
+                    if (tok.Length >= 3 && tok.Length <= 24 && char.IsUpper(tok[0]))
+                        terms.Add(tok);
+                }
+            }
+            foreach (var note in liveNotesSnap)
+            {
+                foreach (var tok in Regex.Split(DpapiSecretStore.RedactSecrets(note), @"[\s,.;:!?()\[\]""']+"))
+                {
+                    if (tok.Length >= 3 && tok.Length <= 24 && char.IsUpper(tok[0]))
+                        terms.Add(tok);
+                }
+            }
 
             foreach (var uiLabel in ExtractSttHintsFromUiaTree(_uiaCache.Tree, 6))
                 terms.Add(uiLabel);
@@ -531,7 +596,7 @@ public sealed class AgentOrchestrator : IDisposable
         }
         catch { }
 
-        return string.Join(", ", terms.Distinct(StringComparer.OrdinalIgnoreCase).Take(18));
+        return string.Join(", ", terms.Distinct(StringComparer.OrdinalIgnoreCase).Take(20));
     }
 
     internal void QueueSpeech(byte[] pcm, double duration)
@@ -1119,6 +1184,55 @@ public sealed class AgentOrchestrator : IDisposable
             if (!_isDesktopTaskActive && !_lifetime.IsCancellationRequested)
                 SetState(_settings.MicrophoneEnabled ? AgentVisualState.Listening : AgentVisualState.Idle);
             return history;
+        }
+
+        // Pending OS (UAC / Elevated App) approval wake-up or fast-path resume (0ms, bypasses Decisions API!)
+        PendingOsApprovalCheckpoint? pendingOs = null;
+        TaskCompletionSource<OsApprovalWaitOutcome>? osWakeTcs = null;
+        lock (_diagLock)
+        {
+            if (_pendingOsApproval != null &&
+                (DateTimeOffset.UtcNow - _pendingOsApproval.CreatedAtUtc).TotalSeconds > PendingOsApprovalTtlSeconds)
+            {
+                _pendingOsApproval = null;
+            }
+            pendingOs = _pendingOsApproval;
+            osWakeTcs = _osApprovalWakeTcs;
+        }
+        if (osWakeTcs != null)
+        {
+            if (IsOsApprovalCompletedUtterance(userCommand))
+            {
+                osWakeTcs.TrySetResult(OsApprovalWaitOutcome.ApprovedAndReady);
+                LogDiag($"[OS-Approval] User signalled approval completed ('{userCommand}') -> waking auto-resume immediately.");
+                return Finish("os-approval-resume-signal", L("msg_uac_auto_resuming", pendingOs?.TurnLang ?? turnLang), true);
+            }
+            if (IsOsApprovalDeniedUtterance(userCommand))
+            {
+                osWakeTcs.TrySetResult(OsApprovalWaitOutcome.DeniedOrCancelled);
+                LogDiag($"[OS-Approval] User signalled denial/cancel ('{userCommand}') -> cancelling wait cleanly.");
+                return Finish("os-approval-denied-signal", L("msg_uac_user_denied", pendingOs?.TurnLang ?? turnLang), true);
+            }
+        }
+        else if (pendingOs != null && !_isDesktopTaskActive)
+        {
+            if (IsOsApprovalDeniedUtterance(userCommand))
+            {
+                lock (_diagLock) { if (ReferenceEquals(_pendingOsApproval, pendingOs)) _pendingOsApproval = null; }
+                LogDiag($"[OS-Approval] Pending approval declined/cancelled by user ('{userCommand}').");
+                history.Outcome = TaskOutcome.Cancelled;
+                return Finish("os-approval-denied", L("msg_uac_user_denied", pendingOs.TurnLang), true);
+            }
+            if (IsOsApprovalCompletedUtterance(userCommand))
+            {
+                lock (_diagLock) { if (ReferenceEquals(_pendingOsApproval, pendingOs)) _pendingOsApproval = null; }
+                string resumeGoal = pendingOs.OriginalGoal;
+                if (pendingOs.ActiveDirectives.Count > 0)
+                    resumeGoal = $"{resumeGoal}\nActive preferences: {string.Join("; ", pendingOs.ActiveDirectives.TakeLast(5))}";
+                LogDiag($"[OS-Approval] Manual approval confirmed by user ('{userCommand}') -> resuming original goal directly: \"{pendingOs.OriginalGoal}\".");
+                _memory.AddSessionTurn("user", userCommand);
+                return await SubmitCommandAsync(resumeGoal, origin, complexityHintOverride, sttUsageIds).ConfigureAwait(false);
+            }
         }
 
         // Pending ActionSafetyPolicy confirmation (voice or text "Evet/Onayla/Ja/Oui/はい/نعم" approves instead of cancelling!)
@@ -1819,6 +1933,8 @@ public sealed class AgentOrchestrator : IDisposable
                     }
                     _activeTaskCts = null;
                     _activeTaskGoal = "";
+                    _liveTaskNotesSnapshot.Clear();
+                    _liveRecentStepsSnapshot.Clear();
                     _isDesktopTaskActive = _localActive = _isContinuousLoopActive = false;
                 }
                 owner?.Dispose();
@@ -1937,6 +2053,21 @@ public sealed class AgentOrchestrator : IDisposable
         Emit(string.Empty, true);
 
         var memorySnippet = _memory.BuildCompactContextSnippet(userCommand, 2500);
+        if (parallel)
+        {
+            string activeGoalSnap;
+            string[] liveNotes;
+            string[] liveSteps;
+            lock (_diagLock)
+            {
+                activeGoalSnap = _activeTaskGoal;
+                liveNotes = _liveTaskNotesSnapshot.TakeLast(6).ToArray();
+                liveSteps = _liveRecentStepsSnapshot.TakeLast(4).ToArray();
+            }
+            var liveCtx = BuildParallelChatWorkingMemoryContext(activeGoalSnap, liveNotes, liveSteps);
+            if (!string.IsNullOrWhiteSpace(liveCtx))
+                memorySnippet = string.IsNullOrWhiteSpace(memorySnippet) ? liveCtx : $"{liveCtx}\n\n{memorySnippet}";
+        }
         var modelId = _settings.DefaultComputerUseModelId;
         history.ModelUsed = modelId;
 
@@ -2056,6 +2187,33 @@ public sealed class AgentOrchestrator : IDisposable
         bool isWebSearchGoal = IsWebSearchOrFindGoal(originalGoal);
         int terraConsecutiveSuccesses = 0;
         int narrationNudgeCount = 0;
+        int autoContinueAttempts = 0;
+        int zeroProgressAutoContinues = 0;
+        int successfulStepsAtLastAutoContinue = 0;
+        int evidenceGateRetries = 0;
+        bool detectedAppEditLockThisTask = false;
+
+        // Build or inherit persistent GoalContract so multi-turn follow-ups ("Tamam devam et", "Excel değil de PDF indir")
+        // preserve untouched original deliverables (e.g. Desktop destination, formulas, chart, sources) while updating ONLY changed items!
+        GoalContract goalContract;
+        lock (_goalContractLock)
+        {
+            bool isContinuationOfPriorContract = _lastSessionGoalContract != null &&
+                _lastSessionGoalContract.HasTrackableDeliverables &&
+                (DateTimeOffset.UtcNow - _lastSessionGoalContract.UpdatedAtUtc).TotalMinutes <= 10 &&
+                IsLikelyGoalContractFollowUp(originalGoal, _lastSessionGoalContract);
+            if (isContinuationOfPriorContract)
+            {
+                goalContract = _lastSessionGoalContract!;
+                goalContract.ApplyUpdate(originalGoal);
+            }
+            else
+            {
+                goalContract = GoalContract.ExtractFromGoal(originalGoal, history.StartedAt);
+                if (goalContract.HasTrackableDeliverables)
+                    _lastSessionGoalContract = goalContract;
+            }
+        }
         int consecutiveToolFormatErrors = 0;
         int consecutiveTransientStreamErrors = 0;
         int pingPongWarnings = 0;
@@ -2131,6 +2289,12 @@ public sealed class AgentOrchestrator : IDisposable
             taskNotes.Add(cleaned);
             while (taskNotes.Count > 20)
                 taskNotes.RemoveAt(0);
+            lock (_diagLock)
+            {
+                _liveTaskNotesSnapshot.Add(cleaned);
+                while (_liveTaskNotesSnapshot.Count > 8)
+                    _liveTaskNotesSnapshot.RemoveAt(0);
+            }
         }
 
         void AppendReadExcerpt(string label, string? rawContent)
@@ -2371,7 +2535,14 @@ public sealed class AgentOrchestrator : IDisposable
             {
                 liveSteering = string.Join(" | ", freshSteering);
                 foreach (var dirItem in freshSteering)
+                {
                     MergeActiveDirective(activeDirectives, dirItem);
+                    goalContract.ApplyUpdate(dirItem);
+                }
+                if (goalContract.HasTrackableDeliverables)
+                {
+                    lock (_goalContractLock) { _lastSessionGoalContract = goalContract; }
+                }
                 AppendTaskNote($"User coaching @{step}: {liveSteering}");
                 if (continuousLoop)
                     SaveGamePlaybookInsightAsync(currentSnap.ActiveWindowTitle, currentSnap.ActiveProcessName, "KULLANICI", liveSteering);
@@ -2424,6 +2595,7 @@ public sealed class AgentOrchestrator : IDisposable
 
             bool isChainedTurn = !string.IsNullOrWhiteSpace(prevResponseId);
             string? activeObstacleForTurn = obstacleNote;
+            string? contractChecklist = goalContract.HasTrackableDeliverables ? goalContract.FormatPromptChecklist() : null;
             var turnPrompt = BuildUserTurnPrompt(
                 userCommand, currentSnap, memorySnippet, includeUiaTree: true, stepIndex: step, history.StepsExecuted,
                 continuousLoopMode: continuousLoop, obstacleNote: obstacleNote, liveSteering: liveSteering,
@@ -2432,7 +2604,8 @@ public sealed class AgentOrchestrator : IDisposable
                 precomputedOpenWindows: precomputedOpenWindows,
                 activeDirectives: activeDirectives, gamePlaybook: activeGamePlaybook,
                 responseLanguage: turnLang, recentReadExcerpts: recentReadExcerpts,
-                appSkill: activeAppSkill);
+                appSkill: activeAppSkill,
+                goalContractChecklist: contractChecklist);
             obstacleNote = null;
             // ALWAYS reset overlay text cleanly on each new step so old step status lines NEVER stack and bloat the box!
             bool resetNext = true;
@@ -2551,7 +2724,10 @@ public sealed class AgentOrchestrator : IDisposable
                         if (Volatile.Read(ref _activePreThinkHttpDispatched) != 0)
                             history.UnverifiedCancelledRequests++;
                         preThinkTracker.RecordInvalidation(PreThinkInvalidationKind.NewUserSteering);
-                        ResetChainForFreshContext();
+                        preThinkTracker.RecordSteeringBurstCancellation(expectedModelLatMs: _executionCalibrator.ModelLatencyMsEwma);
+                        readyCts.Cancel();
+                        if (preThinkUsedPrevRespId && !string.IsNullOrEmpty(preThinkBaseRespId))
+                            prevResponseId = preThinkBaseRespId;
                         continue;
                     }
 
@@ -2676,9 +2852,12 @@ public sealed class AgentOrchestrator : IDisposable
                 history.PreThinkCancelled++;
                 if (Volatile.Read(ref _activePreThinkHttpDispatched) != 0)
                     history.UnverifiedCancelledRequests++;
-                preThinkTracker.RecordInvalidation(!string.IsNullOrWhiteSpace(liveSteering)
+                bool cancelledBySteer = !string.IsNullOrWhiteSpace(liveSteering);
+                preThinkTracker.RecordInvalidation(cancelledBySteer
                     ? PreThinkInvalidationKind.NewUserSteering
                     : PreThinkInvalidationKind.ExpectedTransition);
+                if (cancelledBySteer)
+                    preThinkTracker.RecordSteeringBurstCancellation(expectedModelLatMs: _executionCalibrator.ModelLatencyMsEwma);
                 CancelAndClearPreThink();
             }
 
@@ -2688,10 +2867,7 @@ public sealed class AgentOrchestrator : IDisposable
                 lock (_diagLock)
                 {
                     if (_midLoopSteeringQueue.Count > 0)
-                    {
-                        ResetChainForFreshContext();
                         continue;
-                    }
                     _turnCts = turnCts;
                     bool snapIsOwnOverlay = string.Equals(currentSnap.ActiveProcessName, "CBDesktopAgent", StringComparison.OrdinalIgnoreCase);
                     _inFlightTurnHwnd = (screenshotForTurn != null && !snapIsOwnOverlay) ? currentSnap.ActiveWindowHandle : IntPtr.Zero;
@@ -3104,6 +3280,90 @@ public sealed class AgentOrchestrator : IDisposable
                     }
                 }
 
+                // Evidence-Backed Completion Verification Gate (v2.3.3):
+                // Never accept an unverified 'completed' claim when a required output file is missing/empty/corrupted on disk
+                // OR when visible formula/formatting errors (#ERROR!, #REF!, ####) remain on screen!
+                bool modelClaimedCompleted = turn.TaskCompleted &&
+                    (string.IsNullOrWhiteSpace(turn.CompletionOutcome) ||
+                     string.Equals(turn.CompletionOutcome, "completed", StringComparison.OrdinalIgnoreCase));
+                if (modelClaimedCompleted && !lastBatchHadHardError && !detectedAppEditLockThisTask &&
+                    evidenceGateRetries < 2 && !ct.IsCancellationRequested)
+                {
+                    var evidence = goalContract.VerifyCompletionEvidence(
+                        turn.CompletionSummary,
+                        currentSnap.OcrSummary,
+                        _uiaCache.Tree,
+                        goalContract.CreatedAtUtc,
+                        GoalContractDirectoryResolverForTest);
+                    if (!evidence.Passed)
+                    {
+                        evidenceGateRetries++;
+                        LogDiag($"[Evidence Gate] Step {step}: rejected premature completed ({evidence.DefectCode}, retry #{evidenceGateRetries}).");
+                        if (turn.ToolCallIds.Count > 0)
+                            pendingToolOutputs = turn.ToolCallIds
+                                .Select(id => new ToolCallOutputItem(id, evidence.CorrectionHint ?? "Verify the required deliverable and fix any visible errors before completing.", turn.NativeIds.Contains(id)))
+                                .ToList();
+                        obstacleNote = evidence.CorrectionHint;
+                        currentSnap = await _screen.CaptureNowAsync(includeOcr: _settings.EnableLocalOcr, ct: ct).ConfigureAwait(false) ?? currentSnap;
+                        hasFreshSnapFromVerify = true;
+                        continue;
+                    }
+                    else if (!string.IsNullOrEmpty(evidence.VerifiedArtifactPath))
+                    {
+                        goalContract.MarkCompleted("output_location");
+                        goalContract.MarkCompleted("output_format");
+                        AppendTaskNote($"Verified delivered file: {evidence.VerifiedArtifactPath}");
+                    }
+                }
+
+                // Adaptive Autonomous Continuation Guard (v2.3.3):
+                // Weighs real external blockers, progress velocity, budget headroom, step ceiling, and remaining GoalContract
+                // deliverables to prevent early 'partial' abandonment while strictly preventing infinite loops or cost runaway!
+                bool modelClaimedPartial = turn.TaskCompleted &&
+                    string.Equals(turn.CompletionOutcome, "partial", StringComparison.OrdinalIgnoreCase);
+                if (modelClaimedPartial && !ct.IsCancellationRequested)
+                {
+                    bool hasRealBlocker = detectedAppEditLockThisTask ||
+                        lastBatchHadHardError ||
+                        IsRealExternalBlockerSummary(turn.CompletionSummary);
+                    bool budgetNearOrOver = false;
+                    try { var bSnap = _budget.GetBudgetSnapshot(); budgetNearOrOver = bSnap.IsNearLimit || bSnap.IsOverLimit; } catch { }
+
+                    if (autoContinueAttempts > 0 && successfulStepsInTask <= successfulStepsAtLastAutoContinue)
+                        zeroProgressAutoContinues++;
+                    else if (autoContinueAttempts > 0)
+                        zeroProgressAutoContinues = 0;
+
+                    var contDecision = GoalContract.EvaluateAutonomousContinuation(
+                        goalContract,
+                        turn.CompletionSummary,
+                        hasRealExternalBlocker: hasRealBlocker,
+                        budgetNearOrOverLimit: budgetNearOrOver,
+                        currentStep: step,
+                        maxStepCeiling: continuousLoop ? 999 : NonContinuousMaxStepCeiling,
+                        successfulStepsInTask: successfulStepsInTask,
+                        successfulStepsAtLastAutoContinue: successfulStepsAtLastAutoContinue,
+                        consecutiveNoEffect: consecutiveNoEffect,
+                        consecutiveFailures: consecutiveFailures,
+                        autoContinueAttempts: autoContinueAttempts,
+                        zeroProgressAutoContinues: zeroProgressAutoContinues);
+
+                    if (contDecision.ShouldContinue)
+                    {
+                        autoContinueAttempts++;
+                        successfulStepsAtLastAutoContinue = successfulStepsInTask;
+                        LogDiag($"[Autonomous Continuation] Step {step}: preventing early partial ({contDecision.Reason}, attempt #{autoContinueAttempts}).");
+                        if (turn.ToolCallIds.Count > 0)
+                            pendingToolOutputs = turn.ToolCallIds
+                                .Select(id => new ToolCallOutputItem(id, contDecision.GuidancePrompt ?? "Continue and finish the remaining deliverable now.", turn.NativeIds.Contains(id)))
+                                .ToList();
+                        obstacleNote = contDecision.GuidancePrompt;
+                        currentSnap = await _screen.CaptureNowAsync(includeOcr: _settings.EnableLocalOcr, ct: ct).ConfigureAwait(false) ?? currentSnap;
+                        hasFreshSnapFromVerify = true;
+                        continue;
+                    }
+                }
+
                 bool unverifiedZeroProgress = verificationPending && successfulStepsInTask == 0 && lastBatchHadHardError;
                 bool isQuestionOrLookupGoal = AdaptiveModelRouter.IsReadOnlyScreenQuestion(originalGoal) ||
                                               originalGoal.TrimEnd().EndsWith('?');
@@ -3152,6 +3412,14 @@ public sealed class AgentOrchestrator : IDisposable
                     _lastTarget = currentSnap.ActiveWindowTitle;
                     _lastTargetAt = Environment.TickCount64;
                     TryRecordSemanticAppSkillFromTaskAsync(currentSnap.ActiveWindowTitle, currentSnap.ActiveProcessName, history.StepsExecuted);
+                }
+                if (history.Succeeded && goalContract.HasTrackableDeliverables)
+                {
+                    lock (_goalContractLock)
+                    {
+                        if (ReferenceEquals(_lastSessionGoalContract, goalContract))
+                            _lastSessionGoalContract = null;
+                    }
                 }
                 return;
             }
@@ -3259,6 +3527,8 @@ public sealed class AgentOrchestrator : IDisposable
             {
                 history.FirstActionMs = taskSw.ElapsedMilliseconds;
                 _metrics.RecordMs("first_physical_action", history.FirstActionMs);
+                if (history.FirstResponseMs == 0)
+                    history.FirstResponseMs = history.FirstActionMs;
             }
 
             ulong preHash = currentSnap.PerceptualHash;
@@ -3412,12 +3682,14 @@ public sealed class AgentOrchestrator : IDisposable
             }
             ct.ThrowIfCancellationRequested();
 
-            // Continuously calibrate EWMA execution timings from real observed Windows action durations!
+            // Continuously calibrate EWMA execution timings & real batch bias ratio from observed Windows action durations!
             for (int calIdx = 0; calIdx < batchResults.Count && calIdx < turn.PlannedActions.Count; calIdx++)
             {
                 if (batchResults[calIdx].Success && batchResults[calIdx].DurationMs > 0)
                     _executionCalibrator.RecordActionDuration(turn.PlannedActions[calIdx].Type, batchResults[calIdx].DurationMs);
             }
+            if (batchResults.Count == turn.PlannedActions.Count && batchResults.All(r => r.Success))
+                _executionCalibrator.RecordObservedBatchDuration(turn.PlannedActions, batchSw.ElapsedMilliseconds);
             if (batchIsIntentionalTransition && batchResults.Any(r => r.Success))
                 Volatile.Write(ref _expectedTransitionUntilTick, Environment.TickCount64 + 1400);
 
@@ -3440,12 +3712,32 @@ public sealed class AgentOrchestrator : IDisposable
                 if (Volatile.Read(ref _activePreThinkHttpDispatched) != 0)
                     history.UnverifiedCancelledRequests++;
                 preThinkTracker.RecordInvalidation(invKind);
+                if (invKind == PreThinkInvalidationKind.NewUserSteering)
+                    preThinkTracker.RecordSteeringBurstCancellation(expectedModelLatMs: _executionCalibrator.ModelLatencyMsEwma);
                 cancelSpeculationOnBatchAbort.Dispose();
                 CancelAndClearPreThink();
             }
 
-            var stepResultLines = batchResults.Select(r => $"[S{step}/{r.LayerUsed}] {(r.Success ? "OK" : "ERR")}: {r.Message}").ToList();
-            history.StepsExecuted.AddRange(stepResultLines.Select(FormatPersistedStepLine));
+            var stepResultLines = batchResults.Select((r, idx) =>
+            {
+                string actInfo = idx < turn.PlannedActions.Count
+                    ? FormatPersistedActionBrief(turn.PlannedActions[idx])
+                    : string.Empty;
+                string prefix = string.IsNullOrEmpty(actInfo)
+                    ? $"[S{step}/{r.LayerUsed}]"
+                    : $"[S{step}/{r.LayerUsed}/{actInfo}]";
+                return $"{prefix} {(r.Success ? "OK" : "ERR")}: {r.Message}";
+            }).ToList();
+            history.StepsExecuted.AddRange(stepResultLines.Select(line => FormatPersistedStepLine(line)));
+            lock (_diagLock)
+            {
+                foreach (var sl in stepResultLines)
+                {
+                    _liveRecentStepsSnapshot.Add(FormatPersistedStepLine(sl, 200));
+                    while (_liveRecentStepsSnapshot.Count > 6)
+                        _liveRecentStepsSnapshot.RemoveAt(0);
+                }
+            }
 
             // Auto-record verified local file & tab milestones into taskNotes and update lockedTaskHwnd on intentional window switches!
             for (int rIdx = 0; rIdx < batchResults.Count && rIdx < turn.PlannedActions.Count; rIdx++)
@@ -3535,7 +3827,12 @@ public sealed class AgentOrchestrator : IDisposable
                     : string.Empty;
                 obstacleNote = $"USER_HANDED_BACK_CONTROL: The user briefly took manual mouse/keyboard control (possibly adjusting the screen, clicking an item, or switching windows) and then handed control back ('Ajana bırak').{beforeSummary} Inspect the FRESH screenshot and UIA controls right now and seamlessly continue completing USER GOAL from the current state—do NOT ask the user to repeat the goal, do NOT redo already-completed steps, and immediately perform the next needed action (or call mark_task_complete if the goal is already satisfied).";
                 SetState(AgentVisualState.Thinking);
-                LogDiag($"[Takeover] Seamlessly resumed on '{currentSnap?.ActiveWindowTitle ?? "unknown"}' (focus restored, fresh snapshot & UIA ready).");
+                string resumedWindowLabel = !string.IsNullOrWhiteSpace(currentSnap?.ActiveWindowTitle)
+                    ? currentSnap.ActiveWindowTitle
+                    : (!string.IsNullOrWhiteSpace(currentSnap?.ActiveProcessName)
+                        ? currentSnap.ActiveProcessName
+                        : (!string.IsNullOrWhiteSpace(_screen.LastExternalWindowTitle) ? _screen.LastExternalWindowTitle : "unknown"));
+                LogDiag($"[Takeover] Seamlessly resumed on '{resumedWindowLabel}' (focus restored, fresh snapshot & UIA ready).");
                 continue;
             }
 
@@ -3548,11 +3845,125 @@ public sealed class AgentOrchestrator : IDisposable
             // Only hard-stop on explicit user decline or OS admin/UAC block; recoverable scope notices feed back so model adapts cleanly!
             var hardBlock = batchResults.FirstOrDefault(r =>
                 r.RequiresConfirmation ||
+                r.ElevationBoundary != ElevationBoundaryKind.None ||
                 (r.Blocked && (r.Message.Contains("Administrator", StringComparison.OrdinalIgnoreCase) ||
                                r.Message.Contains("declined", StringComparison.OrdinalIgnoreCase) ||
                                r.Message.Contains("Control unavailable", StringComparison.OrdinalIgnoreCase))));
             if (hardBlock != null)
             {
+                bool isElevationBlock = hardBlock.ElevationBoundary is ElevationBoundaryKind.OsSecurityConsentOrSecureDesktop
+                    or ElevationBoundaryKind.ElevatedDesktopApp or ElevationBoundaryKind.AccessDeniedUnverified;
+                if (isElevationBlock)
+                {
+                    var (blkHwnd, blkTitle, blkProc) = ScreenCaptureEngine.GetActiveWindowInfo();
+                    var checkpoint = new PendingOsApprovalCheckpoint(
+                        OriginalGoal: originalGoal,
+                        BlockedHwnd: blkHwnd,
+                        BlockedTitle: blkTitle,
+                        BlockedProcess: blkProc,
+                        BoundaryKind: hardBlock.ElevationBoundary,
+                        TurnLang: turnLang,
+                        ActiveDirectives: activeDirectives.ToList(),
+                        TaskNotes: taskNotes.TakeLast(8).ToList(),
+                        CreatedAtUtc: DateTimeOffset.UtcNow);
+
+                    string localizedBlockMsg = hardBlock.Message;
+                    if (string.IsNullOrWhiteSpace(localizedBlockMsg) ||
+                        localizedBlockMsg.Contains("Enable Elevated Execution Mode in Settings", StringComparison.OrdinalIgnoreCase))
+                    {
+                        localizedBlockMsg = hardBlock.ElevationBoundary == ElevationBoundaryKind.OsSecurityConsentOrSecureDesktop
+                            ? TL("msg_uac_user_approval_needed")
+                            : LocalizationService.FormatForLanguage(turnLang, "msg_uipi_elevated_app_blocked",
+                                string.IsNullOrWhiteSpace(blkTitle) ? blkProc : blkTitle);
+                    }
+
+                    SetState(AgentVisualState.WaitingUser);
+                    AssistantStreamUpdated?.Invoke(localizedBlockMsg, true);
+                    LogDiag($"[OS-Approval] Boundary detected ({hardBlock.ElevationBoundary}) on '{blkTitle}' ({blkProc}). AutoResume={_settings.AutoResumeAfterOsApproval}.");
+
+                    if (_settings.AutoResumeAfterOsApproval && !ct.IsCancellationRequested)
+                    {
+                        var (waitOutcome, resumedSample) = await WaitForOsApprovalAndVerifyAsync(checkpoint, ct).ConfigureAwait(false);
+                        if (waitOutcome == OsApprovalWaitOutcome.ApprovedAndReady)
+                        {
+                            // Clear ALL stale error/retry state so previous elevation errors NEVER leak onto the new accessible window!
+                            consecutiveNoEffect = 0;
+                            consecutiveFailures = 0;
+                            lastBatchHadHardError = false;
+                            lastBatchErrorWasRecoverableSourceBlock = false;
+                            repeatedSignatureCount = 0;
+                            sameCoreSigStreak = 0;
+                            pingPongWarnings = 0;
+                            lastActionSignature = lastCoreSignature = null;
+                            recentCoreSignatures.Clear();
+                            verificationPending = false;
+                            tried.Clear();
+                            ResetChainForFreshContext();
+                            _uiaCache = (IntPtr.Zero, string.Empty, 0, string.Empty);
+
+                            SetState(AgentVisualState.Thinking);
+                            AssistantStreamUpdated?.Invoke(TL("msg_uac_auto_resuming"), true);
+                            if (resumedSample != null && resumedSample.ForegroundHwnd != IntPtr.Zero &&
+                                !resumedSample.ForegroundProcess.Equals("CBDesktopAgent", StringComparison.OrdinalIgnoreCase))
+                            {
+                                lockedTaskHwnd = resumedSample.ForegroundHwnd;
+                            }
+                            currentSnap = await _screen.CaptureNowAsync(includeOcr: _settings.EnableLocalOcr, ct: ct).ConfigureAwait(false) ?? currentSnap;
+                            hasFreshSnapFromVerify = true;
+                            string targetDesc = resumedSample != null && !string.IsNullOrWhiteSpace(resumedSample.ForegroundTitle)
+                                ? $"'{resumedSample.ForegroundTitle}' ({resumedSample.ForegroundProcess})"
+                                : $"'{currentSnap.ActiveWindowTitle}' ({currentSnap.ActiveProcessName})";
+                            obstacleNote = $"OS_APPROVAL_COMPLETED_AUTO_RESUME: The user completed the Windows security/UAC prompt and the active window {targetDesc} is now verified accessible (no UIPI/UAC barrier). All previous elevation errors are cleared. Immediately continue completing USER GOAL from the current screen state WITHOUT asking the user for permission or confirmation.";
+                            LogDiag($"[OS-Approval] Verified accessible window {targetDesc} -> automatically resumed task without asking user.");
+                            continue;
+                        }
+
+                        if (waitOutcome == OsApprovalWaitOutcome.DeniedOrCancelled)
+                        {
+                            lock (_diagLock) { _pendingOsApproval = null; }
+                            history.Outcome = TaskOutcome.Cancelled;
+                            history.Succeeded = false;
+                            history.StatusSummary = TL("msg_uac_user_denied");
+                            AssistantStreamUpdated?.Invoke(history.StatusSummary, true);
+                            LogDiag("[OS-Approval] Detected user denial/cancellation -> stopped cleanly.");
+                            return;
+                        }
+
+                        if (waitOutcome == OsApprovalWaitOutcome.StillBlocked && resumedSample != null)
+                        {
+                            string stillTitle = string.IsNullOrWhiteSpace(resumedSample.ForegroundTitle) ? resumedSample.ForegroundProcess : resumedSample.ForegroundTitle;
+                            string stillMsg = resumedSample.ElevationBoundary == ElevationBoundaryKind.OsSecurityConsentOrSecureDesktop
+                                ? TL("msg_uac_user_approval_needed")
+                                : LocalizationService.FormatForLanguage(turnLang, "msg_uipi_elevated_app_blocked", stillTitle);
+                            lock (_diagLock)
+                            {
+                                _pendingOsApproval = checkpoint with
+                                {
+                                    BlockedHwnd = resumedSample.ForegroundHwnd,
+                                    BlockedTitle = stillTitle,
+                                    BlockedProcess = resumedSample.ForegroundProcess,
+                                    BoundaryKind = resumedSample.ElevationBoundary,
+                                    CreatedAtUtc = DateTimeOffset.UtcNow
+                                };
+                            }
+                            history.Outcome = TaskOutcome.Partial;
+                            history.Succeeded = false;
+                            history.StatusSummary = stillMsg;
+                            AssistantStreamUpdated?.Invoke(stillMsg, true);
+                            LogDiag($"[OS-Approval] Target remained elevated after prompt ({resumedSample.ElevationBoundary} on '{stillTitle}').");
+                            return;
+                        }
+                    }
+
+                    // Auto-resume disabled or timed out: preserve checkpoint for 3 min so "Onayı verdim" / "Devam et" resumes seamlessly!
+                    lock (_diagLock) { _pendingOsApproval = checkpoint; }
+                    history.Outcome = TaskOutcome.Partial;
+                    history.Succeeded = false;
+                    history.StatusSummary = localizedBlockMsg;
+                    return;
+                }
+
+                history.Outcome = hardBlock.RequiresConfirmation ? TaskOutcome.Cancelled : TaskOutcome.Partial;
                 history.StatusSummary = hardBlock.Message;
                 AssistantStreamUpdated?.Invoke(history.StatusSummary, true);
                 return;
@@ -3671,11 +4082,23 @@ public sealed class AgentOrchestrator : IDisposable
                                 SaveGamePlaybookInsightAsync(before.ActiveWindowTitle, before.ActiveProcessName, "KAÇIN", $"{deadAct} etkisiz kaldı");
                         }
                         bool wasPureKeyboardBatch = turn.PlannedActions.All(a => a.Type is "hotkey" or "keypress" or "key_press" or "hold_keys" or "type_text");
-                        obstacleNote = (continuousLoop && consecutiveNoEffect >= 2)
-                            ? (wasPureKeyboardBatch
-                                ? $"KEYBOARD_FOCUS_STAGNATION (x{consecutiveNoEffect}): Your keyboard inputs produced ZERO visible change! Do NOT repeat keys blindly — click once inside the active game board/canvas center (or check if a Game Over / 'Play Again' / cookie overlay is blocking focus), verify change, and only then resume keyboard play!"
-                                : $"No visible effect (x{consecutiveNoEffect}). Check if the game/input box lost keyboard focus (click inside the active canvas/input once), check if Game Over/popup/overlay appeared, or try different directions/controls instead of repeating blocked moves!")
-                            : "No visible effect. Check focus and target state. Do not repeat a toggle. Use a different method.";
+                        var (isEditLocked, lockIndicator) = !continuousLoop && consecutiveNoEffect >= 2
+                            ? GoalContract.DetectAppEditLock(verifySnap.ActiveWindowTitle, verifySnap.OcrSummary, _uiaCache.Tree)
+                            : (false, null);
+                        if (isEditLocked)
+                        {
+                            detectedAppEditLockThisTask = true;
+                            obstacleNote = $"APP_EDIT_LOCKED_DETECTED ('{lockIndicator}'): The active application '{verifySnap.ActiveWindowTitle}' is unlicensed, activation-locked, or read-only — further clicks inside it will keep failing. Stop looping immediately, inform the user in 1 clear sentence in their language, and offer a clean alternative (e.g., an unlocked editor, browser web app, or generating the file directly locally) awaiting their choice or preference.";
+                            LogDiag($"[EditLock] Step {step}: detected read-only/unlicensed app lock '{lockIndicator}' on '{verifySnap.ActiveWindowTitle}' after {consecutiveNoEffect} ineffective steps.");
+                        }
+                        else
+                        {
+                            obstacleNote = (continuousLoop && consecutiveNoEffect >= 2)
+                                ? (wasPureKeyboardBatch
+                                    ? $"KEYBOARD_FOCUS_STAGNATION (x{consecutiveNoEffect}): Your keyboard inputs produced ZERO visible change! Do NOT repeat keys blindly — click once inside the active game board/canvas center (or check if a Game Over / 'Play Again' / cookie overlay is blocking focus), verify change, and only then resume keyboard play!"
+                                    : $"No visible effect (x{consecutiveNoEffect}). Check if the game/input box lost keyboard focus (click inside the active canvas/input once), check if Game Over/popup/overlay appeared, or try different directions/controls instead of repeating blocked moves!")
+                                : "No visible effect. Check focus and target state. Do not repeat a toggle. Use a different method.";
+                        }
                         LogDiag($"[Obstacle] Step {step}: no visible screen change detected (#{consecutiveNoEffect}).");
                     }
                     else
@@ -3859,12 +4282,14 @@ public sealed class AgentOrchestrator : IDisposable
         try
         {
             var dbUsage = _budget.GetTaskUsageSummary(history.TaskId);
-            if (dbUsage.TotalCalls > 0)
+            if (dbUsage.TotalCalls > 0 || dbUsage.CancelledCalls > 0)
             {
                 history.ModelCallCount = dbUsage.TotalCalls;
                 history.DecisionsCallCount = dbUsage.DecisionsCalls;
                 history.SttCallCount = dbUsage.SttCalls;
-                history.EstimatedCostUsd = dbUsage.ConfirmedCostUsd;
+                history.ConfirmedCostUsd = dbUsage.ConfirmedCostUsd;
+                history.EstimatedCancelledCostUsd = dbUsage.EstimatedCancelledCostUsd;
+                history.EstimatedCostUsd = dbUsage.EstimatedTotalCostUsd;
                 history.InputTokens = dbUsage.InputTokens;
                 history.CachedInputTokens = dbUsage.CachedInputTokens;
                 history.OutputTokens = dbUsage.OutputTokens;
@@ -3873,9 +4298,18 @@ public sealed class AgentOrchestrator : IDisposable
                     ? Math.Round((double)dbUsage.CachedInputTokens / dbUsage.InputTokens, 4)
                     : 0.0;
                 history.AiReasoningMs = dbUsage.SumLatencyMs;
+                if (dbUsage.CancelledCalls > 0)
+                {
+                    history.UnverifiedCancelledRequests = Math.Max(history.UnverifiedCancelledRequests, dbUsage.CancelledCalls);
+                    if (history.PreThinkCancelled > 0 && history.PreThinkWastedCostUsd < dbUsage.EstimatedCancelledCostUsd)
+                        history.PreThinkWastedCostUsd = dbUsage.EstimatedCancelledCostUsd;
+                }
             }
         }
         catch { }
+
+        if (history.FirstResponseMs == 0 && history.FirstActionMs > 0)
+            history.FirstResponseMs = history.FirstActionMs;
 
         if (history.Outcome == TaskOutcome.Unverified && history.Succeeded)
             history.Outcome = TaskOutcome.Completed;
@@ -3971,7 +4405,8 @@ public sealed class AgentOrchestrator : IDisposable
         DIRECT CHAT vs ACTION RULE: If the user's message is ONLY casual conversation, feedback, praise, frustration, or a read-only question needing NO desktop click/type (e.g. 'lan', 'neyse bekle', 'bunu genel anlamda yapabilmen lazım', 'boşver'), reply concisely in plain text with ZERO tool calls — NEVER click or focus anything unrequested! Conversely, if the user asks to perform, start, test, research, or affirms your previous offer ('bu testi yapar mısın?', 'evet hadi hızlıca'), IMMEDIATELY execute it with desktop tools on Turn 1 — NEVER tell the user to click Start themselves or send a screenshot!
         PLATFORM & DATA INTEGRITY RULE:
         - PLATFORM FIDELITY: When the user explicitly specifies a native app or platform (e.g. Steam, Excel, Word, VS Code, Chrome), ALWAYS try to launch/open that exact platform FIRST via open_app/focus_window! NEVER silently substitute a browser clone without first attempting the requested platform and informing the user if blocked!
-        - PRE-WRITE TARGET & CELL INTEGRITY: Before typing a cell range/address (e.g. 'G1:H1'), formula, or search query into a Name Box / address bar / form input, verify that focus is ACTUALLY in that input box (not inside a data cell or document body!) so you NEVER overwrite existing user data! When styling/formatting existing tables or documents, verify afterward that no data cell was corrupted, no numeric/currency cell shows '###' overflow, all monetary columns requested use consistent currency formatting, and no chart/visual overlaps text!
+        - PRE-WRITE TARGET & CELL INTEGRITY: Before typing a cell range/address (e.g. 'G1:H1'), formula, or search query into a Name Box / address bar / form input, verify that focus is ACTUALLY in that input box (not inside a data cell or document body!) so you NEVER overwrite existing user data! When styling/formatting existing tables, charts, or documents, proactively verify and fix missing rows, broken formulas (#ERROR!/#REF!/#VALUE!), '###' column overflow, inconsistent units/rates, and charts obscuring data WITHOUT waiting for the user to point them out!
+        - COMPLETE DELIVERABLE & EVIDENCE RULE: Preserve every requirement in GOAL_CONTRACT_CHECKLIST (format, save location, formulas, visuals, sources, item count). NEVER leave a solvable task early as 'partial' when an open menu, button, or fix is right in front of you. When saving/exporting a file, verify it actually exists at the requested location in the requested format with valid non-empty content before calling mark_task_complete.
         - HONEST OUTCOME & AUTOMATION TRANSPARENCY: Set mark_task_complete(outcome='completed') ONLY when the goal is truly verified complete; use 'partial', 'failed', or 'unverified' if anything could not be verified or failed. On speed benchmarks (typing/reaction), report machine-assisted results transparently without pretending they reflect human typing speed.
         PROFILE PICKER & VISIBLE TARGET RULE: When the user says '<Name> aç' (e.g. 'Cenk Barut aç') while a profile picker ('Chrome'u kim kullanıyor?'), folder, or desktop icon named <Name> is visible, clicking that visible profile/icon COMPLETES the goal! Once the profile window opens, IMMEDIATELY call mark_task_complete—NEVER press Ctrl+L, NEVER type the profile name into the address bar, and NEVER search Google or YouTube for a profile name!
         IN-APP NEW GAME / RESTART RULE: When already inside a game/app (e.g. 2048, Chess, editor) and the user says 'yeni bir oyun aç / yeni oyun / baştan başlat / new game', ALWAYS restart/start a fresh round of the CURRENT game ('New Game' / 'Yeni Oyun' / 'Try Again')—NEVER click an unrelated sidebar game (like Tetris, Snake, Solitaire) unless the user explicitly names that other game or says 'başka/farklı bir oyun'!
@@ -4007,7 +4442,7 @@ public sealed class AgentOrchestrator : IDisposable
           * NEVER use right-click 'Diğer sekmeleri kapat' / 'Close other tabs' when the user asks to keep 2 or more tabs — that context menu mathematically destroys every kept tab except one!
           * RESEARCH DISCIPLINE: Do NOT loop fruitless Google searches; open promising articles directly, read them thoroughly, and report verified facts clearly!
         - LIVE VISION, REFLEX, KEYSTROKE & REAL-TIME PC GAMEPLAY RULE:
-          * For 2D/3D real-time PC games (Vampire Survivors, Minecraft, survival/action/sandbox/FPS games): NEVER spam 20ms single hotkey('W') / hotkey('ARROWDOWN') micro-taps! ALWAYS use hold_keys(keys=['W','D'], duration_ms=650) chained into 3-5 smooth arcs (~1.8-2.6s total movement per turn) for natural diagonal kiting, sprinting (['Ctrl','W']), jumping (['W','Space']), and dodging! Use mouse_delta(dx, dy, steps=8) to smoothly rotate 3D game cameras (Minecraft/FPS — absolute move(x,y) does NOT rotate pointer-locked 3D cameras!), and mouse_hold(button='left'|'right', duration_ms=...) for mining blocks, attacking, or drawing bows!
+          * For 2D/3D real-time PC games (survival/action/sandbox/FPS/camera-controlled apps): NEVER spam 20ms single hotkey('W') / hotkey('ARROWDOWN') micro-taps! ALWAYS use hold_keys(keys=['W','D'], duration_ms=700) chained into 3-5 smooth arcs (~2.2-3.2s total movement per turn so ACCU overlaps cloud latency cleanly) for natural diagonal kiting, sprinting (['Ctrl','W']), jumping (['W','Space']), and dodging! In pointer-locked 3D/camera apps, ALWAYS use mouse_delta(dx, dy) to rotate camera/aim and click(button='left') or mouse_hold(button='left', duration_ms=...) WITHOUT x,y to interact/fire at the crosshair — NEVER send absolute click(x,y) while pointer-locked, NEVER fire blindly at walls/ceiling/empty air without a confirmed visible target, and if CAMERA_NO_ROTATION_DETECTED appears, immediately check focus/menu/raw-input or pivot to keyboard controls!
           * For Aim Trainer / rapid spawning targets inside a region: ALWAYS call watch_and_click_change(x, y, width, height, mode='centroid', repeat_count=30, click_first_x=..., click_first_y=...) in ONE single call (clicks Target #1 and chains all remaining targets locally at ~40-110ms at $0 cost, stopping cleanly on results)! NEVER click 30 targets one-by-one from the cloud!
           * For Click Speed / CPS / timed rapid clicking on one spot: call rapid_click(x, y, duration_ms=5200, interval_ms=18) in ONE single call (~45-50 CPS locally at $0 cost, auto-stops on results screen)!
           * For continuous / endless fast clicking ('hiç durmadan', 'dur diyene kadar seri tıkla', Cookie Clicker grinding): ALWAYS call rapid_click(x, y, continuous=true, interval_ms=18) — runs locally at ~45-50 CPS ($0 cost, ZERO cloud pauses) until the user stops or moves the mouse! NEVER waste turns on passive wait(5000)/wait(10000) during clicker games!
@@ -4421,8 +4856,211 @@ public sealed class AgentOrchestrator : IDisposable
     internal static bool IsHardActionError(ActionExecutionResult r)
         => !r.Success && !r.AbortedByScreenChange && !r.AbortedByUserTakeover && !r.IsBenignWaitTimeout;
 
-    internal static string FormatPersistedStepLine(string line, int maxChars = 600)
+    internal static bool IsOsApprovalCompletedUtterance(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return false;
+        var clean = LocalFastPathExecutor.NormalizeLowerTurkishSafe(text.Trim()).TrimEnd('.', '!', '?', '。', '！', '？');
+        if (clean.Length > 72) return false;
+        return Regex.IsMatch(clean,
+            @"(?i)^(?:tamam\s*,?\s*|ok(?:ay)?\s*,?\s*)?(?:onay(?:ı|i)?\s+verdim|onayladım|evet\s+dedim|izin\s+verdim|açtım|devam(?:\s+et)?|kaldığın\s+yerden\s+devam(?:\s+et)?|i\s+approved(?:\s+it)?|approved|i\s+clicked\s+yes|clicked\s+yes|done\s*,?\s*continue|continue|resume|bestätigt|weiter|approuvé|continuer|aprobado|continuar|approvato|continua|aprovado|continuar|подтвердил|продолжай|承認しました|続けて|已批准|继续|وافقت|تابع|հաստատեցի|շարունակիր)$",
+            RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(150));
+    }
+
+    internal static bool IsOsApprovalDeniedUtterance(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return false;
+        var clean = LocalFastPathExecutor.NormalizeLowerTurkishSafe(text.Trim()).TrimEnd('.', '!', '?', '。', '！', '？');
+        if (clean.Length > 72) return false;
+        return Regex.IsMatch(clean,
+            @"(?i)^(?:hayır\s+dedim|reddettim|iptal\s+ettim|onay\s+vermedim|izin\s+vermedim|vazgeçtim|i\s+declined|declined|denied|cancelled|canceled|i\s+clicked\s+no|abgelehnt|abgebrochen|refusé|annulé|rechazado|cancelado|rifiutato|annullato|recusado|отклонил|отменил|拒否しました|キャンセルしました|已拒绝|已取消|رفضت|ألغيت|մերժեցի|չեղարկեցի)$",
+            RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(150));
+    }
+
+    internal static bool IsOsApprovalDeniedOrCancelledScreen(string? title, string? ocrOrText)
+    {
+        string combined = $"{title} {ocrOrText}";
+        if (string.IsNullOrWhiteSpace(combined)) return false;
+        return Regex.IsMatch(combined,
+            @"(?i)(?:canceled\s+by\s+the\s+user|cancelled\s+by\s+the\s+user|kullanıcı\s+tarafından\s+iptal|error\s*1223|0x800704c7|access\s+is\s+denied|erişim\s+engellendi|elevation\s+required|yükseltme\s+gerekiyor|operation\s+was\s+canceled|işlem\s+iptal\s+edildi|privilege\s+not\s+held|benutzer\s+abgebrochen|annulée\s+par\s+l'utilisateur|cancelada\s+por\s+el\s+usuario|отменена\s+пользователем)",
+            RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(150));
+    }
+
+    /// <summary>
+    /// Pure state-transition evaluator after a Windows UAC/UIPI boundary pause:
+    /// cleanly distinguishes Approved &amp; Accessible vs Denied/Cancelled vs StillBlocked.
+    /// </summary>
+    internal static OsApprovalWaitOutcome EvaluatePostOsApprovalState(
+        ElevationBoundaryKind initialBoundary,
+        IntPtr initialBlockedHwnd,
+        OsApprovalProbeSample currentSample)
+    {
+        if (currentSample.IsSecureDesktop ||
+            currentSample.ElevationBoundary == ElevationBoundaryKind.OsSecurityConsentOrSecureDesktop)
+            return OsApprovalWaitOutcome.StillBlocked;
+
+        if (IsOsApprovalDeniedOrCancelledScreen(currentSample.ForegroundTitle, currentSample.OcrOrTextHint))
+            return OsApprovalWaitOutcome.DeniedOrCancelled;
+
+        if (currentSample.ElevationBoundary != ElevationBoundaryKind.None)
+        {
+            // If we started on a UAC prompt and now the foreground is a DIFFERENT ElevatedDesktopApp window,
+            // UAC itself finished, but the target child app is High-IL and still blocked by UIPI.
+            if (initialBoundary == ElevationBoundaryKind.OsSecurityConsentOrSecureDesktop &&
+                currentSample.ForegroundHwnd != IntPtr.Zero &&
+                currentSample.ForegroundHwnd != initialBlockedHwnd)
+                return OsApprovalWaitOutcome.StillBlocked;
+
+            return OsApprovalWaitOutcome.StillBlocked;
+        }
+
+        // Foreground is accessible (ElevationBoundary == None). Ignore our own overlay window while focus settles.
+        if (string.Equals(currentSample.ForegroundProcess, "CBDesktopAgent", StringComparison.OrdinalIgnoreCase))
+            return OsApprovalWaitOutcome.StillBlocked;
+
+        return OsApprovalWaitOutcome.ApprovedAndReady;
+    }
+
+    private OsApprovalProbeSample ProbeOsApprovalLiveState()
+    {
+        if (OsApprovalProbeOverrideForTest != null)
+            return OsApprovalProbeOverrideForTest();
+
+        bool secDesk = _computerUse.IsSecureDesktopActive();
+        if (secDesk)
+            return new OsApprovalProbeSample(true, IntPtr.Zero, string.Empty, "consent", ElevationBoundaryKind.OsSecurityConsentOrSecureDesktop);
+
+        var (hwnd, title, proc) = ScreenCaptureEngine.GetActiveWindowInfo();
+        var info = _computerUse.ClassifyWindowElevation(hwnd, title);
+        return new OsApprovalProbeSample(info.IsSecureDesktop, hwnd, title, string.IsNullOrWhiteSpace(proc) ? info.ProcessName : proc, info.Kind);
+    }
+
+    private async Task<(OsApprovalWaitOutcome Outcome, OsApprovalProbeSample? Sample)> WaitForOsApprovalAndVerifyAsync(
+        PendingOsApprovalCheckpoint checkpoint,
+        CancellationToken ct)
+    {
+        var wakeTcs = new TaskCompletionSource<OsApprovalWaitOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
+        lock (_diagLock)
+        {
+            _pendingOsApproval = checkpoint;
+            _osApprovalWakeTcs = wakeTcs;
+        }
+
+        var waitSw = Stopwatch.StartNew();
+        long accessibleSinceMs = -1;
+        long stillElevatedChildSinceMs = -1;
+        try
+        {
+            while (!ct.IsCancellationRequested && waitSw.ElapsedMilliseconds < OsApprovalAutoWaitTimeoutMs)
+            {
+                if (wakeTcs.Task.IsCompleted)
+                {
+                    var manual = await wakeTcs.Task.ConfigureAwait(false);
+                    if (manual == OsApprovalWaitOutcome.DeniedOrCancelled)
+                        return (OsApprovalWaitOutcome.DeniedOrCancelled, null);
+
+                    // User verbally confirmed approval -> still re-verify live OS window & elevation!
+                    var verifiedSample = ProbeOsApprovalLiveState();
+                    var verifiedOutcome = EvaluatePostOsApprovalState(checkpoint.BoundaryKind, checkpoint.BlockedHwnd, verifiedSample);
+                    if (verifiedOutcome == OsApprovalWaitOutcome.ApprovedAndReady)
+                        return (OsApprovalWaitOutcome.ApprovedAndReady, verifiedSample);
+                    if (verifiedOutcome == OsApprovalWaitOutcome.DeniedOrCancelled)
+                        return (OsApprovalWaitOutcome.DeniedOrCancelled, verifiedSample);
+                    // Reset TCS if UAC hasn't finished dismissing yet, give it a brief moment
+                    wakeTcs = new TaskCompletionSource<OsApprovalWaitOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    lock (_diagLock) { _osApprovalWakeTcs = wakeTcs; }
+                }
+
+                var sample = ProbeOsApprovalLiveState();
+                var eval = EvaluatePostOsApprovalState(checkpoint.BoundaryKind, checkpoint.BlockedHwnd, sample);
+                if (eval == OsApprovalWaitOutcome.DeniedOrCancelled)
+                    return (OsApprovalWaitOutcome.DeniedOrCancelled, sample);
+
+                if (eval == OsApprovalWaitOutcome.ApprovedAndReady)
+                {
+                    if (accessibleSinceMs < 0) accessibleSinceMs = waitSw.ElapsedMilliseconds;
+                    if (waitSw.ElapsedMilliseconds - accessibleSinceMs >= OsApprovalSettleMs)
+                    {
+                        // Final OCR/denial sanity check on the newly accessible window before resuming
+                        if (string.IsNullOrWhiteSpace(sample.OcrOrTextHint) && OsApprovalProbeOverrideForTest == null && _settings.EnableLocalOcr)
+                        {
+                            var verifySnap = await _screen.CaptureNowAsync(includeOcr: true, ct: ct).ConfigureAwait(false);
+                            if (verifySnap != null && IsOsApprovalDeniedOrCancelledScreen(verifySnap.ActiveWindowTitle, verifySnap.OcrSummary))
+                                return (OsApprovalWaitOutcome.DeniedOrCancelled, sample with { OcrOrTextHint = verifySnap.OcrSummary });
+                        }
+                        return (OsApprovalWaitOutcome.ApprovedAndReady, sample);
+                    }
+                }
+                else
+                {
+                    accessibleSinceMs = -1;
+                    // If UAC dismissed and transitioned directly into an ElevatedDesktopApp child window for >= 1.5s, report accurately instead of hanging!
+                    if (checkpoint.BoundaryKind == ElevationBoundaryKind.OsSecurityConsentOrSecureDesktop &&
+                        sample.ElevationBoundary == ElevationBoundaryKind.ElevatedDesktopApp &&
+                        sample.ForegroundHwnd != IntPtr.Zero &&
+                        sample.ForegroundHwnd != checkpoint.BlockedHwnd)
+                    {
+                        if (stillElevatedChildSinceMs < 0) stillElevatedChildSinceMs = waitSw.ElapsedMilliseconds;
+                        if (waitSw.ElapsedMilliseconds - stillElevatedChildSinceMs >= Math.Max(OsApprovalSettleMs * 2, 1200))
+                            return (OsApprovalWaitOutcome.StillBlocked, sample);
+                    }
+                    else
+                    {
+                        stillElevatedChildSinceMs = -1;
+                    }
+                }
+
+                var delayTask = Task.Delay(Math.Clamp(OsApprovalPollIntervalMs, 20, 1000), ct);
+                await Task.WhenAny(delayTask, wakeTcs.Task).ConfigureAwait(false);
+            }
+
+            return ct.IsCancellationRequested
+                ? (OsApprovalWaitOutcome.AbortedByUser, null)
+                : (OsApprovalWaitOutcome.TimedOut, ProbeOsApprovalLiveState());
+        }
+        catch (OperationCanceledException)
+        {
+            return (OsApprovalWaitOutcome.AbortedByUser, null);
+        }
+        finally
+        {
+            lock (_diagLock)
+            {
+                if (ReferenceEquals(_osApprovalWakeTcs, wakeTcs))
+                    _osApprovalWakeTcs = null;
+            }
+        }
+    }
+
+    internal static string FormatPersistedStepLine(string line)
+        => FormatPersistedStepLine(line, 600);
+
+    internal static string FormatPersistedStepLine(string line, int maxChars)
         => string.IsNullOrEmpty(line) || line.Length <= maxChars ? line : line[..maxChars] + "… [truncated]";
+
+    internal static string FormatPersistedActionBrief(DesktopAction action)
+    {
+        if (action == null || string.IsNullOrWhiteSpace(action.Type)) return string.Empty;
+        return action.Type switch
+        {
+            "click" or "double_click" or "right_click" when action.X.HasValue && action.Y.HasValue =>
+                $"{action.Type}({action.X},{action.Y})",
+            "click" or "double_click" or "right_click" =>
+                $"{action.Type}(cur)",
+            "mouse_delta" =>
+                $"mouse_delta(dx={action.DeltaX ?? 0},dy={action.DeltaY ?? 0},s={action.Steps ?? 8})",
+            "mouse_hold" =>
+                action.X.HasValue && action.Y.HasValue
+                    ? $"mouse_hold({action.Button ?? "left"},{action.X},{action.Y},{action.DurationMs ?? 300}ms)"
+                    : $"mouse_hold({action.Button ?? "left"},cur,{action.DurationMs ?? 300}ms)",
+            "hold_keys" =>
+                $"hold_keys({string.Join("+", action.Keys ?? [])},{action.DurationMs ?? action.WaitMs ?? 500}ms)",
+            "hotkey" =>
+                $"hotkey({string.Join("+", action.Keys ?? [])})",
+            "key_press" =>
+                $"key_press({string.Join("+", action.Keys ?? [])})",
+            _ => action.Type
+        };
+    }
 
     private void OnScreenStateBusChanged(ScreenStateSnapshot state)
     {
@@ -4785,9 +5423,9 @@ public sealed class AgentOrchestrator : IDisposable
         var clean = (insight ?? string.Empty).Trim();
         if (clean.Length < 4) return false;
 
-        // NEVER persist exit, quit, stop, close, or frustrated one-off complaints into a game's playbook!
+        // NEVER persist exit, quit, stop, close, or frustrated/emotional one-off reactions into permanent game_playbook rules!
         if (Regex.IsMatch(clean,
-            @"(?i)(?:\b(?:çık\w*|kapat\w*|dur\b|durdur\w*|iptal\w*|vazgeç\w*|bırak\w*|niye\b|neden\b|demedim\b|çok\s+yavaş|yavaş\s+oyn\w*|oynasana|yanlış\s+bast|saçmalı|kafayı\s+yed|exit|quit|close\s+game|stop\s+playing|alt\+f4|too\s+slow|didn'?t\s+(?:say|ask))\b|\S+(?:dan|den|tan|ten)\s+çık)"))
+            @"(?i)(?:\b(?:çık\w*|kapat\w*|dur\b|durdur\w*|iptal\w*|vazgeç\w*|bırak\w*|niye\b|neden\b|demedim\b|çok\s+yavaş|yavaş\s+oyn\w*|oynasana|yanlış\s+bast|saçmalı|kafayı\s+yed|hadi\s+asistan\w*|asistanım\s+ya|dinlemiyor\w*|anlamıyorsun|beceremedin|uymuyorsun|ya\s+hadi|of\s+ya|exit|quit|close\s+game|stop\s+playing|alt\+f4|too\s+slow|didn'?t\s+(?:say|ask)|come\s+on|seriously|what\s+are\s+you\s+doing)\b|\S+(?:dan|den|tan|ten)\s+çık|[!?]{2,})"))
             return false;
 
         // Never persist ephemeral raw pixel coordinates into ANY playbook category (breaks across resolutions/windows!)
@@ -4821,31 +5459,121 @@ public sealed class AgentOrchestrator : IDisposable
         return rebuilt;
     }
 
-    internal static void MergeActiveDirective(List<string> activeDirectives, string rawDirective)
+    internal static string BuildParallelChatWorkingMemoryContext(
+        string? activeGoal,
+        IReadOnlyList<string>? liveTaskNotes,
+        IReadOnlyList<string>? liveRecentSteps)
+    {
+        var sb = new StringBuilder();
+        if (!string.IsNullOrWhiteSpace(activeGoal))
+            sb.AppendLine($"ACTIVE_DESKTOP_TASK_GOAL: {activeGoal.Trim()}");
+        if (liveTaskNotes is { Count: > 0 })
+        {
+            sb.AppendLine("ACTIVE_TASK_RECENT_VERIFIED_NOTES (use to answer questions about what you just chose/did!):");
+            foreach (var n in liveTaskNotes.TakeLast(6))
+                sb.AppendLine($"  - {n}");
+        }
+        if (liveRecentSteps is { Count: > 0 })
+        {
+            sb.AppendLine("ACTIVE_TASK_RECENT_STEPS:");
+            foreach (var s in liveRecentSteps.TakeLast(4))
+                sb.AppendLine($"  - {(s.Length > 180 ? s[..180] + "…" : s)}");
+        }
+        return sb.ToString().Trim();
+    }
+
+    internal static int ScoreDirectivePriority(string directive)
+    {
+        if (string.IsNullOrWhiteSpace(directive)) return 1;
+        var d = directive.Trim();
+        // Priority 5: Strict safety / prohibition constraints (never evict for transient nudges!)
+        if (d.StartsWith("STRICT CONSTRAINT:", StringComparison.OrdinalIgnoreCase) ||
+            Regex.IsMatch(d, @"(?i)\b(gönderme|silme|paylaşma|sakın|dokunma|never|don'?t\s+(?:send|delete|submit)|do\s+not)\b"))
+            return 5;
+        // Priority 4: Concrete deliverable/format/destination requirements (PDF, Desktop, Excel, table, chart, file)
+        if (Regex.IsMatch(d, @"(?i)\b(pdf|xlsx|csv|masaüstü\w*|desktop|kaydet\w*|indir\w*|grafik\w*|formül\w*|kaynak\w*|tablo\w*|save|download|chart|formula|source)\b"))
+            return 4;
+        // Priority 3: Tactical / directional / camera / control instructions
+        if (Regex.IsMatch(d, @"(?i)\b(kamera\w*|çevir\w*|döndür\w*|nişan\w*|kaç\w*|saldır\w*|sağ\w*|sol\w*|yukarı|aşağı|rotate|aim|dodge|attack)\b"))
+            return 3;
+        // Priority 2: Transient pacing / encouragement nudges
+        return 2;
+    }
+
+    internal static string ClassifyDirectiveTopicKey(string directive)
+    {
+        if (string.IsNullOrWhiteSpace(directive)) return "general";
+        if (Regex.IsMatch(directive, @"(?i)\b(kamera\w*|çevir\w*|döndür\w*|360|nişan\w*|rotate|turn\s+camera|aim)\b")) return "camera_aim";
+        if (Regex.IsMatch(directive, @"(?i)\b(hızlı|hızlan\w*|yavaş\w*|seri|faster|slower|turbo)\b")) return "pacing";
+        if (Regex.IsMatch(directive, @"(?i)\b(pdf|xlsx|csv|docx|html|format|indir\w*|download|export)\b")) return "output_format";
+        if (Regex.IsMatch(directive, @"(?i)\b(masaüstü\w*|desktop|klasör\w*|folder|konum|path)\b")) return "output_location";
+        if (Regex.IsMatch(directive, @"(?i)\b(kaç\w*|uzaklaş\w*|dodge|evade)\b")) return "evasion";
+        if (Regex.IsMatch(directive, @"(?i)\b(sık\w*|ateş\w*|vur\w*|shoot|fire)\b")) return "fire_discipline";
+        return "general";
+    }
+
+    /// <summary>
+    /// Adaptive, priority-aware active directive memory (NO rigid 5- or 8-item cap!).
+    /// Consolidates repetitive same-topic nudges, replaces only genuinely contradictory rules,
+    /// and manages capacity dynamically by priority + context character budget so high-importance
+    /// constraints and task requirements are NEVER evicted by repeated coaching phrases.
+    /// </summary>
+    internal static void MergeActiveDirective(List<string> activeDirectives, string rawDirective, int maxAdaptiveChars = 1200)
     {
         var trimmed = (rawDirective ?? string.Empty).Trim();
         if (trimmed.Length == 0) return;
-        if (trimmed.Length > 220) trimmed = trimmed[..220] + "…";
+        if (trimmed.Length > 240) trimmed = trimmed[..240] + "…";
 
-        // Remove superseded opposite-direction or conflicting directives so the model NEVER gets contradictory rules!
+        // 1. Remove exact/near duplicates or superseded opposite rules
         bool newUp = Regex.IsMatch(trimmed, @"(?i)\b(yukarı|üst\w*|up)\b");
         bool newDown = Regex.IsMatch(trimmed, @"(?i)\b(aşağı|alt\w*|down)\b");
         bool newLeft = Regex.IsMatch(trimmed, @"(?i)\b(sol\w*|left)\b");
         bool newRight = Regex.IsMatch(trimmed, @"(?i)\b(sağ\w*|right)\b");
         bool newFast = Regex.IsMatch(trimmed, @"(?i)\b(hızlı|hızlan\w*|seri|faster|turbo)\b");
         bool newSlow = Regex.IsMatch(trimmed, @"(?i)\b(yavaş\w*|sakin|slower)\b");
+        string newTopic = ClassifyDirectiveTopicKey(trimmed);
 
         activeDirectives.RemoveAll(d =>
             string.Equals(d, trimmed, StringComparison.OrdinalIgnoreCase) ||
-            (newDown && !newUp && Regex.IsMatch(d, @"(?i)\b(yukarı|üst\w*|up)\b")) ||
-            (newUp && !newDown && Regex.IsMatch(d, @"(?i)\b(aşağı|alt\w*|down)\b")) ||
-            (newLeft && !newRight && Regex.IsMatch(d, @"(?i)\b(sağ\w*|right)\b")) ||
-            (newRight && !newLeft && Regex.IsMatch(d, @"(?i)\b(sol\w*|left)\b")) ||
-            (newFast && !newSlow && Regex.IsMatch(d, @"(?i)\b(yavaş\w*|slower)\b")) ||
-            (newSlow && !newFast && Regex.IsMatch(d, @"(?i)\b(hızlı|hızlan\w*|faster)\b")));
+            (newDown && !newUp && Regex.IsMatch(d, @"(?i)\b(yukarı|üst\w*|up)\b") && ScoreDirectivePriority(d) <= 3) ||
+            (newUp && !newDown && Regex.IsMatch(d, @"(?i)\b(aşağı|alt\w*|down)\b") && ScoreDirectivePriority(d) <= 3) ||
+            (newLeft && !newRight && Regex.IsMatch(d, @"(?i)\b(sağ\w*|right)\b") && ScoreDirectivePriority(d) <= 3) ||
+            (newRight && !newLeft && Regex.IsMatch(d, @"(?i)\b(sol\w*|left)\b") && ScoreDirectivePriority(d) <= 3) ||
+            (newFast && !newSlow && Regex.IsMatch(d, @"(?i)\b(yavaş\w*|slower)\b") && ScoreDirectivePriority(d) <= 3) ||
+            (newSlow && !newFast && Regex.IsMatch(d, @"(?i)\b(hızlı|hızlan\w*|faster)\b") && ScoreDirectivePriority(d) <= 3));
+
+        // 2. Semantic topic consolidation: repeated coaching on the same topic updates that topic slot instead of flooding memory!
+        if (newTopic != "general")
+        {
+            int existingIdx = activeDirectives.FindIndex(d =>
+                ClassifyDirectiveTopicKey(d) == newTopic &&
+                ScoreDirectivePriority(d) <= ScoreDirectivePriority(trimmed));
+            if (existingIdx >= 0)
+                activeDirectives.RemoveAt(existingIdx);
+        }
 
         activeDirectives.Add(trimmed);
-        while (activeDirectives.Count > 5) activeDirectives.RemoveAt(0);
+
+        // 3. Adaptive priority-and-budget eviction (no fixed 5-item cap!):
+        //    Only trim when total character footprint exceeds adaptive budget, always evicting the OLDEST LOWEST-priority item first!
+        int totalChars = activeDirectives.Sum(d => d.Length);
+        int effectiveBudget = Math.Max(300, maxAdaptiveChars);
+        while (totalChars > effectiveBudget && activeDirectives.Count > 1)
+        {
+            int evictIdx = 0;
+            int lowestPri = int.MaxValue;
+            for (int i = 0; i < activeDirectives.Count - 1; i++) // never evict the brand-new directive
+            {
+                int pri = ScoreDirectivePriority(activeDirectives[i]);
+                if (pri < lowestPri)
+                {
+                    lowestPri = pri;
+                    evictIdx = i;
+                }
+            }
+            totalChars -= activeDirectives[evictIdx].Length;
+            activeDirectives.RemoveAt(evictIdx);
+        }
     }
 
     internal static bool IsBlindRepeatPointClick(
@@ -5342,6 +6070,27 @@ public sealed class AgentOrchestrator : IDisposable
             lastSentUiaTree: ref dummyUia, lastSentOpenWindows: ref dummyWin, responseLanguage: responseLanguage);
     }
 
+    internal static bool IsLikelyGoalContractFollowUp(string? newCommand, GoalContract priorContract)
+    {
+        if (string.IsNullOrWhiteSpace(newCommand) || priorContract == null || !priorContract.HasTrackableDeliverables)
+            return false;
+        var clean = newCommand.Trim();
+        // Clear continuation, correction, or format-pivot phrases inherit untouched prior GoalContract requirements!
+        if (Regex.IsMatch(clean,
+            @"(?i)\b(devam(?:\s+et|\s+eder)?|kaldığın\s+yerden|düzelt\w*|tamamla\w*|bitir\w*|eksik|gözükmüyor|görünmüyor|hata\s+veriyor|error|kayboldu|pdf\s+indir\w*|değil\s+de|alternatif\s+bul|continue|resume|fix\s+(?:it|that|the)|finish\s+it|missing|instead\s+of)\b",
+            RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(150)))
+            return true;
+        return false;
+    }
+
+    internal static bool IsRealExternalBlockerSummary(string? summary)
+    {
+        if (string.IsNullOrWhiteSpace(summary)) return false;
+        return Regex.IsMatch(summary,
+            @"(?i)\b(uac|uipi|kullanıcı\s+hesabı\s+denetimi|yönetici\s+izni|lisanssız|unlicensed|etkinleştirme|activation|oturum\s+aç|sign\s+in|login|parola|şifre|password|2fa|captcha|ağ\s+hatası|internet\s+yok|offline|erişim\s+engellendi|access\s+denied|403|404|lisans\s+yok|no\s+license|kullanıcı\s+iptal)\b",
+            RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(150));
+    }
+
     internal string BuildUserTurnPrompt(
         string userCommand,
         ScreenSnapshot? snap,
@@ -5361,7 +6110,8 @@ public sealed class AgentOrchestrator : IDisposable
         string? gamePlaybook = null,
         string? responseLanguage = null,
         IReadOnlyList<(string Label, string Excerpt)>? recentReadExcerpts = null,
-        string? appSkill = null)
+        string? appSkill = null,
+        string? goalContractChecklist = null)
     {
         var sb = new StringBuilder();
 
@@ -5372,6 +6122,8 @@ public sealed class AgentOrchestrator : IDisposable
             if (!string.IsNullOrWhiteSpace(responseLanguage))
                 sb.AppendLine($"TURN_LANGUAGE_LOCK: Current user language is {LocalizationService.GetLanguageDisplayName(responseLanguage)} ({responseLanguage}). Write ALL assistant text, live step 'description' labels, 'progress_note', and 'mark_task_complete' summary strictly in {LocalizationService.GetLanguageDisplayName(responseLanguage)} — NEVER drift into previous turns' language!");
             sb.AppendLine($"USER GOAL: {userCommand}");
+            if (!string.IsNullOrWhiteSpace(goalContractChecklist))
+                sb.AppendLine(goalContractChecklist);
             if (activeDirectives != null && activeDirectives.Count > 0)
             {
                 sb.AppendLine("ACTIVE_USER_DIRECTIVES (HIGHEST PRIORITY — LIVE USER COACHING; OBEY ON EVERY TURN UNTIL CHANGED):");
@@ -5409,6 +6161,8 @@ public sealed class AgentOrchestrator : IDisposable
         else if (!string.IsNullOrWhiteSpace(liveSteering))
         {
             sb.AppendLine($"LIVE STEERING UPDATE: {liveSteering}");
+            if (!string.IsNullOrWhiteSpace(goalContractChecklist))
+                sb.AppendLine(goalContractChecklist);
         }
 
         if (!string.IsNullOrWhiteSpace(obstacleNote))

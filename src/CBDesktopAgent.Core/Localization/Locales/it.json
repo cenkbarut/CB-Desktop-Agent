@@ -349,5 +349,13 @@
   "msg_no_progress_with_note": "Impossibile verificare ulteriori progressi. Ultimo stato: {0}",
   "msg_no_progress": "Impossibile verificare nuovi progressi.",
   "msg_verified_notes_label": "Note verificate",
-  "msg_policy_prompt_rejected": "Questo passaggio è stato bloccato dal filtro delle norme di utilizzo del provider, quindi l'attività è stata interrotta. Puoi riformulare la richiesta se desideri riprovare in modo diverso."
+  "msg_policy_prompt_rejected": "Questo passaggio è stato bloccato dal filtro delle norme di utilizzo del provider, quindi l'attività è stata interrotta. Puoi riformulare la richiesta se desideri riprovare in modo diverso.",
+  "msg_uac_user_approval_needed": "La richiesta di sicurezza di Windows (UAC) è aperta. Per sicurezza nessun assistente può cliccarla automaticamente. Approva o annulla manualmente; una volta approvata riprenderò automaticamente.",
+  "msg_uipi_elevated_app_blocked": "La finestra \"{0}\" è eseguita come Amministratore (limite Windows UIPI). Puoi completare questo passaggio manualmente o attivare la Modalità Elevata di sessione nelle Impostazioni se necessario.",
+  "msg_uac_auto_resuming": "Approvazione Windows completata e finestra accessibile. Ripresa automatica in corso...",
+  "msg_uac_user_denied": "L'approvazione Windows è stata rifiutata o annullata; operazione interrotta.",
+  "set_auto_resume_os_approval": "Riprendi automaticamente l'attività dopo l'approvazione manuale di Windows (UAC)",
+  "set_budget_confirmed_fmt": "Spesa API confermata (Oggi / Mese): ${0:F4} / ${1:F4}",
+  "set_budget_cancelled_est_fmt": "Costo stimato chiamate annullate ({2} questo mese, non fattura confermata): ${0:F4} oggi / ${1:F4} mese",
+  "set_budget_total_est_fmt": "Spesa totale stimata (Oggi / Mese): ${0:F4} / ${1:F4} (Limiti: ${2:F2} / ${3:F2})"
 }

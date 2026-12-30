@@ -18,6 +18,26 @@ public static class ResponseTextFormatter
     private static readonly Regex HeadingRegex = new(@"^\s{0,3}#{1,6}\s+(.+?)\s*#*$", RegexOptions.Compiled | RegexOptions.CultureInvariant, RegexTimeout);
     private static readonly Regex TableSeparatorRegex = new(@"^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?\s*$", RegexOptions.Compiled | RegexOptions.CultureInvariant, RegexTimeout);
     private static readonly Regex MultiBlankRegex = new(@"\n{3,}", RegexOptions.Compiled | RegexOptions.CultureInvariant, RegexTimeout);
+    private static readonly Regex BrowserTitleSuffixRegex = new(@"\s[-—–]\s(?:Brave|Google Chrome|Microsoft Edge|Mozilla Firefox|Opera|Vivaldi)\s*$", RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.CultureInvariant, RegexTimeout);
+
+    public static (string DisplayLabel, string FullTooltip) FormatActiveContextLabel(string? windowTitle, string? processName)
+    {
+        var proc = (processName ?? string.Empty).Trim();
+        var title = (windowTitle ?? string.Empty).Trim();
+        if (string.IsNullOrEmpty(title) && string.IsNullOrEmpty(proc))
+            return (string.Empty, string.Empty);
+
+        string cleanedTitle = string.IsNullOrEmpty(title)
+            ? string.Empty
+            : SafeReplace(BrowserTitleSuffixRegex, title, string.Empty).Trim();
+
+        string display = !string.IsNullOrEmpty(cleanedTitle) ? cleanedTitle : proc;
+        string tooltip = !string.IsNullOrEmpty(title) && !string.IsNullOrEmpty(proc) &&
+                         !title.Equals(proc, StringComparison.OrdinalIgnoreCase)
+            ? $"{title} [{proc}]"
+            : (!string.IsNullOrEmpty(title) ? title : proc);
+        return (display, tooltip);
+    }
 
     private static string SafeReplace(Regex rx, string input, string replacement)
     {

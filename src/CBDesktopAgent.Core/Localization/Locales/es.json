@@ -349,5 +349,13 @@
   "msg_no_progress_with_note": "No se pudo verificar más progreso. Último estado: {0}",
   "msg_no_progress": "No se pudo verificar ningún progreso nuevo.",
   "msg_verified_notes_label": "Notas verificadas",
-  "msg_policy_prompt_rejected": "Este paso fue bloqueado por el filtro de políticas de uso del proveedor, por lo que la tarea se detuvo. Si deseas intentarlo de otra manera, reformula tu solicitud."
+  "msg_policy_prompt_rejected": "Este paso fue bloqueado por el filtro de políticas de uso del proveedor, por lo que la tarea se detuvo. Si deseas intentarlo de otra manera, reformula tu solicitud.",
+  "msg_uac_user_approval_needed": "El aviso de seguridad de Windows (UAC) está abierto. Por seguridad, ningún asistente puede aprobarlo automáticamente. Apruébalo o cancélalo tú mismo; al aprobarlo continuaré automáticamente.",
+  "msg_uipi_elevated_app_blocked": "La ventana \"{0}\" se ejecuta con permisos de Administrador (límite Windows UIPI). Puedes completar este paso manualmente o activar el Modo Elevado de sesión en Configuración si es necesario.",
+  "msg_uac_auto_resuming": "Aprobación de Windows completada y ventana accesible. Reanudando automáticamente...",
+  "msg_uac_user_denied": "La aprobación de Windows fue rechazada o cancelada; se detuvo este paso.",
+  "set_auto_resume_os_approval": "Reanudar automáticamente la tarea tras aprobar manualmente Windows (UAC)",
+  "set_budget_confirmed_fmt": "Gasto API confirmado (Hoy / Mes): ${0:F4} / ${1:F4}",
+  "set_budget_cancelled_est_fmt": "Costo estimado de llamadas canceladas ({2} este mes, no es factura confirmada): ${0:F4} hoy / ${1:F4} mes",
+  "set_budget_total_est_fmt": "Gasto total estimado (Hoy / Mes): ${0:F4} / ${1:F4} (Límites: ${2:F2} / ${3:F2})"
 }

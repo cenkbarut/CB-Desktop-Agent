@@ -154,6 +154,7 @@ public sealed class ActionExecutionResult
     public bool IsBenignWaitTimeout { get; init; }
     public bool RequiresConfirmation { get; init; }
     public string? ConfirmationReason { get; init; }
+    public ElevationBoundaryKind ElevationBoundary { get; init; } = ElevationBoundaryKind.None;
     public long DurationMs { get; init; }
 }
 
@@ -218,12 +219,19 @@ public sealed class UsageRecord
     public long ImageInputTokens { get; set; }
     public decimal EstimatedCostUsd { get; set; }
     public long LatencyMs { get; set; }
+    public bool IsEstimatedCancelled { get; set; }
+    public string? ClientRequestId { get; set; }
 }
 
 public sealed class BudgetSnapshot
 {
     public decimal TodayCostUsd { get; init; }
     public decimal MonthCostUsd { get; init; }
+    public decimal TodayConfirmedCostUsd { get; init; }
+    public decimal TodayEstimatedCancelledCostUsd { get; init; }
+    public decimal MonthConfirmedCostUsd { get; init; }
+    public decimal MonthEstimatedCancelledCostUsd { get; init; }
+    public int MonthCancelledRequests { get; init; }
     public decimal DailyLimitUsd { get; init; }
     public decimal MonthlyLimitUsd { get; init; }
     public bool IsNearLimit { get; init; }
@@ -256,7 +264,12 @@ public sealed record TaskUsageSummary(
     long OutputTokens,
     long ReasoningTokens,
     decimal ConfirmedCostUsd,
-    long SumLatencyMs);
+    long SumLatencyMs,
+    decimal EstimatedCancelledCostUsd = 0m,
+    int CancelledCalls = 0)
+{
+    public decimal EstimatedTotalCostUsd => Math.Round(ConfirmedCostUsd + EstimatedCancelledCostUsd, 6);
+}
 
 public sealed class TaskHistoryEntry
 {
@@ -274,6 +287,8 @@ public sealed class TaskHistoryEntry
     public int DecisionsCallCount { get; set; }
     public int SttCallCount { get; set; }
     public decimal EstimatedCostUsd { get; set; }
+    public decimal ConfirmedCostUsd { get; set; }
+    public decimal EstimatedCancelledCostUsd { get; set; }
     public long InputTokens { get; set; }
     public long CachedInputTokens { get; set; }
     public long OutputTokens { get; set; }

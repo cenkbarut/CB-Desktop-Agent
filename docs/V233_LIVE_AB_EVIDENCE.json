@@ -1,0 +1,66 @@
+{
+  "version": "2.3.3",
+  "measuredAtUtc": "2026-12-30T12:54:12.8162452+00:00",
+  "model": "gpt-6-luna",
+  "totalConfirmedSpendUsd": 0.003026,
+  "totalEstimatedCancelledSpendUsd": 0.000139,
+  "totalEstimatedSpendUsd": 0.003165,
+  "cancelledRequestsCount": 1,
+  "midTaskVoiceRouting": [
+    {
+      "utterance": "Tamam, \u015Fimdi Steam\u0027in ekran\u0131na d\u00F6ner misin?",
+      "action": "SteerActiveTask",
+      "latencyMs": 2669,
+      "rationale": "Decisions (2355ms, conf=0,48) -\u003E steer_active_task."
+    },
+    {
+      "utterance": "Tekrardan favori al\u0131r m\u0131s\u0131n?",
+      "action": "SteerActiveTask",
+      "latencyMs": 1693,
+      "rationale": "Decisions (1691ms, conf=0,31) -\u003E steer_active_task."
+    },
+    {
+      "utterance": "Zarars\u0131z botlar\u0131 a\u00E7t\u0131m. Geri \u00E7\u0131kar m\u0131s\u0131n?",
+      "action": "SteerActiveTask",
+      "latencyMs": 297,
+      "rationale": "Decisions (279ms, conf=0,32) -\u003E steer_active_task."
+    },
+    {
+      "utterance": "\u00C7evir kameray\u0131",
+      "action": "SteerActiveTask",
+      "latencyMs": 0,
+      "rationale": "Direct live coaching/steering directive (0ms Decisions bypass)."
+    },
+    {
+      "utterance": "Bunu \u0130ngilizceye \u00E7evir",
+      "action": "ParallelChat",
+      "latencyMs": 24,
+      "rationale": "Unmistakable parallel chat/status question while task runs."
+    }
+  ],
+  "pureSocialChat": {
+    "costUsd": 0.000041,
+    "inputTokens": 360,
+    "latencyMs": 1363
+  },
+  "stickyChain6Step": {
+    "chainedCacheHitPct": 99.61,
+    "cacheBusts": 0,
+    "avgLatencyMs": 1474.5
+  },
+  "cancelledAccountingCheck": {
+    "TotalCalls": 0,
+    "CancelledCalls": 1,
+    "ConfirmedCostUsd": 0,
+    "EstimatedCancelledCostUsd": 0.000139
+  },
+  "unseenGeneralizationTask": {
+    "succeeded": true,
+    "outcome": "Completed",
+    "stepsCount": 4,
+    "corruptedStepLines": 0,
+    "confirmedCostUsd": 0.001664,
+    "durationMs": 8305,
+    "reportFileBytes": 303
+  }
+}

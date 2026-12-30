@@ -568,6 +568,20 @@ public sealed class ActionSafetyPolicy
         if (control && Match(label, @"^(üzerine yaz|overwrite|replace|değiştir|move to|taşı)\b") &&
             !Asked(@"\b(üzerine yaz|overwrite|replace|değiştir|move|taşı|kaydet\w*|rapor\w*|güncelle\w*|işle\w*|düzenle\w*|ekle\w*|save|update|write)\b"))
             return Deny("overwrite/move");
+        // Destructive / High-Impact Library or Account Item Hide / Uninstall / Remove Intent Lock (v2.3.3):
+        // Prevents misinterpreting a text/search-box clear ("şu yazısını sil", "clear search") as hiding/uninstalling/removing
+        // a library item (e.g. Steam "Bu oyunu gizle / Hide this game / Kaldır / Uninstall").
+        bool isLibraryItemHideOrUninstallControl = control && Match(label + " " + action.Description,
+            @"(?i)(?:^(?:gizle|bu\s+oyunu\s+gizle|oyunu\s+gizle|hide|hide\s+this\s+\w+|kaldır|uninstall|remove\s+from\s+(?:library|account|collection)|hesaptan\s+kaldır|kütüphaneden\s+kaldır|arşivle|archive)\b|\b(?:bu\s+oyunu\s+gizle|hide\s+this\s+game|remove\s+from\s+library|kütüphaneden\s+kaldır|hesaptan\s+kaldır)\b)");
+        if (isLibraryItemHideOrUninstallControl)
+        {
+            bool userAskedToClearTextOrSearch = Asked(@"\b(yazı\w*|metin|metni|arama\w*|filtre\w*|kutu\w*|search\s*(?:box|bar|text|filter)?|text|query|filter)\b");
+            bool userExplicitlyAskedToHideOrUninstall = Asked(@"\b(gizle\w*|hide|kaldır\w*|uninstall|remove\s+from\s+(?:library|account)|arşivle\w*|archive)\b");
+            if (userAskedToClearTextOrSearch && !userExplicitlyAskedToHideOrUninstall)
+                return Deny("intent mismatch: user asked to clear text/search, not hide or remove an item");
+            if (!userExplicitlyAskedToHideOrUninstall)
+                return RequireConfirmation("item_hide_or_remove", Loc("msg_confirm_delete"));
+        }
         if ((action.Type == "close_window" || keys is "alt+f4" or "ctrl+w") &&
             !Match(title, @"(?i)lisans|license|satın al|unlock|popup|uyarı|bilgi|dialog|modal|cookie|çerez|izin|bildirim|takvim|kabuk|shell") &&
             !Match(label + " " + action.Description, @"(?i)popup|modal|banner|cookie|çerez|reklam|\bad\b|dialog|bildirim|takvim|toast|flyout|engel|obstacle|overlay|skip|atla|dismiss|envanter|inventory|menü|menu|pause|duraklat|panel|uyarı|warning|alert|error") &&

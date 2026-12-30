@@ -83,7 +83,7 @@ public partial class SettingsWindow : Window
     private static string GetAppVersionString()
     {
         var v = typeof(SettingsWindow).Assembly.GetName().Version;
-        return v != null ? $"{v.Major}.{v.Minor}.{Math.Max(0, v.Build)}" : "2.3.1";
+        return v != null ? $"{v.Major}.{v.Minor}.{Math.Max(0, v.Build)}" : "2.3.3";
     }
 
     private void ApplySettingsLocalization()
@@ -150,6 +150,7 @@ public partial class SettingsWindow : Window
         LblSecControl.Text = _loc["set_sec_control"];
         ChkSetControl.Content = _loc["set_chk_control"];
         ChkPauseUser.Content = _loc["set_chk_takeover"];
+        ChkAutoResumeOsApproval.Content = _loc["set_auto_resume_os_approval"];
         LblMouseSpeed.Text = _loc["set_lbl_mouse_speed"];
         LblEstop.Text = _loc["set_lbl_estop"];
         LblElevatedDesc.Text = _loc["set_elevated_desc"];
@@ -287,6 +288,7 @@ public partial class SettingsWindow : Window
 
         ChkSetControl.IsChecked = _settings.ComputerControlEnabled;
         ChkPauseUser.IsChecked = _settings.PauseOnUserInput;
+        ChkAutoResumeOsApproval.IsChecked = _settings.AutoResumeAfterOsApproval;
         CmbMouseSpeed.SelectedIndex = _settings.MouseSpeed switch
         {
             MouseSpeedMode.Natural => 1,
@@ -334,8 +336,9 @@ public partial class SettingsWindow : Window
             if (!t.IsCompletedSuccessfully || Dispatcher.HasShutdownStarted) return;
             var snap = t.Result;
             var sb = new StringBuilder();
-            sb.AppendLine(LocalizationService.FormatForLanguage(lang, "set_budget_today_fmt", snap.TodayCostUsd, snap.DailyLimitUsd));
-            sb.AppendLine(LocalizationService.FormatForLanguage(lang, "set_budget_month_fmt", snap.MonthCostUsd, snap.MonthlyLimitUsd));
+            sb.AppendLine(LocalizationService.FormatForLanguage(lang, "set_budget_confirmed_fmt", snap.TodayConfirmedCostUsd, snap.MonthConfirmedCostUsd));
+            sb.AppendLine(LocalizationService.FormatForLanguage(lang, "set_budget_cancelled_est_fmt", snap.TodayEstimatedCancelledCostUsd, snap.MonthEstimatedCancelledCostUsd, snap.MonthCancelledRequests));
+            sb.AppendLine(LocalizationService.FormatForLanguage(lang, "set_budget_total_est_fmt", snap.TodayCostUsd, snap.MonthCostUsd, snap.DailyLimitUsd, snap.MonthlyLimitUsd));
             sb.AppendLine(LocalizationService.FormatForLanguage(lang, "set_budget_cache_fmt", snap.CacheHitRate * 100));
             if (snap.CostByModelMonth.Count > 0)
             {
@@ -525,6 +528,7 @@ public partial class SettingsWindow : Window
 
         _settings.ComputerControlEnabled = ChkSetControl.IsChecked == true;
         _settings.PauseOnUserInput = ChkPauseUser.IsChecked == true;
+        _settings.AutoResumeAfterOsApproval = ChkAutoResumeOsApproval.IsChecked == true;
         _settings.MouseSpeed = CmbMouseSpeed.SelectedIndex switch
         {
             1 => MouseSpeedMode.Natural,

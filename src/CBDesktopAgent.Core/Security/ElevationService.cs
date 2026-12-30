@@ -1,8 +1,18 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
+using System.Text;
+using CBDesktopAgent.Core.Models;
 
 namespace CBDesktopAgent.Core.Security;
+
+public sealed record ElevationBoundaryInfo(
+    ElevationBoundaryKind Kind,
+    string ProcessName,
+    uint IntegrityRid,
+    bool HasUiAccess,
+    bool IsSecureDesktop,
+    bool IsBlocked);
 
 /// <summary>
 /// Manages optional session-based Elevated Execution Mode while strictly respecting Windows UAC,
@@ -11,8 +21,9 @@ namespace CBDesktopAgent.Core.Security;
 /// </summary>
 public sealed class ElevationService
 {
-    private const uint SECURITY_MANDATORY_MEDIUM_RID = 0x2000;
-    private const uint SECURITY_MANDATORY_HIGH_RID = 0x3000;
+    internal const uint SECURITY_MANDATORY_MEDIUM_RID = 0x2000;
+    internal const uint SECURITY_MANDATORY_HIGH_RID = 0x3000;
+    internal const uint SECURITY_MANDATORY_SYSTEM_RID = 0x4000;
 
     private static readonly Lazy<(bool IsElevated, uint IntegrityRid, bool HasUiAccess)> SelfSecurityInfo = new(() =>
     {
@@ -53,50 +64,199 @@ public sealed class ElevationService
         => targetIntegrityRid > selfIntegrityRid ||
            (targetIntegrityRid == selfIntegrityRid && targetUiAccess && !selfUiAccess);
 
-    /// <summary>
-    /// Checks if the foreground window belongs to a higher-integrity (Elevated/SYSTEM) or UIAccess process
-    /// than the current agent process (UIPI boundary check).
-    /// </summary>
-    public bool IsWindowElevatedBeyondCurrentProcess(IntPtr hwnd)
+    internal static bool IsKnownOsSecurityConsentProcess(string? processName)
     {
+        if (string.IsNullOrWhiteSpace(processName)) return false;
+        var clean = Path.GetFileNameWithoutExtension(processName.Trim()).ToLowerInvariant();
+        return clean is "consent" or "logonui" or "credentialuibroker" or "lockapp" or "winlogon" or "csrss";
+    }
+
+    internal static bool IsKnownOsSecurityConsentTitle(string? title)
+    {
+        if (string.IsNullOrWhiteSpace(title)) return false;
+        var t = title.Trim();
+        return t.Contains("User Account Control", StringComparison.OrdinalIgnoreCase) ||
+               t.Contains("Kullanıcı Hesabı Denetimi", StringComparison.OrdinalIgnoreCase) ||
+               t.Contains("Benutzerkontensteuerung", StringComparison.OrdinalIgnoreCase) ||
+               t.Contains("Contrôle de compte d'utilisateur", StringComparison.OrdinalIgnoreCase) ||
+               t.Contains("Control de cuentas de usuario", StringComparison.OrdinalIgnoreCase) ||
+               t.Contains("Controllo dell'account utente", StringComparison.OrdinalIgnoreCase) ||
+               t.Contains("Controle de Conta de Usuário", StringComparison.OrdinalIgnoreCase) ||
+               t.Contains("Контроль учетных записей", StringComparison.OrdinalIgnoreCase) ||
+               t.Contains("ユーザー アカウント制御", StringComparison.OrdinalIgnoreCase) ||
+               t.Contains("用户账户控制", StringComparison.OrdinalIgnoreCase) ||
+               t.Contains("التحكم في حساب المستخدم", StringComparison.OrdinalIgnoreCase) ||
+               t.Equals("Windows Security", StringComparison.OrdinalIgnoreCase) ||
+               t.Equals("Windows Güvenliği", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// Pure, deterministic classifier distinguishing OS Security/UAC/Secure Desktop prompts
+    /// (which even an Administrator process cannot and MUST NOT click) from standard High-IL desktop apps.
+    /// </summary>
+    internal static ElevationBoundaryKind ClassifyElevationBoundary(
+        bool isSecureDesktop,
+        string? processName,
+        string? windowTitle,
+        uint selfIntegrityRid,
+        bool selfUiAccess,
+        uint targetIntegrityRid,
+        bool targetUiAccess,
+        bool tokenQueryDenied,
+        bool isImmersiveAppContainer)
+    {
+        if (isSecureDesktop)
+            return ElevationBoundaryKind.OsSecurityConsentOrSecureDesktop;
+
+        if (IsKnownOsSecurityConsentProcess(processName))
+            return ElevationBoundaryKind.OsSecurityConsentOrSecureDesktop;
+
+        if (IsKnownOsSecurityConsentTitle(windowTitle) &&
+            (tokenQueryDenied || targetIntegrityRid >= SECURITY_MANDATORY_HIGH_RID || targetUiAccess))
+            return ElevationBoundaryKind.OsSecurityConsentOrSecureDesktop;
+
+        if (targetIntegrityRid >= SECURITY_MANDATORY_SYSTEM_RID &&
+            IsUipiBlocked(selfIntegrityRid, selfUiAccess, targetIntegrityRid, targetUiAccess))
+            return ElevationBoundaryKind.OsSecurityConsentOrSecureDesktop;
+
+        if (tokenQueryDenied)
+        {
+            if (isImmersiveAppContainer)
+                return ElevationBoundaryKind.None;
+            return selfIntegrityRid < SECURITY_MANDATORY_HIGH_RID
+                ? ElevationBoundaryKind.ElevatedDesktopApp
+                : ElevationBoundaryKind.AccessDeniedUnverified;
+        }
+
+        if (IsUipiBlocked(selfIntegrityRid, selfUiAccess, targetIntegrityRid, targetUiAccess))
+            return ElevationBoundaryKind.ElevatedDesktopApp;
+
+        return ElevationBoundaryKind.None;
+    }
+
+    /// <summary>
+    /// Classifies the foreground window's Windows security/UIPI boundary with full fidelity:
+    /// separates UAC/Secure Desktop/SYSTEM consent prompts from regular elevated Administrator apps
+    /// and never falsely flags accessible Medium-IL or UWP/AppContainer windows.
+    /// </summary>
+    public ElevationBoundaryInfo ClassifyWindowElevation(IntPtr hwnd, string? windowTitle = null)
+    {
+        if (IsSecureDesktopActive())
+        {
+            return new ElevationBoundaryInfo(
+                ElevationBoundaryKind.OsSecurityConsentOrSecureDesktop,
+                "consent",
+                SECURITY_MANDATORY_SYSTEM_RID,
+                HasUiAccess: true,
+                IsSecureDesktop: true,
+                IsBlocked: true);
+        }
+
         if (hwnd == IntPtr.Zero)
-            return false;
+            return new ElevationBoundaryInfo(ElevationBoundaryKind.None, string.Empty, SECURITY_MANDATORY_MEDIUM_RID, false, false, false);
 
         _ = GetWindowThreadProcessId(hwnd, out uint pid);
         if (pid == 0 || pid == (uint)Environment.ProcessId)
-            return false;
+            return new ElevationBoundaryInfo(ElevationBoundaryKind.None, string.Empty, SelfSecurityInfo.Value.IntegrityRid, SelfSecurityInfo.Value.HasUiAccess, false, false);
 
         var (_, selfRid, selfUiAccess) = SelfSecurityInfo.Value;
+        string procName = TryGetProcessNameByPid(pid);
+
+        if (IsKnownOsSecurityConsentProcess(procName))
+        {
+            return new ElevationBoundaryInfo(
+                ElevationBoundaryKind.OsSecurityConsentOrSecureDesktop,
+                procName,
+                SECURITY_MANDATORY_SYSTEM_RID,
+                HasUiAccess: true,
+                IsSecureDesktop: false,
+                IsBlocked: true);
+        }
 
         IntPtr hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
         if (hProc == IntPtr.Zero)
         {
-            // Only treat ERROR_ACCESS_DENIED (5) as elevated/PPL; other errors (process exited, invalid handle) are not UIPI
-            return Marshal.GetLastWin32Error() == 5;
+            int err = Marshal.GetLastWin32Error();
+            if (err != 5)
+                return new ElevationBoundaryInfo(ElevationBoundaryKind.None, procName, SECURITY_MANDATORY_MEDIUM_RID, false, false, false);
+            var kind = ClassifyElevationBoundary(
+                isSecureDesktop: false,
+                processName: procName,
+                windowTitle: windowTitle,
+                selfIntegrityRid: selfRid,
+                selfUiAccess: selfUiAccess,
+                targetIntegrityRid: SECURITY_MANDATORY_HIGH_RID,
+                targetUiAccess: false,
+                tokenQueryDenied: true,
+                isImmersiveAppContainer: false);
+            return new ElevationBoundaryInfo(kind, procName, SECURITY_MANDATORY_HIGH_RID, false, false, kind != ElevationBoundaryKind.None);
         }
 
         try
         {
+            if (string.IsNullOrEmpty(procName))
+                procName = TryQueryProcessName(hProc);
+
+            if (IsKnownOsSecurityConsentProcess(procName))
+            {
+                return new ElevationBoundaryInfo(
+                    ElevationBoundaryKind.OsSecurityConsentOrSecureDesktop,
+                    procName,
+                    SECURITY_MANDATORY_SYSTEM_RID,
+                    HasUiAccess: true,
+                    IsSecureDesktop: false,
+                    IsBlocked: true);
+            }
+
             if (!OpenProcessToken(hProc, TOKEN_QUERY, out IntPtr hToken))
             {
                 int err = Marshal.GetLastWin32Error();
-                if (err != 5) return false;
-                // On Windows 10/11, Medium-IL OpenProcessToken(TOKEN_QUERY) returns ERROR_ACCESS_DENIED for BOTH
-                // AppContainer/UWP apps (which accept Medium-IL input) AND classic High/SYSTEM-IL processes (which block input).
-                // Distinguish them via IsImmersiveProcess so elevated Win32 windows never fail open!
-                return !IsImmersiveProcessSafe(hProc);
+                if (err != 5)
+                    return new ElevationBoundaryInfo(ElevationBoundaryKind.None, procName, SECURITY_MANDATORY_MEDIUM_RID, false, false, false);
+                bool immersive = IsImmersiveProcessSafe(hProc);
+                var kind = ClassifyElevationBoundary(
+                    isSecureDesktop: false,
+                    processName: procName,
+                    windowTitle: windowTitle,
+                    selfIntegrityRid: selfRid,
+                    selfUiAccess: selfUiAccess,
+                    targetIntegrityRid: immersive ? SECURITY_MANDATORY_MEDIUM_RID : SECURITY_MANDATORY_HIGH_RID,
+                    targetUiAccess: false,
+                    tokenQueryDenied: true,
+                    isImmersiveAppContainer: immersive);
+                return new ElevationBoundaryInfo(kind, procName, immersive ? SECURITY_MANDATORY_MEDIUM_RID : SECURITY_MANDATORY_HIGH_RID, false, false, kind != ElevationBoundaryKind.None);
             }
             try
             {
                 bool targetUiAccess = TryGetTokenUiAccess(hToken);
                 if (TryGetTokenIntegrityRid(hToken, out uint targetRid))
-                    return IsUipiBlocked(selfRid, selfUiAccess, targetRid, targetUiAccess);
+                {
+                    var kind = ClassifyElevationBoundary(
+                        isSecureDesktop: false,
+                        processName: procName,
+                        windowTitle: windowTitle,
+                        selfIntegrityRid: selfRid,
+                        selfUiAccess: selfUiAccess,
+                        targetIntegrityRid: targetRid,
+                        targetUiAccess: targetUiAccess,
+                        tokenQueryDenied: false,
+                        isImmersiveAppContainer: false);
+                    return new ElevationBoundaryInfo(kind, procName, targetRid, targetUiAccess, false, kind != ElevationBoundaryKind.None);
+                }
 
                 int elevation = 0;
                 if (GetTokenInformation(hToken, TokenElevation, ref elevation, sizeof(int), out _))
-                    return elevation != 0 && !SelfSecurityInfo.Value.IsElevated;
-                // Fail-closed when integrity/elevation metadata cannot be verified from a non-elevated process
-                return !SelfSecurityInfo.Value.IsElevated;
+                {
+                    uint fallbackRid = elevation != 0 ? SECURITY_MANDATORY_HIGH_RID : SECURITY_MANDATORY_MEDIUM_RID;
+                    var kind = ClassifyElevationBoundary(false, procName, windowTitle, selfRid, selfUiAccess, fallbackRid, targetUiAccess, false, false);
+                    return new ElevationBoundaryInfo(kind, procName, fallbackRid, targetUiAccess, false, kind != ElevationBoundaryKind.None);
+                }
+
+                bool blocked = !SelfSecurityInfo.Value.IsElevated;
+                var unverifiedKind = blocked
+                    ? (IsKnownOsSecurityConsentTitle(windowTitle) ? ElevationBoundaryKind.OsSecurityConsentOrSecureDesktop : ElevationBoundaryKind.ElevatedDesktopApp)
+                    : ElevationBoundaryKind.None;
+                return new ElevationBoundaryInfo(unverifiedKind, procName, SECURITY_MANDATORY_HIGH_RID, targetUiAccess, false, unverifiedKind != ElevationBoundaryKind.None);
             }
             finally
             {
@@ -108,6 +268,36 @@ public sealed class ElevationService
             CloseHandle(hProc);
         }
     }
+
+    private static string TryGetProcessNameByPid(uint pid)
+    {
+        try
+        {
+            using var p = Process.GetProcessById((int)pid);
+            return p.ProcessName ?? string.Empty;
+        }
+        catch { return string.Empty; }
+    }
+
+    private static string TryQueryProcessName(IntPtr hProc)
+    {
+        try
+        {
+            var sb = new StringBuilder(512);
+            int size = sb.Capacity;
+            if (QueryFullProcessImageNameW(hProc, 0, sb, ref size) && size > 0)
+                return Path.GetFileNameWithoutExtension(sb.ToString(0, size));
+        }
+        catch { }
+        return string.Empty;
+    }
+
+    /// <summary>
+    /// Checks if the foreground window belongs to a higher-integrity (Elevated/SYSTEM) or UIAccess process
+    /// than the current agent process (UIPI boundary check).
+    /// </summary>
+    public bool IsWindowElevatedBeyondCurrentProcess(IntPtr hwnd)
+        => ClassifyWindowElevation(hwnd).IsBlocked;
 
     /// <summary>
     /// Checks whether Windows Secure Desktop (e.g., UAC consent dialog or Lock screen) is currently active.
@@ -402,6 +592,9 @@ public sealed class ElevationService
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool QueryFullProcessImageNameW(IntPtr hProcess, uint dwFlags, StringBuilder lpExeName, ref int lpdwSize);
 
     [DllImport("advapi32.dll", SetLastError = true)]
     private static extern bool OpenProcessToken(IntPtr ProcessHandle, uint DesiredAccess, out IntPtr TokenHandle);

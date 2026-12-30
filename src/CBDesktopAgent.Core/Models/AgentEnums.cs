@@ -79,3 +79,20 @@ public enum TaskOutcome
     Cancelled,
     Unverified
 }
+
+public enum ElevationBoundaryKind
+{
+    None,
+    OsSecurityConsentOrSecureDesktop,
+    ElevatedDesktopApp,
+    AccessDeniedUnverified
+}
+
+public enum OsApprovalWaitOutcome
+{
+    ApprovedAndReady,
+    DeniedOrCancelled,
+    StillBlocked,
+    TimedOut,
+    AbortedByUser
+}

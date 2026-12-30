@@ -40,7 +40,45 @@ public sealed class ComputerUseEngine
     private readonly SemaphoreSlim _desktopActionGate = new(1, 1);
     private long _executionEpoch;
 
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<IntPtr, (double Scale, int ZeroRotStreak)> _cameraCalibration = new();
+    internal Func<IntPtr, bool, NativeInputEngine.PointerLockAssessment>? PointerLockDetectorOverrideForTest { get; set; }
+
+    internal static (double NewScale, int NewZeroStreak, bool NoRotationDetected, bool OverRotationDamped) CalibrateCameraSensitivity(
+        double currentScale,
+        int currentZeroStreak,
+        int deltaX,
+        int deltaY,
+        double observedDiffRatio)
+    {
+        double dist = double.Hypot(deltaX, deltaY);
+        if (dist < 20)
+            return (Math.Clamp(currentScale, 0.45, 2.0), currentZeroStreak, false, false);
+
+        if (observedDiffRatio < 0.012)
+        {
+            int nextStreak = currentZeroStreak + 1;
+            double nextScale = Math.Clamp(currentScale * 1.28, 0.45, 2.0);
+            return (nextScale, nextStreak, true, false);
+        }
+
+        if (dist <= 130 && observedDiffRatio > 0.55)
+        {
+            double damped = Math.Clamp(currentScale * 0.78, 0.45, 2.0);
+            return (damped, 0, false, true);
+        }
+
+        // Healthy visual response -> gently decay scale back toward natural baseline if over-boosted
+        double stabilized = currentScale > 1.25 ? Math.Max(1.0, currentScale * 0.94) : currentScale;
+        return (Math.Clamp(stabilized, 0.45, 2.0), 0, false, false);
+    }
+
     public long ExecutionEpoch => Interlocked.Read(ref _executionEpoch);
+
+    public ElevationBoundaryInfo ClassifyWindowElevation(IntPtr hwnd, string? windowTitle = null)
+        => _elevation.ClassifyWindowElevation(hwnd, windowTitle);
+
+    public bool IsSecureDesktopActive()
+        => _elevation.IsSecureDesktopActive();
     internal Func<DesktopAction, CancellationToken, Task<ActionExecutionResult?>>? TestActionInterceptor { get; set; }
 
     internal long BumpExecutionEpoch() => Interlocked.Increment(ref _executionEpoch);
@@ -254,14 +292,25 @@ public sealed class ComputerUseEngine
                     });
                     break;
                 }
-                if (requiresFocus && _elevation.IsWindowElevatedBeyondCurrentProcess(fgHwnd))
+                if (requiresFocus)
                 {
-                    results.Add(new ActionExecutionResult
+                    var elevationBoundary = _elevation.ClassifyWindowElevation(fgHwnd, fgTitle);
+                    if (elevationBoundary.IsBlocked)
                     {
-                        Blocked = true,
-                        Message = $"Target window '{fgTitle}' runs with Administrator privileges (UIPI boundary). Enable Elevated Execution Mode in Settings to interact with it."
-                    });
-                    break;
+                        string localizedBoundaryMsg = elevationBoundary.Kind == ElevationBoundaryKind.OsSecurityConsentOrSecureDesktop
+                            ? Localization.LocalizationService.GetForLanguage(effectiveLang, "msg_uac_user_approval_needed")
+                            : Localization.LocalizationService.FormatForLanguage(
+                                effectiveLang,
+                                "msg_uipi_elevated_app_blocked",
+                                string.IsNullOrWhiteSpace(fgTitle) ? elevationBoundary.ProcessName : fgTitle);
+                        results.Add(new ActionExecutionResult
+                        {
+                            Blocked = true,
+                            ElevationBoundary = elevationBoundary.Kind,
+                            Message = localizedBoundaryMsg
+                        });
+                        break;
+                    }
                 }
 
                 if (action.Type is "ui_invoke" or "click" && !string.IsNullOrWhiteSpace(action.TargetAutomationId) &&
@@ -466,8 +515,18 @@ public sealed class ComputerUseEngine
                     break;
                 }
 
+                if (_elevation.IsSecureDesktopActive())
+                {
+                    results.Add(new ActionExecutionResult
+                    {
+                        Blocked = true,
+                        ElevationBoundary = ElevationBoundaryKind.OsSecurityConsentOrSecureDesktop,
+                        Message = Localization.LocalizationService.GetForLanguage(effectiveLang, "msg_uac_user_approval_needed")
+                    });
+                    break;
+                }
+
                 if (inputStop.IsCancellationRequested || !_settings.ComputerControlEnabled ||
-                    _elevation.IsSecureDesktopActive() ||
                     (requiresFocus && ScreenCaptureEngine.GetActiveWindowInfo().Item1 != fgHwnd))
                 {
                     results.Add(new() { AbortedByUserTakeover = userTookOver, Message = "Input target no longer valid." });
@@ -551,6 +610,8 @@ public sealed class ComputerUseEngine
                 results.Add(new ActionExecutionResult
                 {
                     Success = singleResult.Success && !userTookOver && !expectedEffectFailed,
+                    Blocked = singleResult.Blocked,
+                    ElevationBoundary = singleResult.ElevationBoundary,
                     AbortedByUserTakeover = userTookOver,
                     AbortedByScreenChange = expectedEffectFailed,
                     IsBenignWaitTimeout = singleResult.IsBenignWaitTimeout && !userTookOver && !expectedEffectFailed,
@@ -1104,6 +1165,21 @@ public sealed class ComputerUseEngine
                 case "right_click":
                 case "middle_click":
                 {
+                    bool right = type == "right_click" || string.Equals(action.Button, "right", StringComparison.OrdinalIgnoreCase);
+                    bool middle = type == "middle_click" || string.Equals(action.Button, "middle", StringComparison.OrdinalIgnoreCase);
+
+                    // Coordinate-less current-position click (3D/FPS crosshair or pointer-locked camera interaction):
+                    // NEVER issues MOUSEEVENTF_ABSOLUTE, preserving camera orientation cleanly!
+                    if (!action.X.HasValue && !action.Y.HasValue &&
+                        string.IsNullOrWhiteSpace(action.TargetName) && string.IsNullOrWhiteSpace(action.TargetAutomationId))
+                    {
+                        using (EnterOverlayClickThrough())
+                        {
+                            await _input.ClickCurrentPositionAsync(rightClick: right, doubleClick: type == "double_click", ct: ct, turbo: turboMode, middleClick: middle).ConfigureAwait(false);
+                        }
+                        return new ActionExecutionResult { Success = true, LayerUsed = ActionExecutionLayer.NativeSendInput, Message = $"{type} at current position (no absolute move)." };
+                    }
+
                     // Single-pass UIA lookup: directly invoke on left-click if supported, OR snap coordinates to exact UIA center
                     // without scanning the foreground accessibility tree twice!
                     (bool FoundBounds, int Cx, int Cy) uiaSnap = (false, 0, 0);
@@ -1119,6 +1195,29 @@ public sealed class ComputerUseEngine
                     if (!action.X.HasValue || !action.Y.HasValue)
                         return new ActionExecutionResult { Success = false, Message = $"Missing x/y coordinates for {type}." };
 
+                    // Multi-signal Pointer-Lock Guard (Section 8):
+                    // When active window is in pointer-locked 3D/camera mode and model sends absolute click(x,y),
+                    // NEVER issue MOUSEEVENTF_ABSOLUTE (which snaps camera to ceiling/floor) AND NEVER silently convert
+                    // a mis-addressed coordinate click into an unintended stray click/shot!
+                    var activeHwndForLock = snapshot?.ActiveWindowHandle ?? ScreenCaptureEngine.GetActiveWindowInfo().Hwnd;
+                    var activeProcForLock = snapshot?.ActiveProcessName ?? ScreenCaptureEngine.GetActiveWindowInfo().ProcessName;
+                    if (activeHwndForLock != IntPtr.Zero && !UiAutomationEngine.IsBrowserProcess(activeProcForLock))
+                    {
+                        bool sparseCanvas = !uiaSnap.FoundBounds;
+                        var lockState = PointerLockDetectorOverrideForTest != null
+                            ? PointerLockDetectorOverrideForTest(activeHwndForLock, sparseCanvas)
+                            : _input.DetectPointerLockState(activeHwndForLock, sparseCanvas);
+                        if (lockState.IsPointerLocked)
+                        {
+                            return new ActionExecutionResult
+                            {
+                                Success = false,
+                                LayerUsed = ActionExecutionLayer.NativeSendInput,
+                                Message = $"POINTER_LOCK_ABSOLUTE_CLICK_REJECTED (signals={lockState.SignalCount}): Foreground window is in pointer-locked 3D/camera mode. Absolute {type}({action.X},{action.Y}) was NOT converted into a stray click/fire. Use mouse_delta(dx,dy) to aim/rotate and click(button='left') or mouse_hold(button='left', duration_ms=...) WITHOUT x,y to interact/fire at the crosshair."
+                            };
+                        }
+                    }
+
                     var (sx, sy) = _input.MapImageToScreen(action.X.Value, action.Y.Value, snapshot, action.SourceImageWidth, action.SourceImageHeight, edgeTolerancePx: 16);
                     if (uiaSnap.FoundBounds && double.Hypot(uiaSnap.Cx - sx, uiaSnap.Cy - sy) <= 220)
                     {
@@ -1129,8 +1228,8 @@ public sealed class ComputerUseEngine
                     // underneath the invisible-in-capture overlay pass 100% straight through to Chrome/VS Code/Explorer/Desktop underneath!
                     using (EnterOverlayClickThrough())
                     {
-                        ClickVisualFeedbackRequested?.Invoke(sx, sy, type == "right_click");
-                        await _input.ClickAsync(sx, sy, speed, rightClick: type == "right_click", doubleClick: type == "double_click", ct: ct, expectedWindow: IntPtr.Zero, turbo: turboMode, middleClick: type == "middle_click").ConfigureAwait(false);
+                        ClickVisualFeedbackRequested?.Invoke(sx, sy, right);
+                        await _input.ClickAsync(sx, sy, speed, rightClick: right, doubleClick: type == "double_click", ct: ct, expectedWindow: IntPtr.Zero, turbo: turboMode, middleClick: middle).ConfigureAwait(false);
                         await Task.Delay(turboMode ? 3 : 8, ct).ConfigureAwait(false);
                     }
                     return new ActionExecutionResult { Success = true, LayerUsed = ActionExecutionLayer.VisualComputerUse, Message = $"{type} at ({sx},{sy})." };
@@ -1162,8 +1261,45 @@ public sealed class ComputerUseEngine
                     int dx = action.DeltaX ?? 0;
                     int dy = action.DeltaY ?? 0;
                     int steps = action.Steps ?? 0;
-                    await _input.MoveMouseRelativeAsync(dx, dy, steps, ct).ConfigureAwait(false);
-                    return new ActionExecutionResult { Success = true, LayerUsed = ActionExecutionLayer.NativeSendInput, Message = $"Rotated/moved relative mouse delta ({dx},{dy})." };
+                    var deltaHwnd = snapshot?.ActiveWindowHandle ?? ScreenCaptureEngine.GetActiveWindowInfo().Hwnd;
+                    var cal = _cameraCalibration.GetOrAdd(deltaHwnd, (1.0, 0));
+
+                    byte[]? preProbe = null;
+                    bool hasPreProbe = _settings.ScreenTrackingEnabled && double.Hypot(dx, dy) >= 20;
+                    if (hasPreProbe)
+                    {
+                        preProbe = new byte[ScreenCaptureEngine.AdaptiveProbeByteCount];
+                        hasPreProbe = _screen.TrySampleAdaptiveProbe(preProbe, out _, out _, out _);
+                    }
+
+                    await _input.MoveMouseRelativeAsync(dx, dy, steps, ct, cal.Scale).ConfigureAwait(false);
+
+                    string feedback = $"Rotated/moved relative mouse delta ({dx},{dy}, scale={cal.Scale:F2}).";
+                    if (hasPreProbe && preProbe != null)
+                    {
+                        await Task.Delay(25, ct).ConfigureAwait(false);
+                        var postProbe = new byte[ScreenCaptureEngine.AdaptiveProbeByteCount];
+                        if (_screen.TrySampleAdaptiveProbe(postProbe, out _, out _, out _))
+                        {
+                            var probeDelta = ScreenCaptureEngine.EvaluateAdaptiveProbeChange(preProbe, postProbe, highSensitivity: true);
+                            double observedDiffRatio = probeDelta.ChangedCells / (double)Math.Max(1, ScreenCaptureEngine.AdaptiveProbeByteCount / 3);
+                            var (newScale, newStreak, noRot, damped) = CalibrateCameraSensitivity(cal.Scale, cal.ZeroRotStreak, dx, dy, observedDiffRatio);
+                            _cameraCalibration[deltaHwnd] = (newScale, newStreak);
+                            if (noRot)
+                            {
+                                feedback = $"Rotated/moved relative mouse delta ({dx},{dy}, diff={observedDiffRatio:P1}) [CAMERA_NO_ROTATION_DETECTED x{newStreak}: camera did not visibly rotate; check window focus, pause menu, raw-input lock, or try larger delta / keyboard camera controls].";
+                            }
+                            else if (damped)
+                            {
+                                feedback = $"Rotated/moved relative mouse delta ({dx},{dy}, diff={observedDiffRatio:P1}; adapted sensitivity -> {newScale:F2} to prevent overshoot).";
+                            }
+                            else
+                            {
+                                feedback = $"Rotated/moved relative mouse delta ({dx},{dy}, verified visual diff={observedDiffRatio:P1}, scale={newScale:F2}).";
+                            }
+                        }
+                    }
+                    return new ActionExecutionResult { Success = true, LayerUsed = ActionExecutionLayer.NativeSendInput, Message = feedback };
                 }
 
                 case "mouse_hold":

@@ -349,5 +349,13 @@
   "msg_no_progress_with_note": "No further progress could be verified. Latest state: {0}",
   "msg_no_progress": "No new progress could be verified.",
   "msg_verified_notes_label": "Verified notes",
-  "msg_policy_prompt_rejected": "This step was blocked by the provider's usage policy filter, so the task was stopped. Please rephrase your request if you'd like to try differently."
+  "msg_policy_prompt_rejected": "This step was blocked by the provider's usage policy filter, so the task was stopped. Please rephrase your request if you'd like to try differently.",
+  "msg_uac_user_approval_needed": "Windows security approval (UAC) is open. For your safety, no assistant can click this prompt automatically. Please approve or cancel it yourself; once approved, I will continue automatically.",
+  "msg_uipi_elevated_app_blocked": "The window \"{0}\" runs with Administrator privileges (Windows UIPI boundary). You can handle this step manually, or enable session Elevated Mode in Settings if needed.",
+  "msg_uac_auto_resuming": "Windows approval completed and the target window is accessible. Resuming automatically...",
+  "msg_uac_user_denied": "Windows approval was declined or cancelled, so this step was stopped.",
+  "set_auto_resume_os_approval": "Automatically resume task after manual Windows (UAC) approval",
+  "set_budget_confirmed_fmt": "Confirmed API Spend (Today / Month): ${0:F4} / ${1:F4}",
+  "set_budget_cancelled_est_fmt": "Estimated Cancelled Calls ({2} this month, not confirmed billing): ${0:F4} today / ${1:F4} month",
+  "set_budget_total_est_fmt": "Estimated Total Spend (Today / Month): ${0:F4} / ${1:F4} (Limits: ${2:F2} / ${3:F2})"
 }

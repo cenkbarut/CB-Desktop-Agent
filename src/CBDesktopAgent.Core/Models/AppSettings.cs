@@ -63,6 +63,7 @@ public sealed class AppSettings
     public string EmergencyStopHotkey { get; set; } = "Ctrl+Alt+Shift+Escape";
     public bool PauseOnUserInput { get; set; } = true;
     public bool ElevatedModeRequested { get; set; } = false;
+    public bool AutoResumeAfterOsApproval { get; set; } = true;
 
     // Adaptive FPS & Vision
     public int IdleFps { get; set; } = 2;

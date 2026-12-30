@@ -1,60 +1,60 @@
 {
-  "measuredAtUtc": "2026-12-29T21:31:03.8752639+00:00",
+  "measuredAtUtc": "2026-12-30T12:59:02.3267315+00:00",
   "os": "Microsoft Windows NT 10.0.26200.0",
   "processorCount": 12,
-  "workingSetMb": 213.8,
-  "privateMemoryMb": 121,
-  "processCpuSeconds": 6.39,
+  "workingSetMb": 342.8,
+  "privateMemoryMb": 232.9,
+  "processCpuSeconds": 27.5,
   "metrics": [
     {
       "MetricName": "local_fast_path_match",
       "SampleCount": 50,
-      "MeanMs": 0.1,
+      "MeanMs": 0,
       "MedianMs": 0,
       "P95Ms": 0,
-      "P99Ms": 2,
+      "P99Ms": 0.2,
       "MinMs": 0,
-      "MaxMs": 2
+      "MaxMs": 0.2
     },
     {
       "MetricName": "screen_capture_no_ocr",
       "SampleCount": 15,
-      "MeanMs": 51.3,
-      "MedianMs": 48,
-      "P95Ms": 69,
-      "P99Ms": 69,
-      "MinMs": 38,
-      "MaxMs": 69
+      "MeanMs": 49.1,
+      "MedianMs": 50,
+      "P95Ms": 52,
+      "P99Ms": 52,
+      "MinMs": 46,
+      "MaxMs": 52
     },
     {
       "MetricName": "screen_capture_with_ocr",
       "SampleCount": 5,
-      "MeanMs": 204.8,
-      "MedianMs": 204,
-      "P95Ms": 215,
-      "P99Ms": 215,
-      "MinMs": 198,
-      "MaxMs": 215
+      "MeanMs": 259.6,
+      "MedianMs": 260,
+      "P95Ms": 266,
+      "P99Ms": 266,
+      "MinMs": 251,
+      "MaxMs": 266
     },
     {
       "MetricName": "sqlite_fts5_search",
       "SampleCount": 25,
-      "MeanMs": 0.3,
+      "MeanMs": 0.2,
       "MedianMs": 0.2,
-      "P95Ms": 0.4,
-      "P99Ms": 0.7,
+      "P95Ms": 0.3,
+      "P99Ms": 0.4,
       "MinMs": 0.2,
-      "MaxMs": 0.7
+      "MaxMs": 0.4
     },
     {
       "MetricName": "uia_foreground_inspect",
       "SampleCount": 10,
-      "MeanMs": 14.5,
-      "MedianMs": 13.9,
-      "P95Ms": 19.2,
-      "P99Ms": 19.2,
-      "MinMs": 13.2,
-      "MaxMs": 19.2
+      "MeanMs": 12.8,
+      "MedianMs": 12.4,
+      "P95Ms": 14.6,
+      "P99Ms": 14.6,
+      "MinMs": 11.4,
+      "MaxMs": 14.6
     }
   ]
 }

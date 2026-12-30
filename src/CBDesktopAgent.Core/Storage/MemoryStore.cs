@@ -626,7 +626,9 @@ public sealed class MemoryStore : IDisposable
         int DynamicReplanCount,
         int Step1DynamicReplanCount,
         int UnverifiedCancelledRequests,
-        Dictionary<string, int>? PromptTokenBreakdown);
+        Dictionary<string, int>? PromptTokenBreakdown,
+        decimal ConfirmedCostUsd = 0m,
+        decimal EstimatedCancelledCostUsd = 0m);
 
     public void SaveTaskHistory(TaskHistoryEntry entry)
     {
@@ -636,7 +638,9 @@ public sealed class MemoryStore : IDisposable
             entry.AiReasoningMs, entry.LocalExecutionMs, entry.RealParallelOverlapMs,
             entry.PreThinkScheduled, entry.PreThinkConsumed, entry.PreThinkDiscarded, entry.PreThinkCancelled, entry.PreThinkWastedCostUsd,
             entry.DynamicReplanCount, entry.Step1DynamicReplanCount, entry.UnverifiedCancelledRequests,
-            entry.PromptTokenBreakdown.Count > 0 ? entry.PromptTokenBreakdown : null);
+            entry.PromptTokenBreakdown.Count > 0 ? entry.PromptTokenBreakdown : null,
+            entry.ConfirmedCostUsd > 0 ? entry.ConfirmedCostUsd : entry.EstimatedCostUsd,
+            entry.EstimatedCancelledCostUsd);
 
         lock (_lock)
         {
@@ -707,12 +711,31 @@ public sealed class MemoryStore : IDisposable
                     cmdOld.Parameters.AddWithValue("$cutoff", cutoff);
                     removed += cmdOld.ExecuteNonQuery();
                 }
+                // Keep live-steering sub-events on their own retention cap so a coaching-heavy game session
+                // NEVER evicts older primary user tasks from task_history!
+                using (var cmdSteerCap = conn.CreateCommand())
+                {
+                    cmdSteerCap.CommandText = """
+                        DELETE FROM task_history
+                        WHERE model_used = 'live-steering'
+                          AND task_id NOT IN (
+                            SELECT task_id FROM task_history
+                            WHERE model_used = 'live-steering'
+                            ORDER BY julianday(started_at) DESC, started_at DESC
+                            LIMIT $steerCap
+                        )
+                        """;
+                    cmdSteerCap.Parameters.AddWithValue("$steerCap", Math.Min(120, Math.Max(10, maxRows / 4)));
+                    removed += cmdSteerCap.ExecuteNonQuery();
+                }
                 using (var cmdCap = conn.CreateCommand())
                 {
                     cmdCap.CommandText = """
                         DELETE FROM task_history
-                        WHERE task_id NOT IN (
+                        WHERE model_used != 'live-steering'
+                          AND task_id NOT IN (
                             SELECT task_id FROM task_history
+                            WHERE model_used != 'live-steering'
                             ORDER BY julianday(started_at) DESC, started_at DESC
                             LIMIT $cap
                         )
@@ -773,6 +796,8 @@ public sealed class MemoryStore : IDisposable
                     StepsExecuted = JsonSerializer.Deserialize<List<string>>(r.GetString(8)) ?? new(),
                     ModelCallCount = r.GetInt32(9),
                     EstimatedCostUsd = Convert.ToDecimal(r.GetDouble(10)),
+                    ConfirmedCostUsd = tel != null && tel.ConfirmedCostUsd > 0 ? tel.ConfirmedCostUsd : Convert.ToDecimal(r.GetDouble(10)),
+                    EstimatedCancelledCostUsd = tel?.EstimatedCancelledCostUsd ?? 0m,
                     FirstResponseMs = r.GetInt64(11),
                     FirstActionMs = r.GetInt64(12),
                     TotalDurationMs = r.GetInt64(13),
@@ -801,6 +826,61 @@ public sealed class MemoryStore : IDisposable
             }
         }
         return list;
+    }
+
+    /// <summary>
+    /// Detects historical rows corrupted by the v2.3.2 FormatPersistedStepLine method-group overload bug
+    /// (index 0 truncated to 0 chars -> "… [truncated]", index 1 -> "[… [truncated]").
+    /// Never invents missing coordinates or actions: marks affected rows transparently and preserves truthful status_summary context.
+    /// </summary>
+    public (int ScannedRows, int CorruptedRowsFound, int AnnotatedRows) AuditAndRepairCorruptedStepHistory()
+    {
+        int scanned = 0, corrupted = 0, annotated = 0;
+        lock (_lock)
+        {
+            using var conn = OpenConnection();
+            var updates = new List<(string TaskId, string RepairedStepsJson)>();
+            using (var sel = conn.CreateCommand())
+            {
+                sel.CommandText = "SELECT task_id, steps_json, status_summary FROM task_history";
+                using var r = sel.ExecuteReader();
+                while (r.Read())
+                {
+                    scanned++;
+                    string taskId = r.GetString(0);
+                    string rawJson = r.GetString(1);
+                    string summary = r.IsDBNull(2) ? string.Empty : r.GetString(2);
+                    List<string>? steps;
+                    try { steps = JsonSerializer.Deserialize<List<string>>(rawJson); } catch { continue; }
+                    if (steps == null || steps.Count == 0) continue;
+
+                    bool hasOverloadCorruption = steps[0] == "… [truncated]" ||
+                        (steps.Count >= 2 && steps[0].StartsWith("… [truncated]", StringComparison.Ordinal) && steps[1].EndsWith("… [truncated]", StringComparison.Ordinal) && steps[1].Length <= 16);
+                    if (!hasOverloadCorruption) continue;
+
+                    corrupted++;
+                    int originalStepCount = steps.Count;
+                    var recovered = new List<string>
+                    {
+                        $"[DATA_INTEGRITY_NOTICE] Historical v2.3.2 step log ({originalStepCount} steps) was truncated by overload bug; raw per-step actions were not recoverable without fabrication."
+                    };
+                    if (!string.IsNullOrWhiteSpace(summary))
+                        recovered.Add($"[VERIFIED_SUMMARY] {DpapiSecretStore.RedactSecrets(summary.Length > 400 ? summary[..400] + "…" : summary)}");
+                    updates.Add((taskId, JsonSerializer.Serialize(recovered)));
+                }
+            }
+
+            foreach (var (tid, repairedJson) in updates)
+            {
+                using var upd = conn.CreateCommand();
+                upd.CommandText = "UPDATE task_history SET steps_json = $steps WHERE task_id = $id";
+                upd.Parameters.AddWithValue("$steps", repairedJson);
+                upd.Parameters.AddWithValue("$id", tid);
+                if (upd.ExecuteNonQuery() > 0) annotated++;
+            }
+            if (annotated > 0) SyncTasksMirrorSafe();
+        }
+        return (scanned, corrupted, annotated);
     }
 
     public string ExportAllToJson()

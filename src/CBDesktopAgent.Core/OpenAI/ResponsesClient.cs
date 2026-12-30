@@ -64,6 +64,8 @@ public sealed class ResponsesClient
     private readonly AppSettings _settings;
     private readonly DpapiSecretStore _secrets;
     private readonly CostBudgetTracker _budget;
+    private double _rollingChainedCacheRatio = 0.82;
+    private long _lastObservedChainedInputTokens = 11_000;
 
     // Adaptive SSE Idle Watchdog: prevents indefinite hangs on half-open TCP sockets while allowing
     // valid deep reasoning turns (medium/high) enough headroom before the first output delta arrives.
@@ -285,9 +287,18 @@ public sealed class ResponsesClient
             payload["tools"] = BuildToolsSchema(screenshot, tryNativeComputerTool, maxActionsPerTurn);
 
         int maxRetries = 2;
+        string clientRequestId = Guid.NewGuid().ToString("N")[..16];
+        bool hasPreviousResponseId = !string.IsNullOrWhiteSpace(previousResponseId);
+        int textCharsSent = (systemInstructions?.Length ?? 0) + (userContextMessage?.Length ?? 0) +
+            (priorToolOutputs?.Sum(o => o.Output?.Length ?? 0) ?? 0);
+        bool hasImageSent = screenshot is { JpegBytes.Length: > 0 };
         for (int attempt = 0; attempt <= maxRetries; attempt++)
         {
             bool receivedSuccessfulHeaders = false;
+            bool httpDispatched = false;
+            bool usageRecorded = false;
+            var cancelledTextChars = 0;
+            var cancelledItemCount = 0;
             try
             {
                 using var req = new HttpRequestMessage(HttpMethod.Post, $"{_settings.OpenAiBaseUrl.TrimEnd('/')}/responses")
@@ -299,6 +310,7 @@ public sealed class ResponsesClient
                 req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
                 req.Content = new StringContent(payload.ToJsonString(), Encoding.UTF8, "application/json");
 
+                httpDispatched = true;
                 using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
                 if (!resp.IsSuccessStatusCode)
                 {
@@ -390,6 +402,7 @@ public sealed class ResponsesClient
                         {
                             if (firstTokenMs == 0) firstTokenMs = sw.ElapsedMilliseconds;
                             textBuilder.Append(delta);
+                            cancelledTextChars = textBuilder.Length;
                             onTextDelta?.Invoke(delta);
                         }
                     }
@@ -397,25 +410,40 @@ public sealed class ResponsesClient
                     {
                         hasReceivedMeaningfulOutput = true;
                         var item = evt["item"];
-                        if (item?["call_id"]?.GetValue<string>() is string id) items[id] = item;
+                        if (item?["call_id"]?.GetValue<string>() is string id)
+                        {
+                            items[id] = item;
+                            cancelledItemCount = items.Count;
+                        }
                     }
                     else if (evtType is "response.completed" or "response.failed" or "response.incomplete" or "error")
                     {
                         var respNode = evt["response"] as JsonObject;
                         if (respNode?["usage"] is JsonObject u)
                         {
+                            long inTok = u["input_tokens"]?.GetValue<long>() ?? 0;
+                            long cachedTok = u["input_tokens_details"]?["cached_tokens"]?.GetValue<long>() ?? 0;
+                            if (hasPreviousResponseId && inTok >= 2000)
+                            {
+                                double ratio = Math.Clamp((double)cachedTok / inTok, 0.0, 0.98);
+                                _rollingChainedCacheRatio = (_rollingChainedCacheRatio * 0.75) + (ratio * 0.25);
+                                _lastObservedChainedInputTokens = (long)((_lastObservedChainedInputTokens * 0.65) + (inTok * 0.35));
+                            }
                             usageRecord = _budget.RecordUsage(new UsageRecord
                             {
                                 ModelId = modelId,
                                 Endpoint = "/v1/responses",
                                 TaskId = taskId,
-                                InputTokens = u["input_tokens"]?.GetValue<long>() ?? 0,
-                                CachedInputTokens = u["input_tokens_details"]?["cached_tokens"]?.GetValue<long>() ?? 0,
+                                ClientRequestId = clientRequestId,
+                                IsEstimatedCancelled = false,
+                                InputTokens = inTok,
+                                CachedInputTokens = cachedTok,
                                 CacheWriteTokens = u["input_tokens_details"]?["cache_write_tokens"]?.GetValue<long>() ?? 0,
                                 OutputTokens = u["output_tokens"]?.GetValue<long>() ?? 0,
                                 ReasoningTokens = u["output_tokens_details"]?["reasoning_tokens"]?.GetValue<long>() ?? 0,
                                 LatencyMs = sw.ElapsedMilliseconds
                             });
+                            usageRecorded = true;
                         }
 
                         if (evtType == "response.completed")
@@ -584,9 +612,74 @@ public sealed class ResponsesClient
                     HttpStatusCode = 200
                 };
             }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                sw.Stop();
+                if (httpDispatched && !usageRecorded)
+                {
+                    var (estIn, estCached, estOut) = EstimateCancelledTurnTokens(
+                        textCharsSent,
+                        hasImageSent,
+                        includeComputerTools,
+                        hasPreviousResponseId,
+                        receivedSuccessfulHeaders,
+                        cancelledTextChars,
+                        cancelledItemCount,
+                        sw.ElapsedMilliseconds,
+                        _rollingChainedCacheRatio,
+                        _lastObservedChainedInputTokens);
+                    try
+                    {
+                        _budget.RecordUsage(new UsageRecord
+                        {
+                            ModelId = modelId,
+                            Endpoint = "/v1/responses#cancelled",
+                            TaskId = taskId,
+                            ClientRequestId = clientRequestId,
+                            IsEstimatedCancelled = true,
+                            InputTokens = estIn,
+                            CachedInputTokens = estCached,
+                            OutputTokens = estOut,
+                            LatencyMs = sw.ElapsedMilliseconds
+                        });
+                    }
+                    catch { }
+                }
+                throw;
+            }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested)
             {
                 sw.Stop();
+                if (httpDispatched && !usageRecorded)
+                {
+                    var (estIn, estCached, estOut) = EstimateCancelledTurnTokens(
+                        textCharsSent,
+                        hasImageSent,
+                        includeComputerTools,
+                        hasPreviousResponseId,
+                        receivedSuccessfulHeaders,
+                        cancelledTextChars,
+                        cancelledItemCount,
+                        sw.ElapsedMilliseconds,
+                        _rollingChainedCacheRatio,
+                        _lastObservedChainedInputTokens);
+                    try
+                    {
+                        _budget.RecordUsage(new UsageRecord
+                        {
+                            ModelId = modelId,
+                            Endpoint = "/v1/responses#cancelled",
+                            TaskId = taskId,
+                            ClientRequestId = clientRequestId,
+                            IsEstimatedCancelled = true,
+                            InputTokens = estIn,
+                            CachedInputTokens = estCached,
+                            OutputTokens = estOut,
+                            LatencyMs = sw.ElapsedMilliseconds
+                        });
+                    }
+                    catch { }
+                }
                 return new ResponsesTurnResult
                 {
                     Success = false,
@@ -624,6 +717,39 @@ public sealed class ResponsesClient
 
         sw.Stop();
         return new ResponsesTurnResult { Success = false, TotalLatencyMs = sw.ElapsedMilliseconds, ErrorMessage = "Failed after retries." };
+    }
+
+    internal static (long InputTokens, long CachedInputTokens, long OutputTokens) EstimateCancelledTurnTokens(
+        int textCharsSent,
+        bool hasImageSent,
+        bool includeComputerTools,
+        bool hasPreviousResponseId,
+        bool receivedHeaders,
+        int observedOutputChars,
+        int observedOutputItems,
+        long elapsedMs,
+        double rollingChainedCacheRatio = 0.82,
+        long lastObservedChainedInputTokens = 11_000)
+    {
+        long deltaTextTokens = Math.Max(64, textCharsSent / 4);
+        long imageTokens = hasImageSent ? 1150 : 0;
+        long toolSchemaTokens = includeComputerTools ? 2400 : 0;
+        long estInput = hasPreviousResponseId
+            ? Math.Max(lastObservedChainedInputTokens, deltaTextTokens + imageTokens + toolSchemaTokens)
+            : deltaTextTokens + imageTokens + toolSchemaTokens;
+
+        double cacheRatio = hasPreviousResponseId ? Math.Clamp(rollingChainedCacheRatio, 0.50, 0.92) : 0.0;
+        long estCached = (long)Math.Round(estInput * cacheRatio);
+        if (hasImageSent && estInput - estCached < imageTokens)
+            estCached = Math.Max(0, estInput - imageTokens);
+
+        long observedOutTok = (observedOutputChars / 4) + (observedOutputItems * 32L);
+        long partialReasoningEst = (receivedHeaders && elapsedMs >= 600)
+            ? Math.Clamp(elapsedMs / 40, 12, 160)
+            : (elapsedMs >= 300 ? 12 : 0);
+        long estOutput = Math.Max(observedOutTok, partialReasoningEst);
+
+        return (estInput, Math.Clamp(estCached, 0, estInput), estOutput);
     }
 
     internal static void ParseCompletedOutputItem(
@@ -1035,7 +1161,10 @@ public sealed class ResponsesClient
 
     internal static bool ValidAction(DesktopAction a) => a.Type switch
     {
-        "click" or "double_click" or "right_click" or "middle_click" or "rapid_click" or "move" => a.X >= 0 && a.Y >= 0,
+        "click" or "double_click" or "right_click" or "middle_click" =>
+            (a.X >= 0 && a.Y >= 0) ||
+            (!a.X.HasValue && !a.Y.HasValue && (!string.IsNullOrWhiteSpace(a.Button) || a.Type is "right_click" or "middle_click" or "double_click")),
+        "rapid_click" or "move" => a.X >= 0 && a.Y >= 0,
         "drag" => a.X >= 0 && a.Y >= 0 && a.EndX >= 0 && a.EndY >= 0,
         "ui_invoke" or "ui_set_value" => (!string.IsNullOrWhiteSpace(a.TargetName) ||
             !string.IsNullOrWhiteSpace(a.TargetAutomationId)) && (a.Type != "ui_set_value" || a.Text != null),

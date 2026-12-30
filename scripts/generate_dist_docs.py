@@ -3,7 +3,7 @@ import datetime
 import os
 
 parser = argparse.ArgumentParser(description="Generate CB Desktop Agent localized distribution documentation.")
-parser.add_argument("--version", default="2.3.2", help="Target release version (e.g. 2.3.2)")
+parser.add_argument("--version", default="2.3.3", help="Target release version (e.g. 2.3.3)")
 args = parser.parse_args()
 VERSION = args.version
 BUILD_DATE = datetime.date.today().isoformat()
@@ -24,6 +24,15 @@ Developer: Cenk Barut
 
     "CHANGELOG.txt": """CB Desktop Agent — Changelog
 Developed by Cenk Barut
+
+[v2.3.3] — 2026-12-30
+Veri Bütünlüğü, Şeffaf İptal Maliyet Muhasebesi, Güvenli UAC/UIPI Sınıflandırması ve Otomatik Devam, GoalContract & Kanıt Tabanlı Doğrulama, 3D/Pointer-Lock Adaptasyonu ve Responsive Panel:
+- Veri Bütünlüğü & steps_json %100 Kurtarma (P0.1): AgentOrchestrator içindeki FormatPersistedStepLine C# aşırı yükleme hatası (1.310/1.310 adımın '… [truncated]' olarak bozulması) tek parametreli açık aşırı yük + açık lambda + kompakt aksiyon imzasıyla kökünden giderildi (derleme zamanı korumalı); geçmiş bozuk kayıtları veri uydurmadan dürüstçe işaretleyen AuditAndRepairCorruptedStepHistory eklendi; FirstResponseMs artık ilk fiziksel aksiyonda da doğru ölçülüyor.
+- İptal Edilen API Çağrıları İçin Ayrıştırılmış Maliyet Muhasebesi (P1.3): HTTP gönderildikten sonra iptal edilen /v1/responses çağrıları artık muhafazakâr tahmini maliyetle ayrı sütunda (is_estimated_cancelled=1, /v1/responses#cancelled) kaydedilir, günlük/aylık bütçe kontrolüne dahil edilir, client_request_id ile çift muhasebe engellenir, sonradan doğrulanan çağrılar yerinde mutabakatla güncellenir ve hem Ayarlar bütçe panelinde hem Overlay tooltip'inde Kesinleşmiş / Tahmini İptal / Tahmini Toplam olarak açıkça ayrıştırılır.
+- Windows UAC / Secure Desktop vs. Yönetici Uygulaması Ayrımı & Güvenli Otomatik Devam (P0.2): ElevationService artık consent.exe / Secure Desktop / SYSTEM (0x4000) onay pencerelerini standart High-IL yönetici uygulamalarından ayırır; UAC için asla yanlış 'Enable Elevated Execution Mode' önerisi ve ham İngilizce sızıntı üretmez (12 dilde 359 anahtar %100 parite). Manuel Windows onayı sonrası pencere/süreç/yetki yeniden doğrulanır; güvenli koşullar sağlandığında tekrar sormadan otomatik devam edilir (AutoResumeAfterOsApproval varsayılan açık, Ayarlar'dan yönetilebilir), onay/ret/iptal ayrıştırılır ve eski hata durumları yeni erişilebilir pencerelere taşınmaz.
+- Niyet Algılama, Eşsesli 'Çevir', Sıfır-Gürültülü Komut Koruması & Adaptif Hafıza (P1.1, P2.1): 'Çevir kamerayı' gibi kamera komutları artık ParallelChat'e kaçmadan 0 ms'de SteerActiveTask'e giderken gerçek dil çevirisi ('Bunu İngilizceye çevir') ParallelChat'te kalır; 'Excel'i boş ver, alternatif bul' masaüstü yürütmeye gider; noise=0,00 net Türkçe/İngilizce komutlar ('Steam'in ekranına döner misin?', 'Tekrardan favori alır mısın?', 'Geri çıkar mısın?') asla IgnoreNoise olarak yutulmaz; 'Hayır, hayır' acil itirazı hatalı eylemi anında keser; aktif talimatlar sabit 5/8 sınırından çıkarılıp öncelik/konu/bütçe tabanlı adaptif hafızaya geçirildi; ParallelChat canlı görev notlarını görür; öfkeli tepkiler game_playbook'a yazılmaz; live-steering geçmişi ana görevleri silmez.
+- GoalContract, Adaptif Otonom Devam, Kanıt Tabanlı Doğrulama & Niyet Kilidi (P0.4, P1.4): Dinamik GoalContract çok parçalı teslimatları (format, konum, formül, grafik, kaynak, adet) korur ve takip/yönlendirmede yalnızca değişen maddeyi günceller. Erken Partial engeli sabit sayı yerine ilerleme/engel/risk/maliyet tabanlı adaptif devam kararıyla çalışır (0-ilerleme döngü kesicili). Kanıt kapısı dosya varlığını tek başına yeterli saymaz — boyut, %PDF-/PK başlık bütünlüğü ve ekrandaki/dosyadaki #ERROR!/#REF!/#### kusurlarını doğrular. Lisanssız/salt-okunur uygulamalar erken tespit edilir; arama metni silme isteğinde kütüphane öğesini Gizle/Kaldır aksiyonları engellenir.
+- 3D/Pointer-Lock Giriş Adaptasyonu, ACCU Koordinasyonu & Taşmasız Panel (P0.3, P1.2, UI): Çok sinyalli Win32 pointer-lock tespiti, yanlış koordinatlı mutlak click(x,y) reddini (asla sessiz atışa dönüştürmeden), koordinatsız crosshair tıklamasını ve kapalı döngü görsel fare hassasiyet kalibrasyonunu getirir. ACCU gerçek batch süre sapması (_nonHoldBatchBiasRatio), steering-fırtınası bekleme, adaptif leadDelay ve cache-korumalı canlı yönlendirme ile paralelliği ve %99,61 zincirli önbellek isabetini korur. Overlay durum çubuğu Grid yıldız-sütun düzeniyle uzun pencere/sayfa başlıklarında 0 taşma, üç nokta kısaltma ve tam başlık tooltip'i sağlar (12 dil & RTL uyumlu).
 
 [v2.3.2] — 2026-12-30
 ACCU × Compaction Senkronizasyonu, Ortam Video Hareketi Ayrımı, Uyumlu Hata/Bellek Hijyeni, Çift Katmanlı Ses ve Tam Maliyet Mutabakatı:

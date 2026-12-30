@@ -145,15 +145,25 @@
                         <DropShadowEffect Color="#000000" BlurRadius="16" ShadowDepth="3" Opacity="0.55"/>
                     </Border.Effect>
                     <StackPanel>
-                        <!-- Compact single-line status bar -->
-                        <DockPanel Margin="0,0,0,5">
-                            <StackPanel Orientation="Horizontal" DockPanel.Dock="Left" VerticalAlignment="Center">
-                                <Ellipse x:Name="StateDot" Width="7" Height="7" Fill="#10E89A" Margin="0,0,5,0"/>
-                                <TextBlock x:Name="LblState" Foreground="#FFFFFF" FontSize="10.5" FontWeight="SemiBold"/>
-                                <TextBlock x:Name="LblLiveTelemetry" Text=" • STT ✓" Foreground="#94A3B8" FontSize="10" Margin="3,0,0,0"
-                                           MaxWidth="115" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
-                            </StackPanel>
-                            <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" HorizontalAlignment="Right">
+                        <!-- Compact single-line status bar (Grid guarantees ZERO title overlap with counters/buttons at any width, DPI, or 12 languages!) -->
+                        <Grid Margin="0,0,0,5">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <Grid Grid.Column="0" Margin="0,0,6,0" VerticalAlignment="Center">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <Ellipse x:Name="StateDot" Grid.Column="0" Width="7" Height="7" Fill="#10E89A" Margin="0,0,5,0" VerticalAlignment="Center"/>
+                                <TextBlock x:Name="LblState" Grid.Column="1" Foreground="#FFFFFF" FontSize="10.5" FontWeight="SemiBold"
+                                           TextTrimming="CharacterEllipsis" MaxWidth="112" VerticalAlignment="Center"/>
+                                <TextBlock x:Name="LblLiveTelemetry" Grid.Column="2" Text=" • STT ✓" Foreground="#94A3B8" FontSize="10" Margin="3,0,0,0"
+                                           TextTrimming="CharacterEllipsis" TextWrapping="NoWrap" VerticalAlignment="Center"/>
+                            </Grid>
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
                                 <TextBlock x:Name="LblBudgetMini" Text="$0.00 / $15" Foreground="#CBD5E1" FontSize="10" Margin="0,0,6,0" VerticalAlignment="Center"/>
                                 <Button x:Name="BtnToggleDetailedHud" Content="≡" Background="Transparent" BorderThickness="0"
                                         Foreground="#7DD3FC" Cursor="Hand" FontSize="12" Margin="0,0,5,0" Click="BtnToggleDetailedHud_Click" ToolTip="Kontrol Çubuğunu Aç / Kapat"/>
@@ -166,7 +176,7 @@
                                 <Button x:Name="BtnMinimizeToOrb" Content="—" Background="Transparent" BorderThickness="0"
                                         Foreground="#94A3B8" Cursor="Hand" FontSize="11" FontWeight="Bold" Click="BtnMinimizeToOrb_Click" ToolTip="Küreye Küçült"/>
                             </StackPanel>
-                        </DockPanel>
+                        </Grid>
 
                         <Border Height="1" Background="#1D3252" Margin="0,0,0,5"/>
 

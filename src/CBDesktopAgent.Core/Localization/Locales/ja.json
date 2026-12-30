@@ -349,5 +349,13 @@
   "msg_no_progress_with_note": "これ以上の進捗を確認できませんでした。最新状態：{0}",
   "msg_no_progress": "新しい進捗を確認できませんでした。",
   "msg_verified_notes_label": "確認済みメモ",
-  "msg_policy_prompt_rejected": "このステップはプロバイダーの利用ポリシーフィルターによりブロックされたため、タスクを停止しました。必要に応じて別の表現で再度お試しください。"
+  "msg_policy_prompt_rejected": "このステップはプロバイダーの利用ポリシーフィルターによりブロックされたため、タスクを停止しました。必要に応じて別の表現で再度お試しください。",
+  "msg_uac_user_approval_needed": "Windowsのセキュリティ確認（UAC）が開いています。安全のためアシスタントが自動クリックすることはできません。手動で許可またはキャンセルしてください。許可されると自動で再開します。",
+  "msg_uipi_elevated_app_blocked": "ウィンドウ「{0}」は管理者権限で実行されています（Windows UIPI制限）。手動で操作するか、必要に応じて設定でセッション管理者モードを有効にしてください。",
+  "msg_uac_auto_resuming": "Windowsの確認が完了し、対象ウィンドウにアクセス可能になりました。自動で再開します...",
+  "msg_uac_user_denied": "Windowsの確認が拒否またはキャンセルされたため、この操作を停止しました。",
+  "set_auto_resume_os_approval": "手動のWindows（UAC）許可後にタスクを自動で再開する",
+  "set_budget_confirmed_fmt": "確定API利用額（本日 / 今月）: ${0:F4} / ${1:F4}",
+  "set_budget_cancelled_est_fmt": "キャンセル済み呼び出しの推定額（今月{2}件・確定請求ではありません）: 本日 ${0:F4} / 今月 ${1:F4}",
+  "set_budget_total_est_fmt": "推定合計利用額（本日 / 今月）: ${0:F4} / ${1:F4}（上限: ${2:F2} / ${3:F2}）"
 }

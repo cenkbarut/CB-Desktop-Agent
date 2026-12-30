@@ -349,5 +349,13 @@
   "msg_no_progress_with_note": "Aucun progrès supplémentaire n'a pu être vérifié. Dernier état : {0}",
   "msg_no_progress": "Aucun nouveau progrès n'a pu être vérifié.",
   "msg_verified_notes_label": "Notes vérifiées",
-  "msg_policy_prompt_rejected": "Cette étape a été bloquée par le filtre de politique d'utilisation du fournisseur ; la tâche a donc été arrêtée. Vous pouvez reformuler votre demande si vous souhaitez réessayer autrement."
+  "msg_policy_prompt_rejected": "Cette étape a été bloquée par le filtre de politique d'utilisation du fournisseur ; la tâche a donc été arrêtée. Vous pouvez reformuler votre demande si vous souhaitez réessayer autrement.",
+  "msg_uac_user_approval_needed": "La fenêtre de sécurité Windows (UAC) est ouverte. Par sécurité, aucun assistant ne peut cliquer automatiquement dessus. Veuillez l'approuver ou l'annuler vous-même ; je reprendrai automatiquement ensuite.",
+  "msg_uipi_elevated_app_blocked": "La fenêtre \"{0}\" s'exécute avec les droits Administrateur (limite Windows UIPI). Vous pouvez effectuer cette étape manuellement ou activer le Mode Élevé de session dans les Paramètres si nécessaire.",
+  "msg_uac_auto_resuming": "Approbation Windows terminée et fenêtre cible accessible. Reprise automatique...",
+  "msg_uac_user_denied": "L'approbation Windows a été refusée ou annulée ; l'opération a été arrêtée.",
+  "set_auto_resume_os_approval": "Reprendre automatiquement la tâche après une approbation Windows (UAC) manuelle",
+  "set_budget_confirmed_fmt": "Dépenses API confirmées (Aujourd'hui / Mois) : ${0:F4} / ${1:F4}",
+  "set_budget_cancelled_est_fmt": "Coût estimé des appels annulés ({2} ce mois, non facturé définitivement) : ${0:F4} jour / ${1:F4} mois",
+  "set_budget_total_est_fmt": "Dépenses totales estimées (Aujourd'hui / Mois) : ${0:F4} / ${1:F4} (Limites : ${2:F2} / ${3:F2})"
 }

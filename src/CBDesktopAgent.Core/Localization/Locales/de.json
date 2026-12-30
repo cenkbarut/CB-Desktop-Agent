@@ -349,5 +349,13 @@
   "msg_no_progress_with_note": "Kein weiterer Fortschritt konnte bestätigt werden. Letzter Stand: {0}",
   "msg_no_progress": "Es konnte kein neuer Fortschritt bestätigt werden.",
   "msg_verified_notes_label": "Bestätigte Notizen",
-  "msg_policy_prompt_rejected": "Dieser Schritt wurde vom Nutzungsrichtlinien-Filter des Anbieters blockiert, weshalb die Aufgabe gestoppt wurde. Bitte formuliere deine Anfrage bei Bedarf anders."
+  "msg_policy_prompt_rejected": "Dieser Schritt wurde vom Nutzungsrichtlinien-Filter des Anbieters blockiert, weshalb die Aufgabe gestoppt wurde. Bitte formuliere deine Anfrage bei Bedarf anders.",
+  "msg_uac_user_approval_needed": "Die Windows-Sicherheitsabfrage (UAC) ist geöffnet. Aus Sicherheitsgründen kann kein Assistent sie automatisch bestätigen. Bitte bestätigen oder brechen Sie selbst ab; nach Bestätigung fahre ich automatisch fort.",
+  "msg_uipi_elevated_app_blocked": "Das Fenster \"{0}\" läuft mit Administratorrechten (Windows-UIPI-Grenze). Sie können diesen Schritt selbst ausführen oder bei Bedarf in den Einstellungen den erhöhten Sitzungsmodus aktivieren.",
+  "msg_uac_auto_resuming": "Windows-Bestätigung abgeschlossen und Zielfenster zugänglich. Aufgabe wird automatisch fortgesetzt...",
+  "msg_uac_user_denied": "Die Windows-Bestätigung wurde abgelehnt oder abgebrochen; der Schritt wurde gestoppt.",
+  "set_auto_resume_os_approval": "Aufgabe nach manueller Windows-Bestätigung (UAC) automatisch fortsetzen",
+  "set_budget_confirmed_fmt": "Bestätigte API-Ausgaben (Heute / Monat): ${0:F4} / ${1:F4}",
+  "set_budget_cancelled_est_fmt": "Geschätzte Kosten abgebrochener Aufrufe ({2} im Monat, keine bestätigte Rechnung): ${0:F4} heute / ${1:F4} Monat",
+  "set_budget_total_est_fmt": "Geschätzte Gesamtausgaben (Heute / Monat): ${0:F4} / ${1:F4} (Limit: ${2:F2} / ${3:F2})"
 }

@@ -200,6 +200,118 @@ public sealed class NativeInputEngine
         await Task.CompletedTask;
     }
 
+    public sealed record PointerLockAssessment(
+        bool IsPointerLocked,
+        int SignalCount,
+        bool CursorHidden,
+        bool ClipConfinedToWindow,
+        bool FullscreenOrBorderlessCanvas,
+        bool CursorNearWindowCenter);
+
+    internal static PointerLockAssessment EvaluatePointerLockSignals(
+        bool cursorHidden,
+        bool clipConfinedToWindow,
+        bool fullscreenOrBorderlessCanvas,
+        bool cursorNearWindowCenter)
+    {
+        int signals = (cursorHidden ? 1 : 0) +
+                      (clipConfinedToWindow ? 1 : 0) +
+                      (fullscreenOrBorderlessCanvas ? 1 : 0) +
+                      (cursorNearWindowCenter ? 1 : 0);
+        // Never rely on a single indicator alone: require >= 2 corroborating signals
+        // (e.g. hidden cursor + confined clip rect, or hidden cursor + fullscreen sparse-UIA canvas,
+        // or confined clip rect + cursor pinned to window center)!
+        bool locked = (cursorHidden && (clipConfinedToWindow || fullscreenOrBorderlessCanvas || cursorNearWindowCenter)) ||
+                      (clipConfinedToWindow && cursorNearWindowCenter && fullscreenOrBorderlessCanvas) ||
+                      signals >= 3;
+        return new PointerLockAssessment(locked, signals, cursorHidden, clipConfinedToWindow, fullscreenOrBorderlessCanvas, cursorNearWindowCenter);
+    }
+
+    public PointerLockAssessment DetectPointerLockState(IntPtr hwnd, bool sparseUiaCanvas)
+    {
+        if (hwnd == IntPtr.Zero)
+            return new PointerLockAssessment(false, 0, false, false, false, false);
+
+        bool cursorHidden = false;
+        try
+        {
+            var ci = new CURSORINFO { cbSize = Marshal.SizeOf<CURSORINFO>() };
+            if (GetCursorInfo(ref ci))
+                cursorHidden = (ci.flags & CURSOR_SHOWING) == 0;
+        }
+        catch { }
+
+        bool clipConfined = false;
+        bool fullscreenCanvas = false;
+        bool cursorNearCenter = false;
+        try
+        {
+            if (GetWindowRect(hwnd, out var winRect) && winRect.Right > winRect.Left && winRect.Bottom > winRect.Top)
+            {
+                int winW = winRect.Right - winRect.Left;
+                int winH = winRect.Bottom - winRect.Top;
+                var screen = System.Windows.Forms.Screen.FromHandle(hwnd).Bounds;
+                bool coversScreen = winW >= screen.Width - 20 && winH >= screen.Height - 60;
+                fullscreenCanvas = sparseUiaCanvas && coversScreen;
+
+                if (GetClipCursor(out var clipRect))
+                {
+                    int clipW = clipRect.Right - clipRect.Left;
+                    int clipH = clipRect.Bottom - clipRect.Top;
+                    int deskW = System.Windows.Forms.SystemInformation.VirtualScreen.Width;
+                    int deskH = System.Windows.Forms.SystemInformation.VirtualScreen.Height;
+                    bool strictlySmallerThanDesktop = (clipW > 0 && clipH > 0) &&
+                        (clipW < deskW - 4 || clipH < deskH - 4 || (clipW <= winW + 4 && clipH <= winH + 4 && clipW <= 32 && clipH <= 32));
+                    bool insideWindow = clipRect.Left >= winRect.Left - 8 && clipRect.Top >= winRect.Top - 8 &&
+                                        clipRect.Right <= winRect.Right + 8 && clipRect.Bottom <= winRect.Bottom + 8;
+                    clipConfined = strictlySmallerThanDesktop && insideWindow;
+                }
+
+                if (GetCursorPos(out var pt))
+                {
+                    int cx = (winRect.Left + winRect.Right) / 2;
+                    int cy = (winRect.Top + winRect.Bottom) / 2;
+                    cursorNearCenter = Math.Abs(pt.X - cx) <= 18 && Math.Abs(pt.Y - cy) <= 18;
+                }
+            }
+        }
+        catch { }
+
+        return EvaluatePointerLockSignals(cursorHidden, clipConfined, fullscreenCanvas, cursorNearCenter);
+    }
+
+    /// <summary>
+    /// Clicks at the CURRENT cursor/crosshair position without issuing MOUSEEVENTF_ABSOLUTE
+    /// (essential for pointer-locked 3D games and camera-controlled apps where absolute moves snap the camera!).
+    /// </summary>
+    public async Task ClickCurrentPositionAsync(bool rightClick = false, bool doubleClick = false, CancellationToken ct = default, bool turbo = false, bool middleClick = false)
+    {
+        uint downFlag = middleClick ? MOUSEEVENTF_MIDDLEDOWN : (rightClick ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_LEFTDOWN);
+        uint upFlag = middleClick ? MOUSEEVENTF_MIDDLEUP : (rightClick ? MOUSEEVENTF_RIGHTUP : MOUSEEVENTF_LEFTUP);
+        int clicks = doubleClick ? 2 : 1;
+        for (int c = 0; c < clicks; c++)
+        {
+            ct.ThrowIfCancellationRequested();
+            lock (_stateLock)
+            {
+                if (middleClick) _middleButtonDown = true;
+                else if (rightClick) _rightButtonDown = true;
+                else _leftButtonDown = true;
+            }
+            SendMouseFlags(downFlag);
+            await Task.Delay(turbo ? 12 : 18, ct).ConfigureAwait(false);
+            SendMouseFlags(upFlag);
+            lock (_stateLock)
+            {
+                if (middleClick) _middleButtonDown = false;
+                else if (rightClick) _rightButtonDown = false;
+                else _leftButtonDown = false;
+            }
+            if (c + 1 < clicks)
+                await Task.Delay(turbo ? 20 : 35, ct).ConfigureAwait(false);
+        }
+    }
+
     public async Task ClickAsync(int x, int y, MouseSpeedMode speed, bool rightClick = false, bool doubleClick = false, CancellationToken ct = default, IntPtr expectedWindow = default, bool turbo = false, bool middleClick = false)
     {
         await MoveMouseAsync(x, y, speed, ct, turbo).ConfigureAwait(false);
@@ -596,17 +708,22 @@ public sealed class NativeInputEngine
 
     /// <summary>
     /// Smoothly rotates 3D game cameras (Minecraft, FPS/TPS, 3D CAD/Blender) using true relative Win32 MOUSEEVENTF_MOVE deltas
-    /// (without MOUSEEVENTF_ABSOLUTE, which pointer-locked DirectInput/GLFW 3D games ignore).
+    /// with high-precision Stopwatch pacing (avoids 15.6ms Windows timer quantization) and adaptive sensitivity scaling.
     /// </summary>
-    public async Task MoveMouseRelativeAsync(int deltaX, int deltaY, int steps, CancellationToken ct)
+    public async Task MoveMouseRelativeAsync(int deltaX, int deltaY, int steps, CancellationToken ct, double sensitivityScale = 1.0)
     {
-        int clampedDx = Math.Clamp(deltaX, -1800, 1800);
-        int clampedDy = Math.Clamp(deltaY, -1000, 1000);
-        int nSteps = Math.Clamp(steps <= 0 ? (int)Math.Ceiling(double.Hypot(clampedDx, clampedDy) / 24.0) : steps, 1, 24);
+        double clampedScale = Math.Clamp(sensitivityScale, 0.35, 2.5);
+        int clampedDx = Math.Clamp((int)Math.Round(deltaX * clampedScale), -2400, 2400);
+        int clampedDy = Math.Clamp((int)Math.Round(deltaY * clampedScale), -1200, 1200);
+        double dist = double.Hypot(clampedDx, clampedDy);
+        int nSteps = Math.Clamp(steps <= 0 ? (int)Math.Ceiling(dist / 26.0) : steps, 1, 24);
+        // Adaptive per-step pacing: smoother & finer for larger rotations, snappy for micro-adjustments
+        double perStepMs = Math.Clamp(dist > 240 ? 4.5 : (dist > 80 ? 5.5 : 4.0), 3.0, 8.0);
 
         double accX = 0, accY = 0;
         double perX = (double)clampedDx / nSteps;
         double perY = (double)clampedDy / nSteps;
+        var sw = System.Diagnostics.Stopwatch.StartNew();
 
         for (int i = 0; i < nSteps; i++)
         {
@@ -638,7 +755,18 @@ public sealed class NativeInputEngine
             }
 
             if (i + 1 < nSteps)
-                await Task.Delay(8, ct).ConfigureAwait(false);
+            {
+                double targetElapsed = (i + 1) * perStepMs;
+                while (sw.Elapsed.TotalMilliseconds < targetElapsed)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    double rem = targetElapsed - sw.Elapsed.TotalMilliseconds;
+                    if (rem > 2.5)
+                        await Task.Delay(1, ct).ConfigureAwait(false);
+                    else
+                        Thread.SpinWait(80);
+                }
+            }
         }
     }
 
@@ -1127,6 +1255,17 @@ public sealed class NativeInputEngine
         catch { return string.Empty; }
     }
 
+    private const int CURSOR_SHOWING = 0x00000001;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct CURSORINFO
+    {
+        public int cbSize;
+        public int flags;
+        public IntPtr hCursor;
+        public POINT ptScreenPos;
+    }
+
     [StructLayout(LayoutKind.Sequential)]
     private struct RECT_NATIVE { public int Left, Top, Right, Bottom; }
 
@@ -1144,6 +1283,9 @@ public sealed class NativeInputEngine
         public RECT_NATIVE rcCaret;
     }
 
+    [DllImport("user32.dll")] private static extern bool GetCursorInfo(ref CURSORINFO pci);
+    [DllImport("user32.dll")] private static extern bool GetClipCursor(out RECT_NATIVE lpRect);
+    [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hWnd, out RECT_NATIVE lpRect);
     [DllImport("user32.dll")] private static extern bool GetGUIThreadInfo(uint idThread, ref GUITHREADINFO lpgui);
     [DllImport("user32.dll", SetLastError = true)] private static extern bool OpenClipboard(IntPtr hWndNewOwner);
     [DllImport("user32.dll", SetLastError = true)] private static extern bool CloseClipboard();

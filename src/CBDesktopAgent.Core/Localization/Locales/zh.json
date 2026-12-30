@@ -349,5 +349,13 @@
   "msg_no_progress_with_note": "未能验证进一步进展。最新状态：{0}",
   "msg_no_progress": "未能验证新的进展。",
   "msg_verified_notes_label": "已验证笔记",
-  "msg_policy_prompt_rejected": "此步骤被服务商的使用政策过滤器拦截，任务已停止。如需继续，请换一种方式表述您的请求。"
+  "msg_policy_prompt_rejected": "此步骤被服务商的使用政策过滤器拦截，任务已停止。如需继续，请换一种方式表述您的请求。",
+  "msg_uac_user_approval_needed": "Windows 安全确认（UAC）窗口已打开。为保护您的安全，任何助手都无法自动点击此确认框。请您手动批准或取消；批准后我将自动继续任务。",
+  "msg_uipi_elevated_app_blocked": "窗口“{0}”正以管理员权限运行（Windows UIPI 限制）。您可以手动完成此步骤，或在需要时于设置中启用会话管理员模式。",
+  "msg_uac_auto_resuming": "Windows 确认已完成且目标窗口可访问，正在自动继续...",
+  "msg_uac_user_denied": "Windows 确认已被拒绝或取消，已停止此步骤。",
+  "set_auto_resume_os_approval": "手动完成 Windows（UAC）确认后自动继续任务",
+  "set_budget_confirmed_fmt": "已确认 API 支出（今日 / 本月）：${0:F4} / ${1:F4}",
+  "set_budget_cancelled_est_fmt": "已取消调用估算费用（本月 {2} 次，非最终账单）：今日 ${0:F4} / 本月 ${1:F4}",
+  "set_budget_total_est_fmt": "估算总支出（今日 / 本月）：${0:F4} / ${1:F4}（上限：${2:F2} / ${3:F2}）"
 }

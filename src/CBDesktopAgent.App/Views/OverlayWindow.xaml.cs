@@ -48,7 +48,8 @@ public partial class OverlayWindow : Window
     private long _lastFormatTickMs;
     private long _lastMicLevelUiTickMs;
     private volatile bool _isOverlayVisiblyActive = true;
-    private string _lastDispatchedAppName = string.Empty;
+    private string _lastDispatchedContextKey = string.Empty;
+    private string _lastFullContextTitle = string.Empty;
     private DateTimeOffset _lastInteraction = DateTimeOffset.UtcNow;
     private DateTimeOffset _lastParallelChatAt = DateTimeOffset.MinValue;
 
@@ -67,6 +68,7 @@ public partial class OverlayWindow : Window
     private Action<string>? _onRealtimeChanged;
     private Action<string>? _onHeardTranscript;
     private Action<ScreenSnapshot>? _onFrameCaptured;
+    private Action<ScreenStateSnapshot>? _onScreenStateChanged;
     private Action<double>? _onMicLevel;
     private Action? _onSilentCommandInput;
     private Action<bool>? _onMicRunningChanged;
@@ -274,10 +276,12 @@ public partial class OverlayWindow : Window
         });
         _onFrameCaptured = snap =>
         {
-            if (string.IsNullOrWhiteSpace(snap.ActiveProcessName)) return;
-            if (string.Equals(_lastDispatchedAppName, snap.ActiveProcessName, StringComparison.Ordinal)) return;
-            _lastDispatchedAppName = snap.ActiveProcessName;
-            SafeUi(() => UpdateLiveTelemetryPill(null, snap.ActiveProcessName));
+            HandleLiveActiveWindowContext(snap.ActiveWindowTitle, snap.ActiveProcessName);
+        };
+        _onScreenStateChanged = state =>
+        {
+            if (!_isOverlayVisiblyActive) return;
+            HandleLiveActiveWindowContext(state.ActiveTitle, state.ActiveProcess);
         };
         _onMicLevel = rms =>
         {
@@ -314,6 +318,7 @@ public partial class OverlayWindow : Window
         _orchestrator.HeardTranscriptUpdated += _onHeardTranscript;
         _orchestrator.SilentCommandInputRequested += _onSilentCommandInput;
         _screen.FrameCaptured += _onFrameCaptured;
+        _screen.ScreenStateChanged += _onScreenStateChanged;
         _audio.MicLevelChanged += _onMicLevel;
         _audio.MicrophoneRunningChanged += _onMicRunningChanged;
     }
@@ -333,6 +338,7 @@ public partial class OverlayWindow : Window
         if (_onHeardTranscript != null) _orchestrator.HeardTranscriptUpdated -= _onHeardTranscript;
         if (_onSilentCommandInput != null) _orchestrator.SilentCommandInputRequested -= _onSilentCommandInput;
         if (_onFrameCaptured != null) _screen.FrameCaptured -= _onFrameCaptured;
+        if (_onScreenStateChanged != null) _screen.ScreenStateChanged -= _onScreenStateChanged;
         if (_onMicLevel != null) _audio.MicLevelChanged -= _onMicLevel;
         if (_onMicRunningChanged != null) _audio.MicrophoneRunningChanged -= _onMicRunningChanged;
     }
@@ -520,27 +526,55 @@ public partial class OverlayWindow : Window
         }
     }
 
-    private void UpdateLiveTelemetryPill(string? wsStatus = null, string? activeApp = null)
+    private void HandleLiveActiveWindowContext(string? windowTitle, string? processName)
     {
-        if (wsStatus != null)
-            _lastWsLabel = _orchestrator.VoiceStatusLabel;
-        else
-            _lastWsLabel = _orchestrator.VoiceStatusLabel;
+        if (string.Equals(processName, "CBDesktopAgent", StringComparison.OrdinalIgnoreCase))
+            return;
+        var (displayLabel, fullTooltip) = FormatActiveContextLabel(windowTitle, processName);
+        if (string.IsNullOrEmpty(displayLabel)) return;
+        string key = $"{displayLabel}\n{fullTooltip}";
+        if (string.Equals(_lastDispatchedContextKey, key, StringComparison.Ordinal)) return;
+        _lastDispatchedContextKey = key;
+        SafeUi(() => UpdateLiveTelemetryPill(null, displayLabel, fullTooltip));
+    }
+
+    internal static (string DisplayLabel, string FullTooltip) FormatActiveContextLabel(string? windowTitle, string? processName)
+        => ResponseTextFormatter.FormatActiveContextLabel(windowTitle, processName);
+
+    private void UpdateLiveTelemetryPill(string? wsStatus = null, string? activeApp = null, string? fullContextTooltip = null)
+    {
+        _lastWsLabel = _orchestrator.VoiceStatusLabel;
         if (!string.IsNullOrWhiteSpace(activeApp))
-            _lastAppLabel = activeApp.Length > 11 ? activeApp[..11] : activeApp;
+            _lastAppLabel = activeApp.Trim();
+        if (!string.IsNullOrWhiteSpace(fullContextTooltip))
+            _lastFullContextTitle = fullContextTooltip.Trim();
 
         LblLiveTelemetry.Text = string.IsNullOrEmpty(_lastAppLabel)
             ? $" • {_lastWsLabel}"
             : $" • {_lastWsLabel} • {_lastAppLabel}";
+        LblLiveTelemetry.ToolTip = string.IsNullOrEmpty(_lastFullContextTitle)
+            ? _lastWsLabel
+            : $"{_lastWsLabel} • {_lastFullContextTitle}";
     }
 
     private void UpdateBudgetMini(BudgetSnapshot snap)
     {
+        bool hasEstCancelled = snap.MonthEstimatedCancelledCostUsd > 0m;
         string fmt = snap.MonthCostUsd < 0.10m ? $"${snap.MonthCostUsd:F4}" : $"${snap.MonthCostUsd:F2}";
-        LblBudgetMini.Text = $"{fmt} / ${snap.MonthlyLimitUsd:F0}";
+        LblBudgetMini.Text = hasEstCancelled
+            ? $"~{fmt} / ${snap.MonthlyLimitUsd:F0}"
+            : $"{fmt} / ${snap.MonthlyLimitUsd:F0}";
         LblBudgetMini.Foreground = snap.IsOverLimit
             ? Brushes.OrangeRed
             : snap.IsNearLimit ? Brushes.Goldenrod : new SolidColorBrush(Color.FromRgb(226, 232, 240));
+
+        string lang = _loc.CurrentLanguageCode;
+        var tip = new StringBuilder();
+        tip.AppendLine(LocalizationService.FormatForLanguage(lang, "set_budget_confirmed_fmt", snap.TodayConfirmedCostUsd, snap.MonthConfirmedCostUsd));
+        if (hasEstCancelled || snap.MonthCancelledRequests > 0)
+            tip.AppendLine(LocalizationService.FormatForLanguage(lang, "set_budget_cancelled_est_fmt", snap.TodayEstimatedCancelledCostUsd, snap.MonthEstimatedCancelledCostUsd, snap.MonthCancelledRequests));
+        tip.Append(LocalizationService.FormatForLanguage(lang, "set_budget_total_est_fmt", snap.TodayCostUsd, snap.MonthCostUsd, snap.DailyLimitUsd, snap.MonthlyLimitUsd));
+        LblBudgetMini.ToolTip = tip.ToString();
     }
 
     private void OnTypewriterTick(object? sender, EventArgs e)

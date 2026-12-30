@@ -96,6 +96,27 @@ public sealed class CostBudgetTracker : IDisposable
             CREATE INDEX IF NOT EXISTS idx_usage_task ON api_usage(task_id);
             """;
         cmd.ExecuteNonQuery();
+
+        EnsureColumnExists(conn, "api_usage", "is_estimated_cancelled", "INTEGER NOT NULL DEFAULT 0");
+        EnsureColumnExists(conn, "api_usage", "client_request_id", "TEXT");
+        using var idxCmd = conn.CreateCommand();
+        idxCmd.CommandText = "CREATE INDEX IF NOT EXISTS idx_usage_client_req ON api_usage(client_request_id);";
+        idxCmd.ExecuteNonQuery();
+    }
+
+    private static void EnsureColumnExists(SqliteConnection conn, string table, string column, string definition)
+    {
+        using var check = conn.CreateCommand();
+        check.CommandText = $"PRAGMA table_info({table});";
+        using var r = check.ExecuteReader();
+        while (r.Read())
+        {
+            if (string.Equals(r.GetString(1), column, StringComparison.OrdinalIgnoreCase))
+                return;
+        }
+        using var alter = conn.CreateCommand();
+        alter.CommandText = $"ALTER TABLE {table} ADD COLUMN {column} {definition};";
+        alter.ExecuteNonQuery();
     }
 
     public bool CanSpend(decimal estimatedNewRequestUsd, out string? reason)
@@ -158,39 +179,115 @@ public sealed class CostBudgetTracker : IDisposable
         if (record.EstimatedCostUsd <= 0)
             record.EstimatedCostUsd = OpenAiPricingCatalog.EstimateCostUsd(record);
 
+        bool wasReconciledOrDeduplicated = false;
         lock (_lock)
         {
             using var conn = OpenConnection();
-            using var cmd = conn.CreateCommand();
-            cmd.CommandText = """
-                INSERT INTO api_usage (
-                    timestamp_utc, model_id, endpoint, task_id,
-                    input_tokens, cached_input_tokens, cache_write_tokens,
-                    output_tokens, reasoning_tokens, audio_input_tokens,
-                    audio_cached_tokens, image_input_tokens, estimated_cost_usd, latency_ms)
-                VALUES (
-                    $ts, $model, $ep, $task,
-                    $inTok, $cRead, $cWrite,
-                    $outTok, $reas, $audIn,
-                    $audCached, $imgIn, $cost, $lat);
-                SELECT last_insert_rowid();
-                """;
-            cmd.Parameters.AddWithValue("$ts", record.Timestamp.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture));
-            cmd.Parameters.AddWithValue("$model", record.ModelId);
-            cmd.Parameters.AddWithValue("$ep", record.Endpoint);
-            cmd.Parameters.AddWithValue("$task", record.TaskId);
-            cmd.Parameters.AddWithValue("$inTok", record.InputTokens);
-            cmd.Parameters.AddWithValue("$cRead", record.CachedInputTokens);
-            cmd.Parameters.AddWithValue("$cWrite", record.CacheWriteTokens);
-            cmd.Parameters.AddWithValue("$outTok", record.OutputTokens);
-            cmd.Parameters.AddWithValue("$reas", record.ReasoningTokens);
-            cmd.Parameters.AddWithValue("$audIn", record.AudioInputTokens);
-            cmd.Parameters.AddWithValue("$audCached", record.AudioCachedTokens);
-            cmd.Parameters.AddWithValue("$imgIn", record.ImageInputTokens);
-            cmd.Parameters.AddWithValue("$cost", (double)record.EstimatedCostUsd);
-            cmd.Parameters.AddWithValue("$lat", record.LatencyMs);
-            record.Id = (long)(cmd.ExecuteScalar() ?? 0L);
-            _cachedSpend = null;
+            if (!string.IsNullOrWhiteSpace(record.ClientRequestId))
+            {
+                using var checkCmd = conn.CreateCommand();
+                checkCmd.CommandText = "SELECT id, is_estimated_cancelled, estimated_cost_usd FROM api_usage WHERE client_request_id = $reqId LIMIT 1";
+                checkCmd.Parameters.AddWithValue("$reqId", record.ClientRequestId);
+                using var existing = checkCmd.ExecuteReader();
+                if (existing.Read())
+                {
+                    long existingId = existing.GetInt64(0);
+                    bool existingIsEstimated = existing.GetInt32(1) != 0;
+                    decimal existingCost = Convert.ToDecimal(existing.GetDouble(2));
+                    existing.Close();
+
+                    if (!existingIsEstimated)
+                    {
+                        // Already recorded confirmed usage for this request — NEVER double-account!
+                        record.Id = existingId;
+                        record.IsEstimatedCancelled = false;
+                        record.EstimatedCostUsd = existingCost;
+                        return record;
+                    }
+
+                    if (!record.IsEstimatedCancelled)
+                    {
+                        // Reconcile previously estimated cancelled row in-place with actual confirmed usage!
+                        using var upd = conn.CreateCommand();
+                        upd.CommandText = """
+                            UPDATE api_usage
+                            SET endpoint = $ep,
+                                input_tokens = $inTok,
+                                cached_input_tokens = $cRead,
+                                cache_write_tokens = $cWrite,
+                                output_tokens = $outTok,
+                                reasoning_tokens = $reas,
+                                audio_input_tokens = $audIn,
+                                audio_cached_tokens = $audCached,
+                                image_input_tokens = $imgIn,
+                                estimated_cost_usd = $cost,
+                                latency_ms = $lat,
+                                is_estimated_cancelled = 0
+                            WHERE id = $id;
+                            """;
+                        upd.Parameters.AddWithValue("$ep", record.Endpoint);
+                        upd.Parameters.AddWithValue("$inTok", record.InputTokens);
+                        upd.Parameters.AddWithValue("$cRead", record.CachedInputTokens);
+                        upd.Parameters.AddWithValue("$cWrite", record.CacheWriteTokens);
+                        upd.Parameters.AddWithValue("$outTok", record.OutputTokens);
+                        upd.Parameters.AddWithValue("$reas", record.ReasoningTokens);
+                        upd.Parameters.AddWithValue("$audIn", record.AudioInputTokens);
+                        upd.Parameters.AddWithValue("$audCached", record.AudioCachedTokens);
+                        upd.Parameters.AddWithValue("$imgIn", record.ImageInputTokens);
+                        upd.Parameters.AddWithValue("$cost", (double)record.EstimatedCostUsd);
+                        upd.Parameters.AddWithValue("$lat", record.LatencyMs);
+                        upd.Parameters.AddWithValue("$id", existingId);
+                        upd.ExecuteNonQuery();
+                        record.Id = existingId;
+                        _cachedSpend = null;
+                        wasReconciledOrDeduplicated = true;
+                    }
+                    else
+                    {
+                        // Duplicate estimated-cancelled call for the same client request — ignore cleanly!
+                        record.Id = existingId;
+                        return record;
+                    }
+                }
+            }
+
+            if (!wasReconciledOrDeduplicated)
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = """
+                    INSERT INTO api_usage (
+                        timestamp_utc, model_id, endpoint, task_id,
+                        input_tokens, cached_input_tokens, cache_write_tokens,
+                        output_tokens, reasoning_tokens, audio_input_tokens,
+                        audio_cached_tokens, image_input_tokens, estimated_cost_usd, latency_ms,
+                        is_estimated_cancelled, client_request_id)
+                    VALUES (
+                        $ts, $model, $ep, $task,
+                        $inTok, $cRead, $cWrite,
+                        $outTok, $reas, $audIn,
+                        $audCached, $imgIn, $cost, $lat,
+                        $estCanc, $reqId);
+                    SELECT last_insert_rowid();
+                    """;
+                cmd.Parameters.AddWithValue("$ts", record.Timestamp.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture));
+                cmd.Parameters.AddWithValue("$model", record.ModelId);
+                cmd.Parameters.AddWithValue("$ep", record.Endpoint);
+                cmd.Parameters.AddWithValue("$task", record.TaskId);
+                cmd.Parameters.AddWithValue("$inTok", record.InputTokens);
+                cmd.Parameters.AddWithValue("$cRead", record.CachedInputTokens);
+                cmd.Parameters.AddWithValue("$cWrite", record.CacheWriteTokens);
+                cmd.Parameters.AddWithValue("$outTok", record.OutputTokens);
+                cmd.Parameters.AddWithValue("$reas", record.ReasoningTokens);
+                cmd.Parameters.AddWithValue("$audIn", record.AudioInputTokens);
+                cmd.Parameters.AddWithValue("$audCached", record.AudioCachedTokens);
+                cmd.Parameters.AddWithValue("$imgIn", record.ImageInputTokens);
+                cmd.Parameters.AddWithValue("$cost", (double)record.EstimatedCostUsd);
+                cmd.Parameters.AddWithValue("$lat", record.LatencyMs);
+                cmd.Parameters.AddWithValue("$estCanc", record.IsEstimatedCancelled ? 1 : 0);
+                cmd.Parameters.AddWithValue("$reqId", (object?)record.ClientRequestId ?? DBNull.Value);
+                record.Id = (long)(cmd.ExecuteScalar() ?? 0L);
+                _cachedSpend = null;
+            }
         }
 
         // Prevent double-counting committed spend against the active in-flight reservation!
@@ -258,8 +355,11 @@ public sealed class CostBudgetTracker : IDisposable
         string dayStart = new DateTimeOffset(nowUtc.Year, nowUtc.Month, nowUtc.Day, 0, 0, 0, TimeSpan.Zero).ToString("O", CultureInfo.InvariantCulture);
         string monthStart = new DateTimeOffset(nowUtc.Year, nowUtc.Month, 1, 0, 0, 0, TimeSpan.Zero).ToString("O", CultureInfo.InvariantCulture);
 
-        decimal todayCost = 0m;
-        decimal monthCost = 0m;
+        decimal todayConfirmed = 0m;
+        decimal todayEstimatedCancelled = 0m;
+        decimal monthConfirmed = 0m;
+        decimal monthEstimatedCancelled = 0m;
+        int monthCancelledRequests = 0;
         long totalIn = 0;
         long totalCached = 0;
         var costByModel = new Dictionary<string, decimal>(StringComparer.OrdinalIgnoreCase);
@@ -270,16 +370,32 @@ public sealed class CostBudgetTracker : IDisposable
             using var conn = OpenConnection();
             using (var cmd = conn.CreateCommand())
             {
-                cmd.CommandText = "SELECT COALESCE(SUM(estimated_cost_usd), 0) FROM api_usage WHERE timestamp_utc >= $day";
+                cmd.CommandText = """
+                    SELECT
+                        COALESCE(SUM(CASE WHEN is_estimated_cancelled = 0 THEN estimated_cost_usd ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN is_estimated_cancelled != 0 THEN estimated_cost_usd ELSE 0 END), 0)
+                    FROM api_usage
+                    WHERE timestamp_utc >= $day
+                    """;
                 cmd.Parameters.AddWithValue("$day", dayStart);
-                todayCost = Convert.ToDecimal(cmd.ExecuteScalar() ?? 0.0);
+                using var r = cmd.ExecuteReader();
+                if (r.Read())
+                {
+                    todayConfirmed = Convert.ToDecimal(r.GetDouble(0));
+                    todayEstimatedCancelled = Convert.ToDecimal(r.GetDouble(1));
+                }
             }
 
             using (var cmd = conn.CreateCommand())
             {
                 cmd.CommandText = """
-                    SELECT model_id, COUNT(*), COALESCE(SUM(estimated_cost_usd), 0),
-                           COALESCE(SUM(input_tokens), 0), COALESCE(SUM(cached_input_tokens), 0)
+                    SELECT model_id,
+                           COUNT(*),
+                           COALESCE(SUM(CASE WHEN is_estimated_cancelled = 0 THEN estimated_cost_usd ELSE 0 END), 0),
+                           COALESCE(SUM(CASE WHEN is_estimated_cancelled != 0 THEN estimated_cost_usd ELSE 0 END), 0),
+                           COALESCE(SUM(CASE WHEN is_estimated_cancelled != 0 THEN 1 ELSE 0 END), 0),
+                           COALESCE(SUM(CASE WHEN is_estimated_cancelled = 0 THEN input_tokens ELSE 0 END), 0),
+                           COALESCE(SUM(CASE WHEN is_estimated_cancelled = 0 THEN cached_input_tokens ELSE 0 END), 0)
                     FROM api_usage
                     WHERE timestamp_utc >= $month
                     GROUP BY model_id
@@ -290,16 +406,21 @@ public sealed class CostBudgetTracker : IDisposable
                 {
                     var m = reader.GetString(0);
                     var cnt = reader.GetInt64(1);
-                    var c = Convert.ToDecimal(reader.GetDouble(2));
-                    totalIn += reader.GetInt64(3);
-                    totalCached += reader.GetInt64(4);
-                    monthCost += c;
-                    costByModel[m] = c;
+                    var cConf = Convert.ToDecimal(reader.GetDouble(2));
+                    var cCanc = Convert.ToDecimal(reader.GetDouble(3));
+                    monthCancelledRequests += (int)reader.GetInt64(4);
+                    totalIn += reader.GetInt64(5);
+                    totalCached += reader.GetInt64(6);
+                    monthConfirmed += cConf;
+                    monthEstimatedCancelled += cCanc;
+                    costByModel[m] = cConf + cCanc;
                     reqByModel[m] = cnt;
                 }
             }
         }
 
+        decimal todayCost = todayConfirmed + todayEstimatedCancelled;
+        decimal monthCost = monthConfirmed + monthEstimatedCancelled;
         double cacheRate = totalIn > 0 ? (double)totalCached / totalIn : 0.0;
         bool nearMonthly = _settings.MonthlyBudgetUsd > 0 && monthCost >= _settings.MonthlyBudgetUsd * (decimal)_settings.BudgetWarningRatio;
         bool nearDaily = _settings.DailyBudgetUsd > 0 && todayCost >= _settings.DailyBudgetUsd * (decimal)_settings.BudgetWarningRatio;
@@ -310,6 +431,11 @@ public sealed class CostBudgetTracker : IDisposable
         {
             TodayCostUsd = todayCost,
             MonthCostUsd = monthCost,
+            TodayConfirmedCostUsd = todayConfirmed,
+            TodayEstimatedCancelledCostUsd = todayEstimatedCancelled,
+            MonthConfirmedCostUsd = monthConfirmed,
+            MonthEstimatedCancelledCostUsd = monthEstimatedCancelled,
+            MonthCancelledRequests = monthCancelledRequests,
             DailyLimitUsd = _settings.DailyBudgetUsd,
             MonthlyLimitUsd = _settings.MonthlyBudgetUsd,
             IsNearLimit = nearMonthly || nearDaily,
@@ -327,7 +453,15 @@ public sealed class CostBudgetTracker : IDisposable
         {
             using var conn = OpenConnection();
             using var cmd = conn.CreateCommand();
-            cmd.CommandText = "SELECT * FROM api_usage ORDER BY id DESC LIMIT $lim";
+            cmd.CommandText = """
+                SELECT id, timestamp_utc, model_id, endpoint, task_id,
+                       input_tokens, cached_input_tokens, cache_write_tokens,
+                       output_tokens, reasoning_tokens, audio_input_tokens,
+                       audio_cached_tokens, image_input_tokens, estimated_cost_usd, latency_ms,
+                       is_estimated_cancelled, client_request_id
+                FROM api_usage
+                ORDER BY id DESC LIMIT $lim
+                """;
             cmd.Parameters.AddWithValue("$lim", limit);
             using var r = cmd.ExecuteReader();
             while (r.Read())
@@ -348,7 +482,9 @@ public sealed class CostBudgetTracker : IDisposable
                     AudioCachedTokens = r.GetInt64(11),
                     ImageInputTokens = r.GetInt64(12),
                     EstimatedCostUsd = Convert.ToDecimal(r.GetDouble(13)),
-                    LatencyMs = r.GetInt64(14)
+                    LatencyMs = r.GetInt64(14),
+                    IsEstimatedCancelled = !r.IsDBNull(15) && r.GetInt32(15) != 0,
+                    ClientRequestId = r.IsDBNull(16) ? null : r.GetString(16)
                 });
             }
         }
@@ -374,13 +510,63 @@ public sealed class CostBudgetTracker : IDisposable
     }
 
     /// <summary>
-    /// Returns exact, single-source-of-truth usage reconciliation for a specific task_id directly from usage_budget.db
-    /// (including consumed turns, discarded speculative pre-thinks, Decisions calls, STT calls, and retries — zero hidden spend!).
+    /// Reconciles an estimated cancelled row in-place once verified billing/usage arrives, preventing any double-accounting.
+    /// </summary>
+    public bool ReconcileEstimatedUsage(long recordId, UsageRecord actualConfirmed)
+    {
+        if (recordId <= 0 || actualConfirmed == null) return false;
+        if (actualConfirmed.EstimatedCostUsd <= 0)
+            actualConfirmed.EstimatedCostUsd = OpenAiPricingCatalog.EstimateCostUsd(actualConfirmed);
+
+        bool updated;
+        lock (_lock)
+        {
+            using var conn = OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                UPDATE api_usage
+                SET endpoint = COALESCE(NULLIF($ep, ''), REPLACE(endpoint, '#cancelled', '')),
+                    input_tokens = $inTok,
+                    cached_input_tokens = $cRead,
+                    cache_write_tokens = $cWrite,
+                    output_tokens = $outTok,
+                    reasoning_tokens = $reas,
+                    audio_input_tokens = $audIn,
+                    audio_cached_tokens = $audCached,
+                    image_input_tokens = $imgIn,
+                    estimated_cost_usd = $cost,
+                    latency_ms = CASE WHEN $lat > 0 THEN $lat ELSE latency_ms END,
+                    is_estimated_cancelled = 0
+                WHERE id = $id;
+                """;
+            cmd.Parameters.AddWithValue("$ep", actualConfirmed.Endpoint ?? string.Empty);
+            cmd.Parameters.AddWithValue("$inTok", actualConfirmed.InputTokens);
+            cmd.Parameters.AddWithValue("$cRead", actualConfirmed.CachedInputTokens);
+            cmd.Parameters.AddWithValue("$cWrite", actualConfirmed.CacheWriteTokens);
+            cmd.Parameters.AddWithValue("$outTok", actualConfirmed.OutputTokens);
+            cmd.Parameters.AddWithValue("$reas", actualConfirmed.ReasoningTokens);
+            cmd.Parameters.AddWithValue("$audIn", actualConfirmed.AudioInputTokens);
+            cmd.Parameters.AddWithValue("$audCached", actualConfirmed.AudioCachedTokens);
+            cmd.Parameters.AddWithValue("$imgIn", actualConfirmed.ImageInputTokens);
+            cmd.Parameters.AddWithValue("$cost", (double)actualConfirmed.EstimatedCostUsd);
+            cmd.Parameters.AddWithValue("$lat", actualConfirmed.LatencyMs);
+            cmd.Parameters.AddWithValue("$id", recordId);
+            updated = cmd.ExecuteNonQuery() > 0;
+            if (updated) _cachedSpend = null;
+        }
+        if (updated)
+            BudgetUpdated?.Invoke(GetBudgetSnapshot());
+        return updated;
+    }
+
+    /// <summary>
+    /// Returns exact, single-source-of-truth usage reconciliation for a specific task_id directly from usage_budget.db,
+    /// cleanly separating confirmed server-reported spend from conservative estimated cancelled-request spend (zero double-counting!).
     /// </summary>
     public TaskUsageSummary GetTaskUsageSummary(string taskId)
     {
         if (string.IsNullOrWhiteSpace(taskId))
-            return new TaskUsageSummary(0, 0, 0, 0, 0, 0, 0, 0, 0m, 0);
+            return new TaskUsageSummary(0, 0, 0, 0, 0, 0, 0, 0, 0m, 0, 0m, 0);
 
         lock (_lock)
         {
@@ -388,23 +574,25 @@ public sealed class CostBudgetTracker : IDisposable
             using var cmd = conn.CreateCommand();
             cmd.CommandText = """
                 SELECT
-                    COUNT(*),
-                    COALESCE(SUM(CASE WHEN lower(endpoint) LIKE '%responses%' THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN lower(endpoint) LIKE '%decisions%' THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN lower(endpoint) LIKE '%transcri%' OR lower(model_id) LIKE '%transcri%' THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(input_tokens), 0),
-                    COALESCE(SUM(cached_input_tokens), 0),
-                    COALESCE(SUM(output_tokens), 0),
-                    COALESCE(SUM(reasoning_tokens), 0),
-                    COALESCE(SUM(estimated_cost_usd), 0),
-                    COALESCE(SUM(latency_ms), 0)
+                    COALESCE(SUM(CASE WHEN is_estimated_cancelled = 0 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN is_estimated_cancelled = 0 AND lower(endpoint) LIKE '%responses%' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN is_estimated_cancelled = 0 AND lower(endpoint) LIKE '%decisions%' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN is_estimated_cancelled = 0 AND (lower(endpoint) LIKE '%transcri%' OR lower(model_id) LIKE '%transcri%') THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN is_estimated_cancelled = 0 THEN input_tokens ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN is_estimated_cancelled = 0 THEN cached_input_tokens ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN is_estimated_cancelled = 0 THEN output_tokens ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN is_estimated_cancelled = 0 THEN reasoning_tokens ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN is_estimated_cancelled = 0 THEN estimated_cost_usd ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN is_estimated_cancelled = 0 THEN latency_ms ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN is_estimated_cancelled != 0 THEN estimated_cost_usd ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN is_estimated_cancelled != 0 THEN 1 ELSE 0 END), 0)
                 FROM api_usage
                 WHERE task_id = $task
                 """;
             cmd.Parameters.AddWithValue("$task", taskId);
             using var r = cmd.ExecuteReader();
             if (!r.Read())
-                return new TaskUsageSummary(0, 0, 0, 0, 0, 0, 0, 0, 0m, 0);
+                return new TaskUsageSummary(0, 0, 0, 0, 0, 0, 0, 0, 0m, 0, 0m, 0);
 
             return new TaskUsageSummary(
                 TotalCalls: (int)r.GetInt64(0),
@@ -416,7 +604,9 @@ public sealed class CostBudgetTracker : IDisposable
                 OutputTokens: r.GetInt64(6),
                 ReasoningTokens: r.GetInt64(7),
                 ConfirmedCostUsd: Math.Round(Convert.ToDecimal(r.GetDouble(8)), 6),
-                SumLatencyMs: r.GetInt64(9));
+                SumLatencyMs: r.GetInt64(9),
+                EstimatedCancelledCostUsd: Math.Round(Convert.ToDecimal(r.GetDouble(10)), 6),
+                CancelledCalls: (int)r.GetInt64(11));
         }
     }
 
