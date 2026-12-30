@@ -108,11 +108,37 @@ public sealed class MemoryStore : IDisposable
                 first_action_ms INTEGER NOT NULL,
                 total_duration_ms INTEGER NOT NULL,
                 started_at TEXT NOT NULL,
-                completed_at TEXT
+                completed_at TEXT,
+                outcome TEXT,
+                telemetry_json TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_task_history_started_at ON task_history(started_at);
             """;
         cmd.ExecuteNonQuery();
+        EnsureTaskHistorySchemaColumns(conn);
+    }
+
+    private static void EnsureTaskHistorySchemaColumns(SqliteConnection conn)
+    {
+        var existing = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        using (var pragma = conn.CreateCommand())
+        {
+            pragma.CommandText = "PRAGMA table_info(task_history);";
+            using var r = pragma.ExecuteReader();
+            while (r.Read()) existing.Add(r.GetString(1));
+        }
+        if (!existing.Contains("outcome"))
+        {
+            using var alt = conn.CreateCommand();
+            alt.CommandText = "ALTER TABLE task_history ADD COLUMN outcome TEXT;";
+            alt.ExecuteNonQuery();
+        }
+        if (!existing.Contains("telemetry_json"))
+        {
+            using var alt = conn.CreateCommand();
+            alt.CommandText = "ALTER TABLE task_history ADD COLUMN telemetry_json TEXT;";
+            alt.ExecuteNonQuery();
+        }
     }
 
     private void EnsureResilientMirrors()
@@ -575,8 +601,37 @@ public sealed class MemoryStore : IDisposable
         }
     }
 
+    private sealed record PersistedTaskTelemetry(
+        int DecisionsCallCount,
+        int SttCallCount,
+        long InputTokens,
+        long CachedInputTokens,
+        long OutputTokens,
+        long ReasoningTokens,
+        double CacheHitRate,
+        long AiReasoningMs,
+        long LocalExecutionMs,
+        long RealParallelOverlapMs,
+        int PreThinkScheduled,
+        int PreThinkConsumed,
+        int PreThinkDiscarded,
+        int PreThinkCancelled,
+        decimal PreThinkWastedCostUsd,
+        int DynamicReplanCount,
+        int Step1DynamicReplanCount,
+        int UnverifiedCancelledRequests,
+        Dictionary<string, int>? PromptTokenBreakdown);
+
     public void SaveTaskHistory(TaskHistoryEntry entry)
     {
+        var telemetry = new PersistedTaskTelemetry(
+            entry.DecisionsCallCount, entry.SttCallCount,
+            entry.InputTokens, entry.CachedInputTokens, entry.OutputTokens, entry.ReasoningTokens, entry.CacheHitRate,
+            entry.AiReasoningMs, entry.LocalExecutionMs, entry.RealParallelOverlapMs,
+            entry.PreThinkScheduled, entry.PreThinkConsumed, entry.PreThinkDiscarded, entry.PreThinkCancelled, entry.PreThinkWastedCostUsd,
+            entry.DynamicReplanCount, entry.Step1DynamicReplanCount, entry.UnverifiedCancelledRequests,
+            entry.PromptTokenBreakdown.Count > 0 ? entry.PromptTokenBreakdown : null);
+
         lock (_lock)
         {
             using var conn = OpenConnection();
@@ -585,11 +640,13 @@ public sealed class MemoryStore : IDisposable
                 INSERT OR REPLACE INTO task_history (
                     task_id, user_command, origin, routing_path, model_used, routing_rationale,
                     succeeded, status_summary, steps_json, model_call_count, estimated_cost_usd,
-                    first_response_ms, first_action_ms, total_duration_ms, started_at, completed_at)
+                    first_response_ms, first_action_ms, total_duration_ms, started_at, completed_at,
+                    outcome, telemetry_json)
                 VALUES (
                     $id, $cmd, $orig, $path, $model, $rat,
                     $ok, $sum, $steps, $calls, $cost,
-                    $fr, $fa, $tot, $start, $end);
+                    $fr, $fa, $tot, $start, $end,
+                    $outcome, $tel);
                 """;
             cmd.Parameters.AddWithValue("$id", entry.TaskId);
             cmd.Parameters.AddWithValue("$cmd", DpapiSecretStore.RedactSecrets(entry.UserCommand));
@@ -607,6 +664,8 @@ public sealed class MemoryStore : IDisposable
             cmd.Parameters.AddWithValue("$tot", entry.TotalDurationMs);
             cmd.Parameters.AddWithValue("$start", entry.StartedAt.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture));
             cmd.Parameters.AddWithValue("$end", (object?)entry.CompletedAt?.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture) ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$outcome", entry.Outcome.ToString());
+            cmd.Parameters.AddWithValue("$tel", JsonSerializer.Serialize(telemetry));
             cmd.ExecuteNonQuery();
             if (++_taskSavesSincePrune >= 20)
             {
@@ -672,11 +731,28 @@ public sealed class MemoryStore : IDisposable
         {
             using var conn = OpenConnection();
             using var cmd = conn.CreateCommand();
-            cmd.CommandText = "SELECT * FROM task_history ORDER BY julianday(started_at) DESC, started_at DESC LIMIT $lim";
+            cmd.CommandText = """
+                SELECT task_id, user_command, origin, routing_path, model_used, routing_rationale,
+                       succeeded, status_summary, steps_json, model_call_count, estimated_cost_usd,
+                       first_response_ms, first_action_ms, total_duration_ms, started_at, completed_at,
+                       outcome, telemetry_json
+                FROM task_history
+                ORDER BY julianday(started_at) DESC, started_at DESC
+                LIMIT $lim
+                """;
             cmd.Parameters.AddWithValue("$lim", limit);
             using var r = cmd.ExecuteReader();
             while (r.Read())
             {
+                bool ok = r.GetInt32(6) == 1;
+                var outcome = !r.IsDBNull(16) && Enum.TryParse<TaskOutcome>(r.GetString(16), out var parsedOutcome)
+                    ? parsedOutcome
+                    : (ok ? TaskOutcome.Completed : TaskOutcome.Failed);
+                PersistedTaskTelemetry? tel = null;
+                if (!r.IsDBNull(17))
+                {
+                    try { tel = JsonSerializer.Deserialize<PersistedTaskTelemetry>(r.GetString(17)); } catch { }
+                }
                 list.Add(new TaskHistoryEntry
                 {
                     TaskId = r.GetString(0),
@@ -685,7 +761,8 @@ public sealed class MemoryStore : IDisposable
                     RoutingPath = Enum.TryParse<RoutingPath>(r.GetString(3), out var p) ? p : RoutingPath.PathC_RoutineLuna,
                     ModelUsed = r.GetString(4),
                     RoutingRationale = r.GetString(5),
-                    Succeeded = r.GetInt32(6) == 1,
+                    Succeeded = ok,
+                    Outcome = outcome,
                     StatusSummary = r.GetString(7),
                     StepsExecuted = JsonSerializer.Deserialize<List<string>>(r.GetString(8)) ?? new(),
                     ModelCallCount = r.GetInt32(9),
@@ -694,7 +771,26 @@ public sealed class MemoryStore : IDisposable
                     FirstActionMs = r.GetInt64(12),
                     TotalDurationMs = r.GetInt64(13),
                     StartedAt = DateTimeOffset.Parse(r.GetString(14), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
-                    CompletedAt = r.IsDBNull(15) ? null : DateTimeOffset.Parse(r.GetString(15), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind)
+                    CompletedAt = r.IsDBNull(15) ? null : DateTimeOffset.Parse(r.GetString(15), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
+                    DecisionsCallCount = tel?.DecisionsCallCount ?? 0,
+                    SttCallCount = tel?.SttCallCount ?? 0,
+                    InputTokens = tel?.InputTokens ?? 0,
+                    CachedInputTokens = tel?.CachedInputTokens ?? 0,
+                    OutputTokens = tel?.OutputTokens ?? 0,
+                    ReasoningTokens = tel?.ReasoningTokens ?? 0,
+                    CacheHitRate = tel?.CacheHitRate ?? 0,
+                    AiReasoningMs = tel?.AiReasoningMs ?? 0,
+                    LocalExecutionMs = tel?.LocalExecutionMs ?? 0,
+                    RealParallelOverlapMs = tel?.RealParallelOverlapMs ?? 0,
+                    PreThinkScheduled = tel?.PreThinkScheduled ?? 0,
+                    PreThinkConsumed = tel?.PreThinkConsumed ?? 0,
+                    PreThinkDiscarded = tel?.PreThinkDiscarded ?? 0,
+                    PreThinkCancelled = tel?.PreThinkCancelled ?? 0,
+                    PreThinkWastedCostUsd = tel?.PreThinkWastedCostUsd ?? 0m,
+                    DynamicReplanCount = tel?.DynamicReplanCount ?? 0,
+                    Step1DynamicReplanCount = tel?.Step1DynamicReplanCount ?? 0,
+                    UnverifiedCancelledRequests = tel?.UnverifiedCancelledRequests ?? 0,
+                    PromptTokenBreakdown = tel?.PromptTokenBreakdown ?? new()
                 });
             }
         }
@@ -737,7 +833,17 @@ public sealed class MemoryStore : IDisposable
             WriteMirrorFile(Path.Combine(_memoryDir, "tasks.json"), JsonSerializer.Serialize(tasks, new JsonSerializerOptions { WriteIndented = true }));
             var sb = new StringBuilder("# Recent Task Summary\n\n");
             foreach (var t in tasks.Take(15))
-                sb.AppendLine($"- [{(t.Succeeded ? "OK" : "FAIL")}] {t.StartedAt:yyyy-MM-dd HH:mm} ({t.ModelUsed}): {t.UserCommand} -> {t.StatusSummary}");
+            {
+                string tag = t.Outcome switch
+                {
+                    TaskOutcome.Completed => "OK",
+                    TaskOutcome.Partial => "PARTIAL",
+                    TaskOutcome.Cancelled => "STOP",
+                    TaskOutcome.Unverified => "UNVERIFIED",
+                    _ => t.Succeeded ? "OK" : "FAIL"
+                };
+                sb.AppendLine($"- [{tag}] {t.StartedAt:yyyy-MM-dd HH:mm} ({t.ModelUsed}): {t.UserCommand} -> {t.StatusSummary}");
+            }
             WriteMirrorFile(Path.Combine(_memoryDir, "summary.md"), sb.ToString());
         }
         catch { }

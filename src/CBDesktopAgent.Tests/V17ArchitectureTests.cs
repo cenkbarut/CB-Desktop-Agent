@@ -285,11 +285,11 @@ public sealed class V17ArchitectureTests : IDisposable
             Assert.Equal(16000, chars);
         }
 
-        // Compaction intervals: 5 for real-time games/turbo, 10 for long-doc/research, 8 for normal
-        Assert.Equal(5, AgentOrchestrator.GetCompactionIntervalSteps(continuousLoop: true, turboMode: false, isLongDocOrResearch: true));
-        Assert.Equal(5, AgentOrchestrator.GetCompactionIntervalSteps(continuousLoop: false, turboMode: true, isLongDocOrResearch: true));
-        Assert.Equal(10, AgentOrchestrator.GetCompactionIntervalSteps(continuousLoop: false, turboMode: false, isLongDocOrResearch: true));
-        Assert.Equal(8, AgentOrchestrator.GetCompactionIntervalSteps(continuousLoop: false, turboMode: false, isLongDocOrResearch: false));
+        // Cache-preserving compaction intervals (v2.3.1): 16 for long-doc/research/strategy, 14 for routine/turbo/continuous
+        Assert.Equal(16, AgentOrchestrator.GetCompactionIntervalSteps(continuousLoop: true, turboMode: false, isLongDocOrResearch: true));
+        Assert.Equal(16, AgentOrchestrator.GetCompactionIntervalSteps(continuousLoop: false, turboMode: true, isLongDocOrResearch: true));
+        Assert.Equal(16, AgentOrchestrator.GetCompactionIntervalSteps(continuousLoop: false, turboMode: false, isLongDocOrResearch: true));
+        Assert.Equal(14, AgentOrchestrator.GetCompactionIntervalSteps(continuousLoop: false, turboMode: false, isLongDocOrResearch: false));
 
         // Token compaction threshold: long-doc/research stays uncompacted at 22k tokens (<24k), compacts at >=24k
         Assert.False(AgentOrchestrator.ShouldCompactResponseChain(6, 5, 10, 22_000, true, tokenLimit: 24_000));

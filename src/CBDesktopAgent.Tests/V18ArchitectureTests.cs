@@ -50,10 +50,10 @@ public sealed class V18ArchitectureTests
         Assert.True(ComputerUseEngine.ShouldRecapturePostActionBaseline(priorInputActionInBatch: true));
         Assert.False(ComputerUseEngine.ShouldRecapturePostActionBaseline(priorInputActionInBatch: false));
 
-        // Strategy/board game keeps 10-step strategic compaction even when continuousLoop=true (never wipes every 5 moves!)
-        Assert.Equal(10, AgentOrchestrator.GetCompactionIntervalSteps(continuousLoop: true, turboMode: false, isLongDocOrResearch: false, isTurnBasedStrategy: true));
-        // Real-time action game still uses fast 5-step compaction!
-        Assert.Equal(5, AgentOrchestrator.GetCompactionIntervalSteps(continuousLoop: true, turboMode: false, isLongDocOrResearch: false, isTurnBasedStrategy: false));
+        // Strategy/board game keeps 16-step strategic compaction even when continuousLoop=true (preserves KV cache!)
+        Assert.Equal(16, AgentOrchestrator.GetCompactionIntervalSteps(continuousLoop: true, turboMode: false, isLongDocOrResearch: false, isTurnBasedStrategy: true));
+        // Real-time action game uses cache-preserving 14-step compaction (token limit handles real bloat)!
+        Assert.Equal(14, AgentOrchestrator.GetCompactionIntervalSteps(continuousLoop: true, turboMode: false, isLongDocOrResearch: false, isTurnBasedStrategy: false));
 
         // Static cached doctrine contains universal strategy/blunder-check & same-turn move+wait batching rules
         Assert.Contains("TURN-BASED STRATEGY & BOARD GAME RULE", AgentOrchestrator.DesktopInstructions);

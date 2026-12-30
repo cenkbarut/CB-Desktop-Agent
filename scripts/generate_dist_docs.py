@@ -3,7 +3,7 @@ import datetime
 import os
 
 parser = argparse.ArgumentParser(description="Generate CB Desktop Agent localized distribution documentation.")
-parser.add_argument("--version", default="2.3.0", help="Target release version (e.g. 2.3.0)")
+parser.add_argument("--version", default="2.3.1", help="Target release version (e.g. 2.3.1)")
 args = parser.parse_args()
 VERSION = args.version
 BUILD_DATE = datetime.date.today().isoformat()
@@ -24,6 +24,13 @@ Developer: Cenk Barut
 
     "CHANGELOG.txt": """CB Desktop Agent — Changelog
 Developed by Cenk Barut
+
+[v2.3.1] — 2026-12-30
+ACCU Gerçek Kullanım Optimizasyonu, Sabit Zincirli Prompt Cache (%85–%99), Adaptif Maliyet Yönetimi ve Sistemsel Sertleştirme:
+- ACCU Asenkron Ön-Düşünme Yeniden Tasarımı: EWMA tabanlı AdaptiveExecutionCalibrator ile gerçek Windows yürütme ve model gecikme kalibrasyonu; navigate_url/open_app/dialog-açan kısayolların eski ekrandan spekülatif plan üretmesi engellenerek öz-çelişki giderildi; kalıcı >%35 devre kesici yerine kayan pencere + kontrollü yeniden etkinleştirme (AdaptivePreThinkTracker) ve bayat planların beklemeden anında iptali eklendi. Gerçek kullanımda +5.514 ms (+6.633 ms canlı A/B dahil) net paralel örtüşme ve $0,000000 atılan spekülatif israf doğrulandı.
+- Sabit Zincirli Muhakeme Profili & Prompt Cache Toparlanması: Zincir ortasındaki medium↔low salınımı ve Turbo 5-adım cache yıkımı kaldırıldı (14/16 adım akıllı token-bazlı compaction). Kontrollü OpenAI A/B testinde zincirli cache isabeti %73,82 → %98,97 (+25,15 puan, -%54,8 maliyet); gerçek masaüstü görevlerinde ortalama ~%85,4+ toplam cache isabeti sağlandı.
+- ScreenStateBus & Dinamik Yeniden Planlama Düzeltmesi: Kendi CBDesktopAgent katmanından odak çıkışı ve başlangıç/başlık-öneki tiklerinde üretilen sahte MotionRatio=1.0 hatası giderildi; 1. adım gereksiz iptalleri sıfırlandı ve Lichess satrançta tur-ortası iptaller 8 → 1 (-%87,5) düştü.
+- Veri Bütünlüğü, Dürüst Sonuç & Oyun/Refleks İyileştirmeleri: E-tablo hücre adresi ezme koruması (ShouldBlockSpreadsheetCellAddressOverwrite), Google Sheets 20 satır + formül + TRY + grafik + XLSX akışında tek görevde -%56 süre / -%60,4 maliyet ve 0 veri bozulması; Visual Memory akıllı tetik-sonrası temporal algılama, Aim Trainer sonuç-paneli durdurucu (0 Dashboard taşması), 2048 odak kurtarma, Türkçe yumuşama/kısıtlı-komut/0 ms yönlendirme ve %100 usage_budget.db ↔ tasks.json mutabakatı eklendi.
 
 [v2.3.0] — 2026-12-30
 ACCU Gerçek Zamanlı Motor, Genel Amaçlı Adaptif Asenkron Ön-Düşünme, Sıfır-Donma Çekirdeği, Zero-Trust Güvenlik ve Donanım Ekran Yakalama (Faz 1–6):

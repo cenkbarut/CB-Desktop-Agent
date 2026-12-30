@@ -117,7 +117,8 @@ public sealed class V230Phase4AccuEngineTests : IDisposable
     [Fact]
     public void P22_AdaptivePreThinkPolicy_ActivatesOnGeneralDesktopAndBrowserWorkflows_AndBlocksUnsafeOrOutputDependentBatches()
     {
-        // 1. Normal browser navigation workflow (NOT a game!) -> activates adaptive async pre-think!
+        // 1. State-transition browser navigation (navigate_url / open_app) -> MUST NOT speculate from OLD page!
+        //    (v2.3.1 eliminates the navigate_url vs window_title_changed self-contradiction!)
         var browserNav = AdaptivePreThinkPolicy.Evaluate(new PreThinkContext(
             TaskId: "t1", StepIndex: 2,
             PlannedActions: new[] { new DesktopAction { Type = "navigate_url", Url = "https://docs.example.com" } },
@@ -126,26 +127,30 @@ public sealed class V230Phase4AccuEngineTests : IDisposable
             ConsecutiveNoEffect: 0, ConsecutiveFailures: 0, SuccessfulStepsInTask: 1,
             RecentScreenMotionRatio: 0.05, HasActiveAppSkill: true, HasPreviousResponseId: true,
             BatchContainsRiskyOrSideEffectAction: false, SessionPreThinkStarted: 0, SessionPreThinkInvalidated: 0));
-        Assert.True(browserNav.ShouldPreThink, browserNav.Reason);
-        Assert.True(browserNav.PreservePreviousResponseId);
-        Assert.InRange(browserNav.LeadDelayMs, 160, 750);
+        Assert.False(browserNav.ShouldPreThink);
+        Assert.Equal("state_transition_batch", browserNav.Reason);
 
-        // 2. Spreadsheet / table multi-step editing workflow (NOT a game!) -> activates!
+        // 2. Non-transition multi-step spreadsheet / document editing workflow (NOT a game!) -> activates adaptive async pre-think!
         var tableEdit = AdaptivePreThinkPolicy.Evaluate(new PreThinkContext(
             TaskId: "t2", StepIndex: 3,
             PlannedActions: new[]
             {
-                new DesktopAction { Type = "type_text", Text = "Q4 Revenue Projection 2026 - North America Region" },
+                new DesktopAction { Type = "drag", X = 120, Y = 200, EndX = 480, EndY = 200 },
+                new DesktopAction { Type = "type_text", Mode = "keystrokes", Text = "Q4 Revenue Projection 2026 - North America Region Summary Report" },
                 new DesktopAction { Type = "hotkey", Keys = new() { "Tab" } },
-                new DesktopAction { Type = "type_text", Text = "1425000.00" },
-                new DesktopAction { Type = "hotkey", Keys = new() { "Enter" } }
+                new DesktopAction { Type = "type_text", Mode = "keystrokes", Text = "1425000.00 USD Verified Forecast" },
+                new DesktopAction { Type = "scroll", Direction = "down", DeltaY = -3 },
+                new DesktopAction { Type = "wait", WaitMs = 260 }
             },
             ActiveWindowTitle: "Budget2026.xlsx - Excel", ActiveProcessName: "EXCEL",
             IsContinuousLoop: false, IsRealtimeGame: false, IsTerraActive: false, IsBudgetNearLimit: false,
             ConsecutiveNoEffect: 0, ConsecutiveFailures: 0, SuccessfulStepsInTask: 2,
-            RecentScreenMotionRatio: 0.02, HasActiveAppSkill: false, HasPreviousResponseId: true,
+            RecentScreenMotionRatio: 0.02, HasActiveAppSkill: true, HasPreviousResponseId: true,
             BatchContainsRiskyOrSideEffectAction: false, SessionPreThinkStarted: 1, SessionPreThinkInvalidated: 0));
         Assert.True(tableEdit.ShouldPreThink, tableEdit.Reason);
+        Assert.True(tableEdit.PreservePreviousResponseId);
+        Assert.InRange(tableEdit.LeadDelayMs, 120, 520);
+        Assert.True(tableEdit.ExpectedOverlapMs >= 250);
 
         // 3. Output-dependent read_text_file / fetch_web_page -> MUST NOT speculate before reading!
         var readFile = AdaptivePreThinkPolicy.Evaluate(new PreThinkContext(
@@ -171,11 +176,16 @@ public sealed class V230Phase4AccuEngineTests : IDisposable
         Assert.False(payment.ShouldPreThink);
         Assert.Equal("side_effect_guard", payment.Reason);
 
-        // 5. High invalidation waste (>35%) -> self-throttles to avoid burning cancelled API calls!
+        // 5. High invalidation waste (>45% on non-transition eligible batch) -> self-throttles to avoid burning cancelled API calls!
         var throttled = AdaptivePreThinkPolicy.Evaluate(new PreThinkContext(
             TaskId: "t5", StepIndex: 4,
-            PlannedActions: new[] { new DesktopAction { Type = "navigate_url", Url = "https://example.com" } },
-            ActiveWindowTitle: "Brave", ActiveProcessName: "brave",
+            PlannedActions: new[]
+            {
+                new DesktopAction { Type = "drag", X = 100, Y = 100, EndX = 500, EndY = 100 },
+                new DesktopAction { Type = "type_text", Mode = "keystrokes", Text = "Q4 Financial Analysis Summary Table Verification" },
+                new DesktopAction { Type = "wait", WaitMs = 450 }
+            },
+            ActiveWindowTitle: "Budget2026.xlsx - Excel", ActiveProcessName: "EXCEL",
             IsContinuousLoop: false, IsRealtimeGame: false, IsTerraActive: false, IsBudgetNearLimit: false,
             ConsecutiveNoEffect: 0, ConsecutiveFailures: 0, SuccessfulStepsInTask: 3,
             RecentScreenMotionRatio: 0.0, HasActiveAppSkill: true, HasPreviousResponseId: true,
@@ -229,16 +239,17 @@ public sealed class V230Phase4AccuEngineTests : IDisposable
             var json = JsonNode.Parse(body);
             if (callNum == 1)
             {
-                // Return a real general-purpose non-game desktop/browser workflow batch ->
-                // AdaptivePreThinkPolicy overlaps Turn 2 during the 750ms physical execution!
+                // Return a real general-purpose non-game, non-transition desktop editing workflow batch ->
+                // AdaptivePreThinkPolicy overlaps Turn 2 during the ~1000ms physical execution!
                 call1ReturnedMs = sw.ElapsedMilliseconds;
                 return MakeSse(CompletedToolCallSse("resp_step1", "call_batch_1", "execute_desktop_actions", new
                 {
                     actions = new object[]
                     {
-                        new { type = "navigate_url", url = "https://example.com/report" },
-                        new { type = "type_text", text = "Q4 Revenue Summary" },
-                        new { type = "scroll", direction = "down", scroll_amount = 3 }
+                        new { type = "drag", x = 140, y = 220, end_x = 460, end_y = 220 },
+                        new { type = "type_text", mode = "keystrokes", text = "Q4 Revenue Summary Verification Block 2026" },
+                        new { type = "scroll", direction = "down", scroll_amount = 3 },
+                        new { type = "wait", wait_ms = 320 }
                     }
                 }));
             }

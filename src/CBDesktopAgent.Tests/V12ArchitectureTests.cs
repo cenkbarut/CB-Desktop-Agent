@@ -1475,10 +1475,11 @@ public sealed class V12ArchitectureTests : IDisposable
     [Fact]
     public void V130_ShortVisualCompaction_NaturalTurbo_And_TurkishCommentaryRouting()
     {
-        // Short visual compaction prevents 12-step screenshot bloat (+550ms)
-        Assert.Equal(5, AgentOrchestrator.GetCompactionIntervalSteps(continuousLoop: true, turboMode: false));
-        Assert.Equal(5, AgentOrchestrator.GetCompactionIntervalSteps(continuousLoop: false, turboMode: true));
-        Assert.Equal(8, AgentOrchestrator.GetCompactionIntervalSteps(continuousLoop: false, turboMode: false));
+        // Cache-preserving smart compaction (v2.3.1): preserves OpenAI prompt cache chains across 14 steps instead of
+        // destructive 5-step Turbo resets, relying primarily on actual token growth (24k/28k)!
+        Assert.Equal(14, AgentOrchestrator.GetCompactionIntervalSteps(continuousLoop: true, turboMode: false));
+        Assert.Equal(14, AgentOrchestrator.GetCompactionIntervalSteps(continuousLoop: false, turboMode: true));
+        Assert.Equal(14, AgentOrchestrator.GetCompactionIntervalSteps(continuousLoop: false, turboMode: false));
 
         // Natural speed phrases trigger Turbo without breaking routine tasks
         Assert.True(AgentOrchestrator.IsTurboSpeedRequested("bunu seri yap kanka"));

@@ -68,7 +68,7 @@ public sealed class AdaptiveModelRouter
     // Mid-task frustrated objection to an unwanted or repeated action ("Ya niye bir daha basıyorsun?", "İkinci defa yap demedim", "Bir kere yaptın yeterli")
     // -> MUST immediately halt the faulty action loop and acknowledge naturally instead of echoing or chatting while the unwanted task keeps running!
     private static readonly Regex MidTaskFrustrationStopRegex = new(
-        @"(?i)(?:\b(?:niye|neden)\s+(?:bir\s*daha|birdaha|tekrar|yine|hâlâ|hala|sürekli|hep|ikinci(?:\s+(?:defa|kez|test\w*))?)\s+(?:bas\w*|tıkla\w*|aç\w*|kapat\w*|kaydır\w*|sil\w*|yap\w*)\b|\b(?:niye|neden)\s+(?:basıyorsun|tıklıyorsun|açtın|kapattın|kapatıyorsun|sildin|böyle\s+yapıyorsun)\b|\b(?:ikinci\s+(?:defa|kez|testi?)\s+(?:yap\s+demedim|istemedim)|bir\s+kere\s+yaptın\s+yeterli|yap\s+demedim\s+sana)\b|\b(?:yanlış\s+(?:bastın|tıkladın|açtın|kapattın|yere\s+bastın|yaptın)|saçmalıyorsun|kafayı\s+yedin|sapıtıyorsun|ne\s+saçmalıyorsun)\b|\b(?:why\s+are\s+you\s+(?:clicking|pressing|closing|opening|doing)\s+(?:again|that|a\s+second)|don'?t\s+do\s+(?:it|that)\s+(?:again|a\s+second)|once\s+(?:was|is)\s+enough|stop\s+(?:clicking|pressing)|wrong\s+(?:button|window|tab)|warum\s+klickst|falscher\s+knopf|pourquoi\s+tu\s+cliques|mauvais\s+bouton|por\s+qu[eé]\s+haces\s+clic|bot[oó]n\s+equivocado|perch[eé]\s+clicchi|por\s+que\s+voc[eê]\s+clica|почему\s+ты\s+нажимаешь|не\s+туда|ինչու\s+ես\s+սեղմում)\b|لماذا\s+تنقر|为什么点|点错了|なんで押す|間違えた)",
+        @"(?i)(?:\b(?:niye|neden)\s+(?:bir\s*daha|birdaha|tekrar|yine|hâlâ|hala|sürekli|hep|ikinci(?:\s+(?:defa|kez|test\w*))?)\s+(?:bas\w*|tıkla\w*|aç\w*|kapat\w*|kaydır\w*|sil\w*|yap\w*)\b|\b(?:niye|neden)\s+(?:basıyorsun|tıklıyorsun|açtın|kapattın|kapatıyorsun|sildin|böyle\s+yapıyorsun)\b|\b(?:ikinci\s+(?:defa|kez|testi?)\s+(?:yap\s+demedim|istemedim)|bir\s+kere\s+yaptın\s+yeterli|(?:yap|aç|bas|tıkla|yeniden\s+aç|tekrar\s+aç|baştan\s+aç)\s+demedim(?:\s+(?:kanka|abi|sana))*)\b|\b(?:yanlış\s+(?:bastın|tıkladın|açtın|kapattın|yere\s+bastın|yaptın)|saçmalıyorsun|kafayı\s+yedin|sapıtıyorsun|ne\s+saçmalıyorsun)\b|\b(?:why\s+are\s+you\s+(?:clicking|pressing|closing|opening|doing)\s+(?:again|that|a\s+second)|don'?t\s+(?:do|reopen|open)\s+(?:it|that)\s+(?:again|a\s+second)|i\s+didn'?t\s+(?:say|ask|tell)\s+(?:you\s+)?to\s+(?:reopen|restart|open\s+again)|once\s+(?:was|is)\s+enough|stop\s+(?:clicking|pressing)|wrong\s+(?:button|window|tab)|warum\s+klickst|falscher\s+knopf|pourquoi\s+tu\s+cliques|mauvais\s+bouton|por\s+qu[eé]\s+haces\s+clic|bot[oó]n\s+equivocado|perch[eé]\s+clicchi|por\s+que\s+voc[eê]\s+clica|почему\s+ты\s+нажимаешь|не\s+туда|ինչու\s+ես\s+սեղմում)\b|لماذا\s+تنقر|为什么点|点错了|なんで押す|間違えた)",
         RegexOptions.Compiled);
 
     internal static bool IsMidTaskPassiveWaitNudge(string? text)
@@ -95,7 +95,7 @@ public sealed class AdaptiveModelRouter
         RegexOptions.Compiled);
 
     private static readonly Regex ConversationalCommentaryRegex = new(
-        @"(?i)(?:\b(?:helal\s+olsun|aferin|eline\s+sağlık|bravo|harikasın|süpersin|güzel\s+geçti|iyi\s+geçti|anladığım\s+kadarıyla|sıkıntı\s+yaşıyorsun|açacağım|göstereceğim|deneyeceğim|bakacağım|alacağım|geçemedik|yapamadık|yapamadım|kaldın\s+sen|ama\s+neyse|görev\s+başarısız|başarısız|hatalı|yanlış\s+(?:yaptın|anladın|kapattın|açtın|tıkladın|seçtin|bastın)|sapıtıyorsun|kafayı\s+yedin|saçmalıyorsun|niye\s+böyle|niye\s+bir\s*daha\s+bas\w*|niye\s+kapatıyorsun|niye\s+algılamıyorsun|neyi\s+gecikmeli\s+yapıyorsun|ne\s+alaka|neyi\s+yanlış\s+anlıyorsun|task\s+failed|you\s+didn'?t|that\s+was\s+wrong|why\s+are\s+you\s+clicking)\b)",
+        @"(?i)(?:\b(?:helal\s+olsun|aferin|eline\s+sağlık|bravo|harikasın|süpersin|güzel\s+geçti|iyi\s+geçti|anladığım\s+kadarıyla|sıkıntı\s+yaşıyorsun|açacağım|göstereceğim|deneyeceğim|bakacağım|alacağım|geçemedik|yapamadık|yapamadım|yapamadın|boş\s*ver|boşver|bırak\s+gitsin|neyse\s+bırak|vazgeçtim|kaldın\s+sen|ama\s+neyse|görev\s+başarısız|başarısız|hatalı|yanlış\s+(?:yaptın|anladın|kapattın|açtın|tıkladın|seçtin|bastın)|sapıtıyorsun|kafayı\s+yedin|saçmalıyorsun|niye\s+böyle|niye\s+bir\s*daha\s+bas\w*|niye\s+kapatıyorsun|niye\s+algılamıyorsun|neyi\s+gecikmeli\s+yapıyorsun|ne\s+alaka|neyi\s+yanlış\s+anlıyorsun|never\s*mind|forget\s+it|leave\s+it|drop\s+it|task\s+failed|you\s+didn'?t|that\s+was\s+wrong|why\s+are\s+you\s+clicking)\b)",
         RegexOptions.Compiled);
 
     // Strip negated Turkish/English report verbs ("kapatmadı", "açmadı", "yapmadı", "didn't close")
@@ -123,8 +123,8 @@ public sealed class AdaptiveModelRouter
         if (!ConversationalCommentaryRegex.IsMatch(trimmed)) return false;
         // Strip negated past/progressive verbs first ("kapatmadı" is NOT an imperative "kapat"!)
         var stripped = StripNegatedTurkishReportVerbs(trimmed);
-        // If user ALSO gave an explicit imperative command to the agent ("başka test açacağım, hadi başla"), let desktop routing win!
-        if (Regex.IsMatch(stripped, @"(?i)\b(başla\w*|tıklar\s*mısın|yapar\s*mısın|açar\s*mısın|kapat(?:ır\s*mısın|\s+şimdi|\s+tekrar|$)|yazar\s*mısın|kaydır\w*|durdur\w*|devam\s+et|tekrar\s+(?:yap|dene|kapat|aç)|dene\s*$|start|click|open)\b"))
+        // If user ALSO gave an explicit imperative command to the agent ("başka test açacağım, hadi başla", "boşver onu, hesap makinesini aç"), let desktop routing win!
+        if (Regex.IsMatch(stripped, @"(?i)\b(başla\w*|tıklar\s*mısın|yapar\s*mısın|açar\s*mısın|aç\s*$|aç\s+bakalım|kapat(?:ır\s*mısın|\s+şimdi|\s+tekrar|$)|yazar\s*mısın|kaydır\w*|durdur\w*|devam\s+et|tekrar\s+(?:yap|dene|kapat|aç)|dene\s*$|start|click|open)\b"))
             return false;
         return true;
     }
@@ -271,7 +271,7 @@ public sealed class AdaptiveModelRouter
 
     // Instant <1ms / $0 live coaching & tactical steering bypass (never waits 250-750ms on Decisions API!)
     private static readonly Regex InstantMidTaskSteerRegex = new(
-        @"\b(daha\s+hızlı|hızlan\w*|yavaşla\w*|sağa|sola|yukarı|aşağı|çapraz|saldır\w*|savun\w*|defans\w*|kaç(?!\s*(?:[?!.]*$|oldu\b))|kaçın\b|uzaklaş\w*|yaklaş\w*|perk\w*|silah\w*|yükselt\w*|geliştir\w*|yayıl\w*|ordu\w*|asker\w*|botlar\w*|stratejik|agresif|sakin\s+oyna|movement|hareket\w*|sen\s+siyahsın|sen\s+beyazsın|siyah\s+sensin|beyaz\s+sensin|sağdaki|soldaki|üstteki|alttaki|ortadaki|faster|slower|go\s+left|go\s+right|attack|defend|dodge|upgrade|expand)\b",
+        @"\b(daha\s+hızlı|hızlıca|hızlı\s+(?:oyna\w*|yap\w*|ol\w*|geç\w*|ilerle\w*)|hızlan\w*|çok\s+yavaş|yavaş\s+oyn\w*|oynasana|niye\s+oynam\w*|niye\s+oynayam\w*|yavaşla\w*|sağa|sola|yukarı|aşağı|çapraz|saldır\w*|savun\w*|defans\w*|kaç(?!\s*(?:[?!.]*$|oldu\b))|kaçın\b|uzaklaş\w*|yaklaş\w*|perk\w*|silah\w*|yükselt\w*|geliştir\w*|yayıl\w*|ordu\w*|asker\w*|botlar\w*|stratejik|agresif|sakin\s+oyna|movement|hareket\w*|sen\s+siyahsın|sen\s+beyazsın|siyah\s+sensin|beyaz\s+sensin|sağdaki|soldaki|üstteki|alttaki|ortadaki|faster|play\s+faster|too\s+slow|so\s+slow|slower|go\s+left|go\s+right|attack|defend|dodge|upgrade|expand)\b",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex MidTaskAppOrTaskSwitchGuardRegex = new(

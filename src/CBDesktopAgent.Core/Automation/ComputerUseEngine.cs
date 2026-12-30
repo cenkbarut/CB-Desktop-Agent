@@ -1408,6 +1408,19 @@ public sealed class ComputerUseEngine
                 case "type":
                 {
                     var textToType = action.Text ?? string.Empty;
+                    var (_, fgTitle, fgProc) = ScreenCaptureEngine.GetActiveWindowInfo();
+                    string titleForCheck = !string.IsNullOrWhiteSpace(fgTitle) ? fgTitle : (snapshot?.ActiveWindowTitle ?? string.Empty);
+                    string procForCheck = !string.IsNullOrWhiteSpace(fgProc) ? fgProc : (snapshot?.ActiveProcessName ?? string.Empty);
+                    if (ShouldBlockSpreadsheetCellAddressOverwrite(textToType, titleForCheck, procForCheck, userTaskContext, out var integrityBlockReason))
+                    {
+                        return new ActionExecutionResult
+                        {
+                            Success = false,
+                            Blocked = true,
+                            LayerUsed = ActionExecutionLayer.UiAutomation,
+                            Message = integrityBlockReason
+                        };
+                    }
                     bool forceKeys = string.Equals(action.Mode, "keystrokes", StringComparison.OrdinalIgnoreCase);
                     await _input.TypeUnicodeTextAsync(textToType, ct, forceKeystrokes: forceKeys).ConfigureAwait(false);
                     int wordCount = string.IsNullOrWhiteSpace(textToType)
@@ -2161,10 +2174,14 @@ public sealed class ComputerUseEngine
                     var totalSw = Stopwatch.StartNew();
                     using var hiResTimer = new HighResolutionTimerScope(1);
                     int clicksDone = 0;
+                    int targetsCleared = 0;
                     long sumClickMs = 0;
                     int? lastLocalClickX = null;
                     int? lastLocalClickY = null;
+                    var recentClicks = new Queue<(int X, int Y, long Tick)>();
                     bool stoppedOnPageTransition = false;
+                    int marginX = roiRect.Width > 120 ? 12 : 0;
+                    int marginY = roiRect.Height > 120 ? 12 : 0;
 
                     using var firstBaseline = _screen.CaptureRoiBitmap(roiRect);
                     if (firstBaseline == null)
@@ -2264,8 +2281,19 @@ public sealed class ComputerUseEngine
                                         continue;
                                     }
 
-                                    int targetLocalX = fixedCenterMode ? roiRect.Width / 2 : decision.LocalX;
-                                    int targetLocalY = fixedCenterMode ? roiRect.Height / 2 : decision.LocalY;
+                                    int targetLocalX = fixedCenterMode ? roiRect.Width / 2 : Math.Clamp(decision.LocalX, marginX, Math.Max(marginX, roiRect.Width - 1 - marginX));
+                                    int targetLocalY = fixedCenterMode ? roiRect.Height / 2 : Math.Clamp(decision.LocalY, marginY, Math.Max(marginY, roiRect.Height - 1 - marginY));
+
+                                    // Refractory duplicate-click guard: never re-click the exact same spot within 140ms before DOM/canvas settles!
+                                    long nowTick = totalSw.ElapsedMilliseconds;
+                                    while (recentClicks.Count > 0 && nowTick - recentClicks.Peek().Tick > 160)
+                                        recentClicks.Dequeue();
+                                    if (!fixedCenterMode && recentClicks.Any(rc => double.Hypot(rc.X - targetLocalX, rc.Y - targetLocalY) < 28.0 && (nowTick - rc.Tick) < 140))
+                                    {
+                                        await Task.Delay(18, ct).ConfigureAwait(false);
+                                        continue;
+                                    }
+
                                     int screenClickX = roiRect.Left + targetLocalX;
                                     int screenClickY = roiRect.Top + targetLocalY;
 
@@ -2287,13 +2315,18 @@ public sealed class ComputerUseEngine
                                     sumClickMs += clickWaitSw.ElapsedMilliseconds;
                                     lastLocalClickX = targetLocalX;
                                     lastLocalClickY = targetLocalY;
+                                    recentClicks.Enqueue((targetLocalX, targetLocalY, totalSw.ElapsedMilliseconds));
                                     fixedTransitionsSeen = 0;
 
                                     if (clicksDone >= maxClicks)
+                                    {
+                                        targetsCleared++;
                                         break;
+                                    }
 
                                     if (fixedCenterMode)
                                     {
+                                        targetsCleared++;
                                         await Task.Delay(60, ct).ConfigureAwait(false);
                                         using var nextBase = _screen.CaptureRoiBitmap(roiRect);
                                         if (nextBase != null)
@@ -2306,6 +2339,13 @@ public sealed class ComputerUseEngine
                                     {
                                         // 24ms (~1.5 display frames) ensures Chromium finishes painting the next target cleanly!
                                         await Task.Delay(24, ct).ConfigureAwait(false);
+                                        // Verify whether the clicked target actually disappeared/changed (separates clicksIssued vs targetsCleared!)
+                                        using var postClickProbe = _screen.CaptureRoiBitmap(roiRect);
+                                        if (postClickProbe != null)
+                                        {
+                                            var verifyPatch = ScreenCaptureEngine.AnalyzeBitmapPixelDiff(baseline, postClickProbe, pixelDeltaThreshold: 24, sampleStep: 6);
+                                            if (verifyPatch.Changed) targetsCleared++;
+                                        }
                                     }
                                     clickWaitSw.Restart();
                                     continue;
@@ -2333,7 +2373,9 @@ public sealed class ComputerUseEngine
                     {
                         Success = true,
                         LayerUsed = ActionExecutionLayer.VisualComputerUse,
-                        Message = $"Clicked {clicksDone} visual change(s) in {totalSw.ElapsedMilliseconds}ms (avg {avgMs}ms/click){suffix}"
+                        Message = fixedCenterMode
+                            ? $"Clicked {clicksDone} visual change(s) in {totalSw.ElapsedMilliseconds}ms (avg {avgMs}ms/click){suffix}"
+                            : $"Clicked {clicksDone} visual change(s) (verified {targetsCleared} target transitions) in {totalSw.ElapsedMilliseconds}ms (avg {avgMs}ms/click){suffix}"
                     };
                 }
 
@@ -2941,15 +2983,19 @@ public sealed class ComputerUseEngine
         try
         {
             var di = new DirectoryInfo(dirPath);
-            var entries = di.EnumerateFileSystemInfos()
+            var allEntries = di.EnumerateFileSystemInfos()
                 .Where(e => !e.Name.Equals("desktop.ini", StringComparison.OrdinalIgnoreCase))
                 .OrderByDescending(e => e.LastWriteTimeUtc)
-                .Take(25)
+                .ToList();
+            const int maxShown = 15;
+            var entries = allEntries
+                .Take(maxShown)
                 .Select(e => e is FileInfo fi
                     ? $"[FILE] {fi.Name} ({fi.Length} B, {fi.LastWriteTime:yyyy-MM-dd HH:mm})"
                     : $"[DIR]  {e.Name}")
                 .ToList();
-            return (true, $"DIRECTORY '{dirPath}' ({entries.Count} shown):\n" + string.Join("\n", entries));
+            string moreNote = allEntries.Count > maxShown ? $"\n... (+{allEntries.Count - maxShown} older items omitted)" : string.Empty;
+            return (true, $"DIRECTORY '{dirPath}' ({entries.Count}/{allEntries.Count} newest shown):\n" + string.Join("\n", entries) + moreNote);
         }
         catch (Exception ex)
         {
@@ -3300,27 +3346,110 @@ public sealed class ComputerUseEngine
             excludeY: lastLocalClickY,
             outerRadiusPx: 62,
             innerRadiusPx: allowInnerFallbacks ? 38 : 0,
-            includeUnmasked: allowInnerFallbacks);
+            includeUnmasked: clicksDone >= 3 || allowInnerFallbacks);
 
         // Full-page / results-screen transition after at least 1 hit -> stop cleanly so we never click random result buttons!
-        if (clicksDone >= 1 && tiered.GlobalDiffRatio >= 0.30)
+        // Lowered threshold (0.16 after >=3 hits, 0.30 earlier) + true unmasked global horizontal banner/results-panel detection
+        // catches same-background results panels (e.g. Aim Trainer "348 ms / Save score") EVEN when the final target was near center!
+        double transitionThreshold = clicksDone >= 3 ? 0.16 : 0.30;
+        if (clicksDone >= 1 && tiered.GlobalDiffRatio >= transitionThreshold)
+            return new ReflexFrameDecision(false, 0, 0, true);
+        if (clicksDone >= 3 && tiered.GlobalDiffRatio >= 0.06 && tiered.GlobalBoxW >= 240 && tiered.GlobalBoxW > tiered.GlobalBoxH * 2.0)
             return new ReflexFrameDecision(false, 0, 0, true);
 
         if (tiered.Outer.Changed && tiered.Outer.ClusterChangedSamples >= 8 && tiered.Outer.BoxW >= 10 && tiered.Outer.BoxH >= 10)
+        {
+            if (clicksDone >= 3 && tiered.Outer.BoxW >= 240 && tiered.Outer.BoxW > tiered.Outer.BoxH * 2.1)
+                return new ReflexFrameDecision(false, 0, 0, true);
             return new ReflexFrameDecision(true, tiered.Outer.CenterX, tiered.Outer.CenterY, false);
+        }
 
         // Fallback if a new target spawned overlapping/adjacent to the previous click circle (after 85ms wait) — ZERO extra LockBits scans!
         if (allowInnerFallbacks)
         {
             if (tiered.Inner.Changed && tiered.Inner.ClusterChangedSamples >= 10 && tiered.Inner.BoxW >= 10 && tiered.Inner.BoxH >= 10)
+            {
+                if (clicksDone >= 3 && tiered.Inner.BoxW >= 240 && tiered.Inner.BoxW > tiered.Inner.BoxH * 2.1)
+                    return new ReflexFrameDecision(false, 0, 0, true);
                 return new ReflexFrameDecision(true, tiered.Inner.CenterX, tiered.Inner.CenterY, false);
+            }
 
             if (tiered.All.Changed && tiered.All.ClusterChangedSamples >= 10 && tiered.All.BoxW >= 12 && tiered.All.BoxH >= 12 &&
                 double.Hypot(tiered.All.CenterX - lastLocalClickX!.Value, tiered.All.CenterY - (lastLocalClickY ?? 0)) >= 24)
+            {
+                if (clicksDone >= 3 && tiered.All.BoxW >= 240 && tiered.All.BoxW > tiered.All.BoxH * 2.1)
+                    return new ReflexFrameDecision(false, 0, 0, true);
                 return new ReflexFrameDecision(true, tiered.All.CenterX, tiered.All.CenterY, false);
+            }
         }
 
         return new ReflexFrameDecision(false, 0, 0, false);
+    }
+
+    private static readonly System.Text.RegularExpressions.Regex PureSpreadsheetRangeTokenRegex = new(
+        @"^[A-Za-z]{1,3}\d{1,5}(?::[A-Za-z]{1,3}\d{1,5})?$",
+        System.Text.RegularExpressions.RegexOptions.Compiled | System.Text.RegularExpressions.RegexOptions.CultureInvariant,
+        TimeSpan.FromMilliseconds(100));
+
+    /// <summary>
+    /// General-purpose pre-write data integrity safeguard: prevents typing a pure spreadsheet cell/range address
+    /// (such as "G1:H1" or "A1:E21") directly into a data grid cell when the Name Box is NOT focused (eliminating
+    /// silent cell-content overwrites like A4="G1:H1" across Google Sheets, Excel, LibreOffice Calc, etc.).
+    /// </summary>
+    internal static bool ShouldBlockSpreadsheetCellAddressOverwrite(
+        string? textToType,
+        string? activeWindowTitle,
+        string? activeProcessName,
+        string? userTaskContext,
+        out string blockReason,
+        bool? focusedIsAddressBoxOverride = null,
+        string? focusedControlLabelOverride = null)
+    {
+        blockReason = string.Empty;
+        var trimmed = (textToType ?? string.Empty).Trim();
+        if (trimmed.Length < 2 || trimmed.Length > 15 || !PureSpreadsheetRangeTokenRegex.IsMatch(trimmed))
+            return false;
+
+        // Pure range token with ':' (e.g. "G1:H1") or single cell address during spreadsheet work
+        bool isRangeWithColon = trimmed.Contains(':');
+        if (!isRangeWithColon)
+            return false;
+
+        bool isSpreadsheetWorkspace =
+            (!string.IsNullOrWhiteSpace(activeWindowTitle) && System.Text.RegularExpressions.Regex.IsMatch(
+                activeWindowTitle, @"(?i)\b(google\s+sheets|e-?tablo\w*|excel|libreoffice\s+calc|\.xlsx|\.csv|spreadsheet)\b",
+                System.Text.RegularExpressions.RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100))) ||
+            (!string.IsNullOrWhiteSpace(activeProcessName) && System.Text.RegularExpressions.Regex.IsMatch(
+                activeProcessName, @"(?i)^(excel|scalc)$",
+                System.Text.RegularExpressions.RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100)));
+        if (!isSpreadsheetWorkspace)
+            return false;
+
+        if (focusedIsAddressBoxOverride.HasValue)
+        {
+            if (focusedIsAddressBoxOverride.Value) return false;
+            blockReason = $"PRE_WRITE_DATA_GUARD: Focused control ({focusedControlLabelOverride ?? "sheet grid"}) is NOT the Name Box; blocked overwriting cell data with range '{trimmed}'. Focus the Name Box via UIA or Ctrl+J/F5 first.";
+            return true;
+        }
+
+        if (UiAutomationEngine.TryGetFocusedControlMetadata(out var fName, out var fId, out var fType))
+        {
+            string combined = $"{fName} {fId} {fType}";
+            bool looksLikeNameOrAddressInput = System.Text.RegularExpressions.Regex.IsMatch(
+                combined,
+                @"(?i)(name\s*box|ad\s*kutusu|t-name-box|formula|address|range|go\s*to|git|combobox|edit)",
+                System.Text.RegularExpressions.RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100)) &&
+                !System.Text.RegularExpressions.Regex.IsMatch(
+                    fName, @"(?i)(sayfa|sheet\s*\d|grid|cell\s+[a-z]+\d)",
+                    System.Text.RegularExpressions.RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100));
+            if (looksLikeNameOrAddressInput)
+                return false;
+
+            blockReason = $"PRE_WRITE_DATA_GUARD: Focused control ('{fName}' [{fType}]) appears to be the spreadsheet grid rather than the Name Box; blocked overwriting cell data with range '{trimmed}'. Focus the Name Box via UIA/name or F5/Ctrl+G first.";
+            return true;
+        }
+
+        return false;
     }
 
     internal static IDisposable EnterOverlayClickThrough()

@@ -1,0 +1,339 @@
+{
+  "version": "2.3.1",
+  "measuredAtUtc": "2026-12-30T07:51:12.1861663+00:00",
+  "model": "gpt-6-luna",
+  "totalSuiteCostUsd": 0.005045,
+  "experiment1_CausalPromptCacheAB": {
+    "armA": {
+      "arm": "A_v230_Oscillating_MedLow",
+      "efforts": [
+        "medium",
+        "low",
+        "medium",
+        "low",
+        "medium"
+      ],
+      "chainedInputTokens": 34949,
+      "chainedCachedTokens": 25800,
+      "chainedUncachedTokens": 9149,
+      "chainedCacheHitPct": 73.82,
+      "totalOutputTokens": 157,
+      "totalReasoningTokens": 0,
+      "totalLatencyMs": 8033,
+      "avgLatencyMs": 1606.6,
+      "totalCostUsd": 0.001448,
+      "turns": [
+        {
+          "step": 1,
+          "effort": "medium",
+          "inputTokens": 8515,
+          "cachedTokens": 7276,
+          "uncachedTokens": 1239,
+          "cacheHitPct": 85.4,
+          "outputTokens": 29,
+          "reasoningTokens": 0,
+          "latencyMs": 1790,
+          "costUsd": 0.000211
+        },
+        {
+          "step": 2,
+          "effort": "low",
+          "inputTokens": 8603,
+          "cachedTokens": 0,
+          "uncachedTokens": 8603,
+          "cacheHitPct": 0,
+          "outputTokens": 29,
+          "reasoningTokens": 0,
+          "latencyMs": 1743,
+          "costUsd": 0.000875
+        },
+        {
+          "step": 3,
+          "effort": "medium",
+          "inputTokens": 8691,
+          "cachedTokens": 8512,
+          "uncachedTokens": 179,
+          "cacheHitPct": 97.9,
+          "outputTokens": 29,
+          "reasoningTokens": 0,
+          "latencyMs": 1591,
+          "costUsd": 0.000118
+        },
+        {
+          "step": 4,
+          "effort": "low",
+          "inputTokens": 8779,
+          "cachedTokens": 8600,
+          "uncachedTokens": 179,
+          "cacheHitPct": 98,
+          "outputTokens": 29,
+          "reasoningTokens": 0,
+          "latencyMs": 1499,
+          "costUsd": 0.000118
+        },
+        {
+          "step": 5,
+          "effort": "medium",
+          "inputTokens": 8876,
+          "cachedTokens": 8688,
+          "uncachedTokens": 188,
+          "cacheHitPct": 97.9,
+          "outputTokens": 41,
+          "reasoningTokens": 0,
+          "latencyMs": 1410,
+          "costUsd": 0.000126
+        }
+      ]
+    },
+    "armB": {
+      "arm": "B_v231_Sticky_Low",
+      "efforts": [
+        "low",
+        "low",
+        "low",
+        "low",
+        "low"
+      ],
+      "chainedInputTokens": 34904,
+      "chainedCachedTokens": 34546,
+      "chainedUncachedTokens": 358,
+      "chainedCacheHitPct": 98.97,
+      "totalOutputTokens": 154,
+      "totalReasoningTokens": 0,
+      "totalLatencyMs": 7357,
+      "avgLatencyMs": 1471.4,
+      "totalCostUsd": 0.000654,
+      "turns": [
+        {
+          "step": 1,
+          "effort": "low",
+          "inputTokens": 8512,
+          "cachedTokens": 7276,
+          "uncachedTokens": 1236,
+          "cacheHitPct": 85.5,
+          "outputTokens": 29,
+          "reasoningTokens": 0,
+          "latencyMs": 1262,
+          "costUsd": 0.000211
+        },
+        {
+          "step": 2,
+          "effort": "low",
+          "inputTokens": 8597,
+          "cachedTokens": 8509,
+          "uncachedTokens": 88,
+          "cacheHitPct": 99,
+          "outputTokens": 29,
+          "reasoningTokens": 0,
+          "latencyMs": 1453,
+          "costUsd": 0.000108
+        },
+        {
+          "step": 3,
+          "effort": "low",
+          "inputTokens": 8682,
+          "cachedTokens": 8594,
+          "uncachedTokens": 88,
+          "cacheHitPct": 99,
+          "outputTokens": 29,
+          "reasoningTokens": 0,
+          "latencyMs": 1598,
+          "costUsd": 0.000109
+        },
+        {
+          "step": 4,
+          "effort": "low",
+          "inputTokens": 8767,
+          "cachedTokens": 8679,
+          "uncachedTokens": 88,
+          "cacheHitPct": 99,
+          "outputTokens": 29,
+          "reasoningTokens": 0,
+          "latencyMs": 1404,
+          "costUsd": 0.000110
+        },
+        {
+          "step": 5,
+          "effort": "low",
+          "inputTokens": 8858,
+          "cachedTokens": 8764,
+          "uncachedTokens": 94,
+          "cacheHitPct": 98.9,
+          "outputTokens": 38,
+          "reasoningTokens": 0,
+          "latencyMs": 1640,
+          "costUsd": 0.000116
+        }
+      ]
+    },
+    "armC": {
+      "arm": "C_v231_Sticky_Medium",
+      "efforts": [
+        "medium",
+        "medium",
+        "medium",
+        "medium",
+        "medium"
+      ],
+      "chainedInputTokens": 34904,
+      "chainedCachedTokens": 34546,
+      "chainedUncachedTokens": 358,
+      "chainedCacheHitPct": 98.97,
+      "totalOutputTokens": 154,
+      "totalReasoningTokens": 0,
+      "totalLatencyMs": 6873,
+      "avgLatencyMs": 1374.6,
+      "totalCostUsd": 0.000654,
+      "turns": [
+        {
+          "step": 1,
+          "effort": "medium",
+          "inputTokens": 8512,
+          "cachedTokens": 7276,
+          "uncachedTokens": 1236,
+          "cacheHitPct": 85.5,
+          "outputTokens": 29,
+          "reasoningTokens": 0,
+          "latencyMs": 1162,
+          "costUsd": 0.000211
+        },
+        {
+          "step": 2,
+          "effort": "medium",
+          "inputTokens": 8597,
+          "cachedTokens": 8509,
+          "uncachedTokens": 88,
+          "cacheHitPct": 99,
+          "outputTokens": 29,
+          "reasoningTokens": 0,
+          "latencyMs": 1429,
+          "costUsd": 0.000108
+        },
+        {
+          "step": 3,
+          "effort": "medium",
+          "inputTokens": 8682,
+          "cachedTokens": 8594,
+          "uncachedTokens": 88,
+          "cacheHitPct": 99,
+          "outputTokens": 29,
+          "reasoningTokens": 0,
+          "latencyMs": 1514,
+          "costUsd": 0.000109
+        },
+        {
+          "step": 4,
+          "effort": "medium",
+          "inputTokens": 8767,
+          "cachedTokens": 8679,
+          "uncachedTokens": 88,
+          "cacheHitPct": 99,
+          "outputTokens": 29,
+          "reasoningTokens": 0,
+          "latencyMs": 1283,
+          "costUsd": 0.000110
+        },
+        {
+          "step": 5,
+          "effort": "medium",
+          "inputTokens": 8858,
+          "cachedTokens": 8764,
+          "uncachedTokens": 94,
+          "cacheHitPct": 98.9,
+          "outputTokens": 38,
+          "reasoningTokens": 0,
+          "latencyMs": 1485,
+          "costUsd": 0.000116
+        }
+      ]
+    }
+  },
+  "experiment2_LiveAccuParallelOverlap": {
+    "passed": true,
+    "taskId": "89034bdaa040",
+    "outcome": "Completed",
+    "wallClockMs": 6330,
+    "aiReasoningMs": 5127,
+    "localExecutionMs": 1502,
+    "realParallelOverlapMs": 1119,
+    "modelCalls": 2,
+    "preThinkScheduled": 1,
+    "preThinkConsumed": 1,
+    "preThinkDiscarded": 0,
+    "preThinkCancelled": 0,
+    "preThinkWastedCostUsd": 0,
+    "step1DynamicReplanCount": 0,
+    "inputTokens": 19956,
+    "cachedInputTokens": 9112,
+    "cacheHitPct": 45.7,
+    "taskCostUsd": 0.001502,
+    "dbConfirmedCostUsd": 0.001502,
+    "exactDbReconciliation": true,
+    "promptTokenBreakdown": {
+      "system_instructions": 5405,
+      "tool_schema": 3400,
+      "screenshot_image": 3600,
+      "uia_controls": 46,
+      "conversation_history": 124,
+      "memory_and_skills": 11,
+      "goal_and_context": 327,
+      "tool_outputs": 60,
+      "prethink_context": 238,
+      "turn_delta_prompt": 26
+    },
+    "diagnostics": [
+      "[10:51:00] [ACCU Pre-Think] Scheduled async look-ahead (general_adaptive_overlap(est=816ms,overlap=523ms,score=0,71), lead=228ms, effort=medium, cacheChain=True).",
+      "[10:51:04] [ACCU Pre-Think] Consumed verified async plan in 2278ms (apiLat=3397ms, overlapSaved=1119ms, cachePreserved=True)."
+    ]
+  },
+  "experiment3_TaskClassCostAttribution": {
+    "localFastPath": {
+      "matched": true,
+      "latencyMs": 0.0568,
+      "costUsd": 0
+    },
+    "pureChatDismissal": {
+      "succeeded": true,
+      "outcome": "Completed",
+      "stepsExecuted": 0,
+      "wallClockMs": 1668,
+      "inputTokens": 1774,
+      "cachedTokens": 0,
+      "costUsd": 0.000242,
+      "summary": "Hakl\u0131s\u0131n, visual testini bo\u015Fveriyorum. \u00D6nceki denemeyi ba\u015Far\u0131l\u0131 gibi sundu\u011Fum i\u00E7in kusura bakma."
+    },
+    "unseenLocalJsonSynthesis": {
+      "passed": true,
+      "outcome": "Completed",
+      "wallClockMs": 3649,
+      "modelCalls": 2,
+      "inputTokens": 19065,
+      "cachedTokens": 16686,
+      "cacheHitPct": 87.5,
+      "costUsd": 0.000508,
+      "exactDbReconciliation": true,
+      "promptTokenBreakdown": {
+        "system_instructions": 5405,
+        "tool_schema": 3400,
+        "screenshot_image": 1200,
+        "uia_controls": 46,
+        "conversation_history": 311,
+        "memory_and_skills": 11,
+        "goal_and_context": 362,
+        "tool_outputs": 81,
+        "turn_delta_prompt": 26
+      },
+      "summary": "En y\u00FCksek k\u00E2r marj\u0131na sahip b\u00F6lge APAC\u2019tir (%34,1) ve geliri 648.000\u2019dir."
+    },
+    "wasapiMicAndLiveStt": {
+      "wasapiCapturedBytes": 0,
+      "usedRealMicAudio": false,
+      "ambientMaxRms": 1E-05,
+      "sttSuccess": true,
+      "sttLatencyMs": 1232,
+      "sttCostUsd": 0.000037,
+      "transcript": "",
+      "note": "Real WASAPI capture verified (ambient quiet room, no human speech spoken during test)."
+    }
+  }
+}

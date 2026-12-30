@@ -33,6 +33,7 @@ public sealed class ResponsesTurnResult
     public List<string> ToolCallIds { get; init; } = new();
     public bool TaskCompleted { get; init; }
     public string? CompletionSummary { get; init; }
+    public string? CompletionOutcome { get; init; }
     public HashSet<string> NativeIds { get; init; } = new();
     public bool RequestEscalationToTerra { get; init; }
     public string? EscalationReason { get; init; }
@@ -332,6 +333,7 @@ public sealed class ResponsesClient
                 var memorySaves = new List<(string Topic, string Content, string Keywords)>();
                 bool taskCompleted = false;
                 string? summary = null;
+                string? completionOutcome = null;
                 var nativeIds = new HashSet<string>();
                 var items = new Dictionary<string, JsonNode>();
                 bool escalateToTerra = false;
@@ -504,7 +506,11 @@ public sealed class ResponsesClient
                             nativeIds.Add(id);
                         }
                         if (item["name"]?.GetValue<string>() == "mark_task_complete")
-                            summary = ParseJsonLenient(item["arguments"]?.GetValue<string>() ?? "{}")?["summary"]?.GetValue<string>();
+                        {
+                            var compArgs = ParseJsonLenient(item["arguments"]?.GetValue<string>() ?? "{}");
+                            summary = compArgs?["summary"]?.GetValue<string>();
+                            completionOutcome = compArgs?["outcome"]?.GetValue<string>();
+                        }
                         if (item["name"]?.GetValue<string>() == "request_regional_zoom")
                         {
                             var zArgs = ParseJsonLenient(item["arguments"]?.GetValue<string>() ?? "{}");
@@ -528,6 +534,7 @@ public sealed class ResponsesClient
                 {
                     taskCompleted = false;
                     summary = null;
+                    completionOutcome = null;
                     cropReq = null;
                     temporalReq = null;
                     escalateToTerra = false;
@@ -556,6 +563,7 @@ public sealed class ResponsesClient
                     ToolCallIds = toolCallIds.Distinct().ToList(),
                     TaskCompleted = taskCompleted && !string.IsNullOrWhiteSpace(summary),
                     CompletionSummary = summary,
+                    CompletionOutcome = completionOutcome,
                     NativeIds = nativeIds,
                     RequestEscalationToTerra = escalateToTerra,
                     EscalationReason = escalationReason,
@@ -1222,11 +1230,20 @@ public sealed class ResponsesClient
         {
             ["type"] = "function",
             ["name"] = "mark_task_complete",
-            ["description"] = "Call only after verifying the user's goal is achieved. CRITICAL: 'summary' IS the final message shown directly to the user! For research, news, price, analysis, or reading tasks, NEVER write a vague 1-line status like 'tarandı ve toplandı' — ALWAYS put the COMPLETE, well-structured, bullet-pointed findings (concrete headlines, verified numbers, dates, and source names you actually read) inside 'summary'!",
+            ["description"] = "Call only after verifying the user's goal is achieved (or when honestly reporting a partial/failed blocker). CRITICAL: 'summary' IS the final message shown directly to the user! Set 'outcome' honestly ('completed' ONLY if verified complete; 'partial', 'failed', or 'unverified' if anything could not be completed or verified). For research, news, price, analysis, or reading tasks, NEVER write a vague 1-line status — ALWAYS put COMPLETE, bullet-pointed verified findings inside 'summary'!",
             ["parameters"] = new JsonObject
             {
                 ["type"] = "object",
-                ["properties"] = new JsonObject { ["summary"] = new JsonObject { ["type"] = "string", ["description"] = "Complete user-facing final report/answer with all verified findings, numbers, bullets, and source names (NOT a vague meta-status!)." } },
+                ["properties"] = new JsonObject
+                {
+                    ["summary"] = new JsonObject { ["type"] = "string", ["description"] = "Complete user-facing final report/answer with all verified findings, numbers, bullets, and source names (NOT a vague meta-status!)." },
+                    ["outcome"] = new JsonObject
+                    {
+                        ["type"] = "string",
+                        ["enum"] = new JsonArray("completed", "partial", "failed", "unverified"),
+                        ["description"] = "Honest verification status: 'completed' only when fully verified; 'partial', 'failed', or 'unverified' when incomplete or blocked."
+                    }
+                },
                 ["required"] = new JsonArray("summary")
             }
         });

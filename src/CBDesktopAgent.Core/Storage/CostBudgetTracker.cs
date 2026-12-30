@@ -93,6 +93,7 @@ public sealed class CostBudgetTracker : IDisposable
             );
             CREATE INDEX IF NOT EXISTS idx_usage_ts ON api_usage(timestamp_utc);
             CREATE INDEX IF NOT EXISTS idx_usage_model ON api_usage(model_id);
+            CREATE INDEX IF NOT EXISTS idx_usage_task ON api_usage(task_id);
             """;
         cmd.ExecuteNonQuery();
     }
@@ -352,6 +353,53 @@ public sealed class CostBudgetTracker : IDisposable
             }
         }
         return list;
+    }
+
+    /// <summary>
+    /// Returns exact, single-source-of-truth usage reconciliation for a specific task_id directly from usage_budget.db
+    /// (including consumed turns, discarded speculative pre-thinks, Decisions calls, STT calls, and retries — zero hidden spend!).
+    /// </summary>
+    public TaskUsageSummary GetTaskUsageSummary(string taskId)
+    {
+        if (string.IsNullOrWhiteSpace(taskId))
+            return new TaskUsageSummary(0, 0, 0, 0, 0, 0, 0, 0, 0m, 0);
+
+        lock (_lock)
+        {
+            using var conn = OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                SELECT
+                    COUNT(*),
+                    COALESCE(SUM(CASE WHEN lower(endpoint) LIKE '%responses%' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN lower(endpoint) LIKE '%decisions%' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN lower(endpoint) LIKE '%transcri%' OR lower(model_id) LIKE '%transcri%' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(input_tokens), 0),
+                    COALESCE(SUM(cached_input_tokens), 0),
+                    COALESCE(SUM(output_tokens), 0),
+                    COALESCE(SUM(reasoning_tokens), 0),
+                    COALESCE(SUM(estimated_cost_usd), 0),
+                    COALESCE(SUM(latency_ms), 0)
+                FROM api_usage
+                WHERE task_id = $task
+                """;
+            cmd.Parameters.AddWithValue("$task", taskId);
+            using var r = cmd.ExecuteReader();
+            if (!r.Read())
+                return new TaskUsageSummary(0, 0, 0, 0, 0, 0, 0, 0, 0m, 0);
+
+            return new TaskUsageSummary(
+                TotalCalls: (int)r.GetInt64(0),
+                ResponsesCalls: (int)r.GetInt64(1),
+                DecisionsCalls: (int)r.GetInt64(2),
+                SttCalls: (int)r.GetInt64(3),
+                InputTokens: r.GetInt64(4),
+                CachedInputTokens: r.GetInt64(5),
+                OutputTokens: r.GetInt64(6),
+                ReasoningTokens: r.GetInt64(7),
+                ConfirmedCostUsd: Math.Round(Convert.ToDecimal(r.GetDouble(8)), 6),
+                SumLatencyMs: r.GetInt64(9));
+        }
     }
 
     private SqliteConnection OpenConnection()

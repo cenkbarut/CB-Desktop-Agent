@@ -558,7 +558,7 @@ public sealed class ActionSafetyPolicy
         bool interactiveMultiStepWorkspaceTask = isEditorOrWebWorkspace && !sensitiveField && !isFileManagerWindow && !explicitNoDelete &&
             Asked(@"\b(tüm\s+(?:test\w*|görev\w*|alıştırma\w*|adım\w*)|all\s+(?:tests?|tasks?|exercises?)|düzenle\w*|edit\w*|tamamla\w*|form\w*|uygula\w*|test\s*et)\b");
         if (action.Type == "copy_latest_download" &&
-            !Asked(@"\b(kaydet\w*|dışa|aktar\w*|taşı\w*|kopyala\w*|masaüstü\w*|desktop|belge\w*|documents|klasör\w*|export\w*|save\w*|copy|move|download\w*|indir\w*|pdf|excel|xlsx)\b"))
+            !Asked(@"\b(kayde[td]\w*|dışa|aktar\w*|taşı\w*|kopyala\w*|masaüstü\w*|masüastü\w*|desktop|belge\w*|documents|klasör\w*|export\w*|save\w*|copy|move|download\w*|indir\w*|pdf|excel|xlsx)\b"))
             return Deny("unrequested file copy");
         if (((action.Type == "delete_selection" && (!isEditorOrWebWorkspace || sensitiveField || explicitNoDelete)) ||
              (isPlainKeyboardDelete && (!isEditorOrWebWorkspace || explicitNoDelete)) ||

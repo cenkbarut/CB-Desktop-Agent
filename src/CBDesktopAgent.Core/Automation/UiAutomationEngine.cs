@@ -794,6 +794,36 @@ public sealed class UiAutomationEngine
         catch { return false; }
     }
 
+    public static bool TryGetFocusedControlMetadata(out string name, out string automationId, out string controlType)
+    {
+        name = string.Empty;
+        automationId = string.Empty;
+        controlType = string.Empty;
+        try
+        {
+            var fg = GetForegroundWindow();
+            if (fg == IntPtr.Zero || IsHungAppWindow(fg) || IsUiaCoolingDown(fg)) return false;
+            if (TryRunBoundedUia(fg, DefaultControlAtTimeoutMs, () =>
+            {
+                var el = AutomationElement.FocusedElement;
+                if (el == null || el.Current.ProcessId == Environment.ProcessId)
+                    return ((string?)null, (string?)null, (string?)null);
+                string n = el.Current.Name ?? string.Empty;
+                string aid = el.Current.AutomationId ?? string.Empty;
+                string ct = el.Current.ControlType?.ProgrammaticName?.Replace("ControlType.", "", StringComparison.Ordinal) ?? string.Empty;
+                return ((string?)n, (string?)aid, (string?)ct);
+            }, out var meta) && meta.Item1 != null)
+            {
+                name = meta.Item1 ?? string.Empty;
+                automationId = meta.Item2 ?? string.Empty;
+                controlType = meta.Item3 ?? string.Empty;
+                return true;
+            }
+            return false;
+        }
+        catch { return false; }
+    }
+
     public (bool Success, string Message) CloseWindow(string? titleContains)
     {
         var hwnd = GetForegroundWindow();

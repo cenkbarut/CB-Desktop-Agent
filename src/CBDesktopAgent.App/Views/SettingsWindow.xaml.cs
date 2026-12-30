@@ -83,7 +83,7 @@ public partial class SettingsWindow : Window
     private static string GetAppVersionString()
     {
         var v = typeof(SettingsWindow).Assembly.GetName().Version;
-        return v != null ? $"{v.Major}.{v.Minor}.{Math.Max(0, v.Build)}" : "2.3.0";
+        return v != null ? $"{v.Major}.{v.Minor}.{Math.Max(0, v.Build)}" : "2.3.1";
     }
 
     private void ApplySettingsLocalization()

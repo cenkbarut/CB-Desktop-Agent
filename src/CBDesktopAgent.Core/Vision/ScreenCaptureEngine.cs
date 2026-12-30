@@ -91,13 +91,28 @@ public sealed class ScreenCaptureEngine : IDisposable
     public PerceptionDemandLevel CurrentPerceptionDemand
         => (PerceptionDemandLevel)Volatile.Read(ref _perceptionDemand);
 
-    internal static int ComputeProbeIntervalMs(AgentVisualState mode, PerceptionDemandLevel demand)
+    private long _lastProbeDurationMs;
+
+    internal static int ComputeProbeIntervalMs(AgentVisualState mode, PerceptionDemandLevel demand, long lastProbeDurationMs = 0, long managedMemoryBytes = 0)
     {
+        int baseMs;
         if (demand == PerceptionDemandLevel.HighFrequency)
-            return 38; // ~26 Hz (within 20-30 Hz target, 0 JPEG)
-        if (demand == PerceptionDemandLevel.Active || mode is AgentVisualState.Acting or AgentVisualState.Thinking)
-            return 85; // ~12 Hz (within 10-15 Hz target, 0 JPEG)
-        return 500;    // 2 Hz idle
+            baseMs = 38; // ~26 Hz (within 20-30 Hz target, 0 JPEG)
+        else if (demand == PerceptionDemandLevel.Active || mode is AgentVisualState.Acting or AgentVisualState.Thinking)
+            baseMs = 85; // ~12 Hz (within 10-15 Hz target, 0 JPEG)
+        else
+            baseMs = 500; // 2 Hz idle
+
+        // Adaptive CPU/memory load shedding: gracefully back off background probe cadence if capture slows down
+        // or managed heap rises under heavy system load, keeping idle ultra-cool!
+        if (baseMs < 500)
+        {
+            if (lastProbeDurationMs > 55 || managedMemoryBytes > 320L * 1024 * 1024)
+                baseMs = Math.Min(220, (int)Math.Round(baseMs * 1.8));
+            else if (lastProbeDurationMs > 38 || managedMemoryBytes > 240L * 1024 * 1024)
+                baseMs = Math.Min(160, (int)Math.Round(baseMs * 1.35));
+        }
+        return baseMs;
     }
 
     private void RecordExternalWindow(IntPtr hwnd, string title, string procName)
@@ -182,10 +197,13 @@ public sealed class ScreenCaptureEngine : IDisposable
                 var demand = CurrentPerceptionDemand;
                 if (ShouldUseLightweightWatcher(_currentMode) || demand != PerceptionDemandLevel.Idle)
                 {
-                    // ACCU ScreenStateBus: zero-JPEG 6.9KB HALFTONE probe at dynamic 10-30 Hz
+                    // ACCU ScreenStateBus: zero-JPEG 6.9KB HALFTONE probe at adaptive 10-26 Hz
                     // publishes lock-free ScreenStateSnapshot (Epoch, Hwnd, Title, MotionRatio, IsStable)!
+                    var probeSw = Stopwatch.StartNew();
                     CaptureLightweightProbe(ct);
-                    await Task.Delay(ComputeProbeIntervalMs(_currentMode, demand), ct).ConfigureAwait(false);
+                    probeSw.Stop();
+                    Volatile.Write(ref _lastProbeDurationMs, probeSw.ElapsedMilliseconds);
+                    await Task.Delay(ComputeProbeIntervalMs(_currentMode, demand, probeSw.ElapsedMilliseconds, GC.GetTotalMemory(false)), ct).ConfigureAwait(false);
                     continue;
                 }
 
@@ -229,16 +247,21 @@ public sealed class ScreenCaptureEngine : IDisposable
         if (hwnd != IntPtr.Zero && !IsSystemShellWindow(hwnd, title, procName))
             RecordExternalWindow(hwnd, title, procName);
 
-        bool windowChanged = hwnd != _watcherLastHwnd || !string.Equals(title, _watcherLastTitle, StringComparison.Ordinal);
+        bool isInitialBaseline = _watcherLastHwnd == IntPtr.Zero;
+        bool hwndChanged = hwnd != _watcherLastHwnd;
+        bool rawTitleChanged = !string.Equals(title, _watcherLastTitle, StringComparison.Ordinal);
+        bool significantTitleChanged = !isInitialBaseline && rawTitleChanged &&
+            Automation.ComputerUseEngine.IsSignificantTitleChange(_watcherLastTitle, title);
+        bool windowChanged = hwndChanged || rawTitleChanged;
         bool visualChanged = false;
-        double motionRatio = windowChanged ? 1.0 : 0.0;
+        double motionRatio = (hwndChanged && !isInitialBaseline) ? 1.0 : 0.0;
 
         byte[] prevBuf = _useBufAAsPrev ? _probeBufA : _probeBufB;
         byte[] curBuf = _useBufAAsPrev ? _probeBufB : _probeBufA;
         var bounds = ResolveCaptureBounds();
         if (bounds.Width > 0 && bounds.Height > 0 && TryCaptureAdaptiveProbeRgb(bounds, curBuf))
         {
-            if (!windowChanged && _hasLastProbe)
+            if (_hasLastProbe)
             {
                 bool highSensitivity = _currentMode is AgentVisualState.Acting or AgentVisualState.Thinking ||
                                        CurrentPerceptionDemand != PerceptionDemandLevel.Idle;
@@ -249,7 +272,7 @@ public sealed class ScreenCaptureEngine : IDisposable
             _useBufAAsPrev = !_useBufAAsPrev;
             _hasLastProbe = true;
         }
-        else if (windowChanged)
+        else if (hwndChanged)
         {
             _hasLastProbe = false;
         }
@@ -260,7 +283,7 @@ public sealed class ScreenCaptureEngine : IDisposable
             _watcherLastTitle = title;
         }
 
-        bool changed = windowChanged || visualChanged;
+        bool changed = !isInitialBaseline && (hwndChanged || significantTitleChanged || visualChanged);
         long epoch = changed ? Interlocked.Increment(ref _screenEpoch) : Interlocked.Read(ref _screenEpoch);
         _probeStableStreak = changed ? 0 : Math.Min(_probeStableStreak + 1, 100);
         bool isStable = !changed && _probeStableStreak >= 2;
@@ -909,7 +932,9 @@ public sealed class ScreenCaptureEngine : IDisposable
         DominantDiffCluster Outer,
         DominantDiffCluster Inner,
         DominantDiffCluster All,
-        double GlobalDiffRatio);
+        double GlobalDiffRatio,
+        int GlobalBoxW = 0,
+        int GlobalBoxH = 0);
 
     /// <summary>
     /// Single-pass LockBits reflex analyzer: evaluates outer-masked, inner-masked, and unmasked dominant clusters
@@ -961,6 +986,7 @@ public sealed class ScreenCaptureEngine : IDisposable
             int threshold3 = pixelDeltaThreshold * 3;
 
             int globalChanged = 0, total = 0;
+            int globalMinX = w, globalMinY = h, globalMaxX = -1, globalMaxY = -1;
             for (int y = 0; y < h; y += step)
             {
                 byte* bRow = bPtr + y * bStride;
@@ -976,6 +1002,10 @@ public sealed class ScreenCaptureEngine : IDisposable
                     if (diff < threshold3) continue;
 
                     globalChanged++;
+                    if (x < globalMinX) globalMinX = x;
+                    if (y < globalMinY) globalMinY = y;
+                    if (x > globalMaxX) globalMaxX = x;
+                    if (y > globalMaxY) globalMaxY = y;
                     int cellIdx = gRow + (x / cellSize);
                     if (allGrid != null) allGrid[cellIdx]++;
 
@@ -1005,6 +1035,8 @@ public sealed class ScreenCaptureEngine : IDisposable
                 return new TieredDiffClusters(empty, empty, empty, 0);
 
             double globalRatio = (double)globalChanged / total;
+            int globalBoxW = globalMaxX >= globalMinX ? Math.Max(1, globalMaxX - globalMinX + step) : 0;
+            int globalBoxH = globalMaxY >= globalMinY ? Math.Max(1, globalMaxY - globalMinY + step) : 0;
 
             DominantDiffCluster ExtractFromGrid(int[]? grid, int maskR2)
             {
@@ -1079,14 +1111,14 @@ public sealed class ScreenCaptureEngine : IDisposable
             var outer = ExtractFromGrid(outerGrid, outerR2);
             // Skip inner/all refinement completely when outer already succeeded!
             if (outer.Changed && outer.ClusterChangedSamples >= 8 && outer.BoxW >= 10 && outer.BoxH >= 10)
-                return new TieredDiffClusters(outer, empty, empty, globalRatio);
+                return new TieredDiffClusters(outer, empty, empty, globalRatio, globalBoxW, globalBoxH);
 
             var inner = ExtractFromGrid(innerGrid, innerR2);
             if (inner.Changed && inner.ClusterChangedSamples >= 10 && inner.BoxW >= 10 && inner.BoxH >= 10)
-                return new TieredDiffClusters(outer, inner, empty, globalRatio);
+                return new TieredDiffClusters(outer, inner, empty, globalRatio, globalBoxW, globalBoxH);
 
             var all = ExtractFromGrid(allGrid, 0);
-            return new TieredDiffClusters(outer, inner, all, globalRatio);
+            return new TieredDiffClusters(outer, inner, all, globalRatio, globalBoxW, globalBoxH);
         }
         finally
         {
@@ -1322,9 +1354,10 @@ public sealed class ScreenCaptureEngine : IDisposable
             if (triggerActionBeforeWatch != null)
             {
                 await triggerActionBeforeWatch().ConfigureAwait(false);
-                // Dynamic visual settle after Start or Level N completion: wait until grid-transition animations
-                // quiet down (2 consecutive stable frames <0.8% diff, min 180ms, max 780ms) before anchoring baseline!
-                await Task.Delay(180, ct).ConfigureAwait(false);
+                // Adaptive fast post-trigger settle (v2.3.1): wait a crisp 100ms for click feedback, then settle
+                // up to 220ms ONLY while the grid is transitioning — NEVER bake an already-lit simultaneous flash
+                // (e.g. Visual Memory white tiles flashing at ~300-450ms) into baseline!
+                await Task.Delay(100, ct).ConfigureAwait(false);
 
                 var (postHwnd, postTitle, _) = GetActiveWindowInfo();
                 if ((initialHwnd != IntPtr.Zero && postHwnd != initialHwnd) ||
@@ -1339,14 +1372,24 @@ public sealed class ScreenCaptureEngine : IDisposable
                     using var firstPost = CaptureRoiBitmap(roiScreenBounds);
                     Bitmap? prevSettle = firstPost != null ? (Bitmap)firstPost.Clone() : null;
                     int quietStreak = 0;
+                    bool flashAlreadyStarted = false;
                     try
                     {
-                        while (!ct.IsCancellationRequested && prevSettle != null && settleSw.ElapsedMilliseconds < 600)
+                        while (!ct.IsCancellationRequested && prevSettle != null && settleSw.ElapsedMilliseconds < 220)
                         {
-                            await Task.Delay(45, ct).ConfigureAwait(false);
+                            // Check if a clean multi-tile / target flash ALREADY began vs pre-trigger baseline!
+                            var vsPre = AnalyzeDominantDiffCluster(baseline, prevSettle, pixelDeltaThreshold: 22, sampleStep: 4);
+                            if (vsPre.Changed && vsPre.GlobalDiffRatio >= 0.012 && vsPre.GlobalDiffRatio <= 0.45 &&
+                                vsPre.ClusterChangedSamples >= 8 && vsPre.BoxW >= 18 && vsPre.BoxH >= 18)
+                            {
+                                flashAlreadyStarted = true;
+                                break;
+                            }
+
+                            await Task.Delay(35, ct).ConfigureAwait(false);
                             using var nextSettle = CaptureRoiBitmap(roiScreenBounds);
                             if (nextSettle == null) break;
-                            var d = AnalyzeBitmapPixelDiff(prevSettle, nextSettle, pixelDeltaThreshold: 24, sampleStep: 6);
+                            var d = AnalyzeBitmapPixelDiff(prevSettle, nextSettle, pixelDeltaThreshold: 22, sampleStep: 6);
                             if (!d.Changed || d.DiffRatio < 0.008)
                             {
                                 quietStreak++;
@@ -1365,7 +1408,8 @@ public sealed class ScreenCaptureEngine : IDisposable
                             }
                         }
 
-                        if (prevSettle != null)
+                        // Only replace baseline if the screen settled cleanly without an active flash already lit!
+                        if (!flashAlreadyStarted && prevSettle != null)
                         {
                             baseline.Dispose();
                             baseline = (Bitmap)prevSettle.Clone();
@@ -1404,9 +1448,9 @@ public sealed class ScreenCaptureEngine : IDisposable
                 sampled++;
                 if (probe != null)
                 {
-                    var diffBase = AnalyzeDominantDiffCluster(baseline, probe, pixelDeltaThreshold: 28, sampleStep: 4);
-                    bool significantVsBase = diffBase.Changed && diffBase.ClusterChangedSamples >= 8 &&
-                                             diffBase.GlobalDiffRatio >= 0.006 && diffBase.GlobalDiffRatio <= 0.65 &&
+                    var diffBase = AnalyzeDominantDiffCluster(baseline, probe, pixelDeltaThreshold: 22, sampleStep: 4);
+                    bool significantVsBase = diffBase.Changed && diffBase.ClusterChangedSamples >= 6 &&
+                                             diffBase.GlobalDiffRatio >= 0.004 && diffBase.GlobalDiffRatio <= 0.65 &&
                                              diffBase.BoxW >= 14 && diffBase.BoxH >= 14;
 
                     if (significantVsBase)
@@ -1414,18 +1458,18 @@ public sealed class ScreenCaptureEngine : IDisposable
                         lastReturnedToBaselineMs = -1;
                         if (ShouldRecordTemporalFlashEvent(inActiveFlash, diffBase.CenterX, diffBase.CenterY, lastEventLocalX, lastEventLocalY, sw.ElapsedMilliseconds, lastEventMs))
                         {
-                            // Sample 2 peak-settle frames (40ms apart) and keep whichever shows HIGHER total flash area
-                            // so CSS 3D tile flips (Visual Memory) are captured at full peak white brightness, not half-flipped!
-                            await Task.Delay(40, ct).ConfigureAwait(false);
+                            // Sample 2 crisp peak-settle frames (30ms apart) and keep whichever shows HIGHER total flash area
+                            // so brief CSS 3D tile flips (Visual Memory) are captured at peak brightness!
+                            await Task.Delay(30, ct).ConfigureAwait(false);
                             using var peakProbe1 = CaptureRoiBitmap(roiScreenBounds);
-                            await Task.Delay(45, ct).ConfigureAwait(false);
+                            await Task.Delay(32, ct).ConfigureAwait(false);
                             using var peakProbe2 = CaptureRoiBitmap(roiScreenBounds);
 
                             var pDiff1 = peakProbe1 != null
-                                ? AnalyzeDominantDiffCluster(baseline, peakProbe1, pixelDeltaThreshold: 28, sampleStep: 4)
+                                ? AnalyzeDominantDiffCluster(baseline, peakProbe1, pixelDeltaThreshold: 22, sampleStep: 4)
                                 : diffBase;
                             var pDiff2 = peakProbe2 != null
-                                ? AnalyzeDominantDiffCluster(baseline, peakProbe2, pixelDeltaThreshold: 28, sampleStep: 4)
+                                ? AnalyzeDominantDiffCluster(baseline, peakProbe2, pixelDeltaThreshold: 22, sampleStep: 4)
                                 : diffBase;
 
                             Bitmap useFrame = probe;
@@ -1463,8 +1507,8 @@ public sealed class ScreenCaptureEngine : IDisposable
                             int imgCx = MapScreenX(screenCx);
                             int imgCy = MapScreenY(screenCy);
 
-                            // Multi-target simultaneous flash extraction (e.g. Visual Memory 3-12 lit squares in one frame!)
-                            var multi = ExtractDistinctDiffClusters(baseline, useFrame, pixelDeltaThreshold: 26, sampleStep: 4, maxClusters: 12);
+                            // Multi-target simultaneous flash extraction (supports up to 16 simultaneous tiles on larger grids!)
+                            var multi = ExtractDistinctDiffClusters(baseline, useFrame, pixelDeltaThreshold: 22, sampleStep: 4, maxClusters: 16, minClusterSamples: 6);
                             IReadOnlyList<(int ImageX, int ImageY)>? allImgTargets = multi.Count >= 2
                                 ? multi.Select(c => (MapScreenX(roiScreenBounds.Left + c.CenterX), MapScreenY(roiScreenBounds.Top + c.CenterY))).ToList()
                                 : null;
@@ -1500,14 +1544,14 @@ public sealed class ScreenCaptureEngine : IDisposable
                         lastEventLocalX = -1;
                         lastEventLocalY = -1;
 
-                        // Early-exit once >=1 flash finished and ROI stays completely quiet for 850ms (saves ~300ms/level!)
+                        // Early-exit once >=1 flash finished and ROI stays completely quiet for 750ms
                         if (keyFrames.Count > 0 && lastReturnedToBaselineMs > 0 &&
-                            (sw.ElapsedMilliseconds - lastReturnedToBaselineMs) >= 850)
+                            (sw.ElapsedMilliseconds - lastReturnedToBaselineMs) >= 750)
                             break;
                     }
                 }
 
-                await Task.Delay(35, ct).ConfigureAwait(false);
+                await Task.Delay(24, ct).ConfigureAwait(false);
             }
 
             sw.Stop();

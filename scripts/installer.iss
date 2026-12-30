@@ -1,12 +1,12 @@
-; CB Desktop Agent v2.3.0 — Inno Setup 6 Installer Script
+; CB Desktop Agent v2.3.1 — Inno Setup 6 Installer Script
 ; Developed by Cenk Barut
 
 #define MyAppName "CB Desktop Agent"
 #ifndef MyAppVersion
-  #define MyAppVersion "2.3.0"
+  #define MyAppVersion "2.3.1"
 #endif
 #ifndef MyShortVersion
-  #define MyShortVersion "2.3.0"
+  #define MyShortVersion "2.3.1"
 #endif
 #define MyAppPublisher "Cenk Barut"
 #define MyAppExeName "CBDesktopAgent.exe"

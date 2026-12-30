@@ -70,3 +70,12 @@ public enum VoiceEngineMode
     TranscribeStt, // Recommended: gpt-transcribe ($0.0045/min) + direct Router/Luna/Terra
     RealtimeMini   // Optional: gpt-realtime-2.1-mini persistent WebSocket (text-only output)
 }
+
+public enum TaskOutcome
+{
+    Completed,
+    Partial,
+    Failed,
+    Cancelled,
+    Unverified
+}

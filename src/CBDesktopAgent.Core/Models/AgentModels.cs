@@ -245,6 +245,18 @@ public sealed class MemoryEntry
     public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.UtcNow;
 }
 
+public sealed record TaskUsageSummary(
+    int TotalCalls,
+    int ResponsesCalls,
+    int DecisionsCalls,
+    int SttCalls,
+    long InputTokens,
+    long CachedInputTokens,
+    long OutputTokens,
+    long ReasoningTokens,
+    decimal ConfirmedCostUsd,
+    long SumLatencyMs);
+
 public sealed class TaskHistoryEntry
 {
     public string TaskId { get; set; } = Guid.NewGuid().ToString("N")[..12];
@@ -254,13 +266,33 @@ public sealed class TaskHistoryEntry
     public string ModelUsed { get; set; } = string.Empty;
     public string RoutingRationale { get; set; } = string.Empty;
     public bool Succeeded { get; set; }
+    public TaskOutcome Outcome { get; set; } = TaskOutcome.Unverified;
     public string StatusSummary { get; set; } = string.Empty;
     public List<string> StepsExecuted { get; set; } = new();
     public int ModelCallCount { get; set; }
+    public int DecisionsCallCount { get; set; }
+    public int SttCallCount { get; set; }
     public decimal EstimatedCostUsd { get; set; }
+    public long InputTokens { get; set; }
+    public long CachedInputTokens { get; set; }
+    public long OutputTokens { get; set; }
+    public long ReasoningTokens { get; set; }
+    public double CacheHitRate { get; set; }
     public long FirstResponseMs { get; set; }
     public long FirstActionMs { get; set; }
     public long TotalDurationMs { get; set; }
+    public long AiReasoningMs { get; set; }
+    public long LocalExecutionMs { get; set; }
+    public long RealParallelOverlapMs { get; set; }
+    public int PreThinkScheduled { get; set; }
+    public int PreThinkConsumed { get; set; }
+    public int PreThinkDiscarded { get; set; }
+    public int PreThinkCancelled { get; set; }
+    public decimal PreThinkWastedCostUsd { get; set; }
+    public int DynamicReplanCount { get; set; }
+    public int Step1DynamicReplanCount { get; set; }
+    public int UnverifiedCancelledRequests { get; set; }
+    public Dictionary<string, int> PromptTokenBreakdown { get; set; } = new();
     public DateTimeOffset StartedAt { get; set; } = DateTimeOffset.UtcNow;
     public DateTimeOffset? CompletedAt { get; set; }
 }
