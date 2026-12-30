@@ -1,0 +1,160 @@
+{
+  "version": "2.3.2",
+  "measuredAtUtc": "2026-12-30T10:03:18.6968811+00:00",
+  "model": "gpt-6-luna",
+  "totalSuiteCostUsd": 0.004896,
+  "unitValueMetrics": {
+    "completedTasks": 5,
+    "costPerCompletedTaskUsd": 0.000979,
+    "unverifiedCancelledRequests": 0,
+    "unverifiedCancelRatio": 0
+  },
+  "exp1_PureSocialVsScreenQa": {
+    "social1": {
+      "text": "Te\u015Fekk\u00FCrler.",
+      "wallClockMs": 2738,
+      "inputTokens": 360,
+      "reasoningTokens": 0,
+      "costUsd": 0.000041,
+      "outcome": "Completed"
+    },
+    "social2": {
+      "text": "\u0130yi bari.",
+      "wallClockMs": 1972,
+      "inputTokens": 371,
+      "reasoningTokens": 0,
+      "costUsd": 0.000043,
+      "outcome": "Completed"
+    },
+    "screenQa": {
+      "text": "Ekranda \u015Fu an hangi pencere g\u00F6r\u00FCn\u00FCyor?",
+      "wallClockMs": 2150,
+      "inputTokens": 9388,
+      "reasoningTokens": 0,
+      "costUsd": 0.000958,
+      "outcome": "Completed"
+    },
+    "costSavingsPct": 95.7,
+    "latencySavingsPct": -27.3
+  },
+  "exp2_LiveAccuOverlapAndAmbientVideoImmunity": {
+    "passed": true,
+    "taskId": "329bef57ddc8",
+    "outcome": "Completed",
+    "wallClockMs": 7464,
+    "aiReasoningMs": 6984,
+    "localExecutionMs": 1656,
+    "realParallelOverlapMs": 1398,
+    "preThinkScheduled": 1,
+    "preThinkConsumed": 1,
+    "preThinkDiscarded": 0,
+    "preThinkCancelled": 0,
+    "preThinkWastedCostUsd": 0,
+    "dynamicReplanCountDuringContinuousVideoMotion": 0,
+    "unverifiedCancelledRequests": 0,
+    "inputTokens": 21198,
+    "cachedInputTokens": 9591,
+    "cacheHitPct": 45.2,
+    "costUsd": 0.001543,
+    "exactDbReconciliation": true
+  },
+  "exp3_EightStepStickyChainCache": {
+    "chainedInputTokens": 62225,
+    "chainedCachedTokens": 61663,
+    "chainedCacheHitPct": 99.1,
+    "cacheBustsUnder50Pct": 0,
+    "avgLatencyMs": 1741.1,
+    "totalCostUsd": 0.001648,
+    "turns": [
+      {
+        "step": 1,
+        "inputTokens": 8581,
+        "cachedTokens": 0,
+        "cacheHitPct": 0,
+        "latencyMs": 1382,
+        "costUsd": 0.000873
+      },
+      {
+        "step": 2,
+        "inputTokens": 8658,
+        "cachedTokens": 8578,
+        "cacheHitPct": 99.1,
+        "latencyMs": 1922,
+        "costUsd": 0.000108
+      },
+      {
+        "step": 3,
+        "inputTokens": 8735,
+        "cachedTokens": 8655,
+        "cacheHitPct": 99.1,
+        "latencyMs": 1543,
+        "costUsd": 0.000109
+      },
+      {
+        "step": 4,
+        "inputTokens": 8812,
+        "cachedTokens": 8732,
+        "cacheHitPct": 99.1,
+        "latencyMs": 1503,
+        "costUsd": 0.000110
+      },
+      {
+        "step": 5,
+        "inputTokens": 8889,
+        "cachedTokens": 8809,
+        "cacheHitPct": 99.1,
+        "latencyMs": 1448,
+        "costUsd": 0.000111
+      },
+      {
+        "step": 6,
+        "inputTokens": 8966,
+        "cachedTokens": 8886,
+        "cacheHitPct": 99.1,
+        "latencyMs": 1872,
+        "costUsd": 0.000111
+      },
+      {
+        "step": 7,
+        "inputTokens": 9043,
+        "cachedTokens": 8963,
+        "cacheHitPct": 99.1,
+        "latencyMs": 2268,
+        "costUsd": 0.000112
+      },
+      {
+        "step": 8,
+        "inputTokens": 9122,
+        "cachedTokens": 9040,
+        "cacheHitPct": 99.1,
+        "latencyMs": 1991,
+        "costUsd": 0.000114
+      }
+    ]
+  },
+  "exp4_LiveDecisionsMidTaskVoiceRouting": {
+    "volumeCommand": {
+      "utterance": "YouTube\u0027un sesini biraz a\u00E7ar m\u0131s\u0131n?",
+      "action": "ReplaceNewTask",
+      "rationale": "Decisions (587ms, conf=0,80) -\u003E replace_new_task.",
+      "notDropped": true
+    },
+    "deferredFollowUp": {
+      "utterance": "Sonra a\u00E7.",
+      "action": "SteerActiveTask",
+      "rationale": "Decisions (299ms, conf=0,29) -\u003E steer_active_task.",
+      "steeredCleanly": true
+    }
+  },
+  "exp5_UnseenCsvSynthesisWithSttAttribution": {
+    "passed": true,
+    "outcome": "Completed",
+    "wallClockMs": 4839,
+    "sttCallCount": 1,
+    "dbSttCalls": 1,
+    "totalCostUsd": 0.000558,
+    "dbConfirmedCostUsd": 0.000558,
+    "exactDbReconciliation": true,
+    "summary": "En d\u00FC\u015F\u00FCk p95_ms de\u011Feri (118 ms) ve en d\u00FC\u015F\u00FCk hata oran\u0131 (%0,08) Tokyo\u2019daki ap-03 sunucusundad\u0131r."
+  }
+}

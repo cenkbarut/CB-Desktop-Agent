@@ -571,6 +571,12 @@ public sealed class MemoryStore : IDisposable
     public void AddSessionTurn(string role, string text)
     {
         var safe = DpapiSecretStore.RedactSecrets(text.Replace('\r', ' ').Replace('\n', ' ').Trim());
+        // Never pollute session conversation memory with raw provider policy/API error payloads or docs URLs!
+        if (string.Equals(role, "assistant", StringComparison.OrdinalIgnoreCase) &&
+            (safe.Contains("invalid_prompt", StringComparison.OrdinalIgnoreCase) ||
+             safe.Contains("violating our usage policy", StringComparison.OrdinalIgnoreCase) ||
+             safe.Contains("platform.openai.com/docs/guides/reasoning", StringComparison.OrdinalIgnoreCase)))
+            return;
         if (string.Equals(role, "assistant", StringComparison.OrdinalIgnoreCase) && safe.Length >= 100)
         {
             lock (_lock)
@@ -829,10 +835,10 @@ public sealed class MemoryStore : IDisposable
     {
         try
         {
-            var tasks = GetRecentTasks(30);
+            var tasks = GetRecentTasks(100);
             WriteMirrorFile(Path.Combine(_memoryDir, "tasks.json"), JsonSerializer.Serialize(tasks, new JsonSerializerOptions { WriteIndented = true }));
             var sb = new StringBuilder("# Recent Task Summary\n\n");
-            foreach (var t in tasks.Take(15))
+            foreach (var t in tasks.Take(30))
             {
                 string tag = t.Outcome switch
                 {

@@ -1,0 +1,64 @@
+{
+  "version": "2.3.2",
+  "measuredAtUtc": "2026-12-30T10:35:36Z",
+  "startedAtLocal": "2026-12-30T13:04:56+03:00",
+  "stoppedAtLocal": "2026-12-30T13:35:36+03:00",
+  "durationMinutesTarget": 30,
+  "actualDurationMinutes": 30.67,
+  "soakScopeNote": "Continuous 30-minute zero-API-spend runtime soak of compiled CBDesktopAgent.Core (live 12Hz ScreenStateBus 6.9KB HALFTONE probe, ScreenCaptureEngine full capture, bounded 3-worker UiAutomationEngine, MemoryStore SQLite + 100-task tasks.json mirror rotation, CostBudgetTracker STT->TaskId reassignment, O(n) HTML/SVG sanitizer, LocalFastPathExecutor, and AdaptivePreThinkPolicy/Calibrator). Shortened from 60m to 30m per explicit user directive after zero leaks or anomalies were observed.",
+  "apiSpendDuringSoakUsd": 0,
+  "checkpoints": {
+    "minute5": {
+      "elapsedSec": 300.0,
+      "workingSetMb": 132.9,
+      "privateMemoryMb": 42.7,
+      "liveProcessWorkingSetMb": 147.0,
+      "liveProcessPrivateMb": 56.2,
+      "gdiHandles": 3,
+      "userHandles": 14,
+      "osHandleCount": 607,
+      "threadCount": 27,
+      "screenEpoch": 214,
+      "dbTaskWrites": 30,
+      "cpuSeconds": 35.86,
+      "errors": 0
+    },
+    "minute30": {
+      "elapsedSec": 1800.3,
+      "workingSetMb": 140.4,
+      "privateMemoryMb": 48.3,
+      "liveProcessWorkingSetMb": 146.1,
+      "liveProcessPrivateMb": 46.8,
+      "gdiHandles": 3,
+      "userHandles": 14,
+      "osHandleCount": 597,
+      "threadCount": 25,
+      "liveProcessThreadCount": 24,
+      "screenEpoch": 241,
+      "dbTaskWrites": 180,
+      "liveProcessDbTaskWrites": 185,
+      "cpuSeconds": 159.2,
+      "errors": 0
+    }
+  },
+  "deltasMinute5ToMinute30": {
+    "liveWorkingSetDeltaMb": -0.9,
+    "livePrivateMemoryDeltaMb": -9.4,
+    "gdiHandleDelta": 0,
+    "userHandleDelta": 0,
+    "osHandleDelta": -10,
+    "threadCountDelta": -3,
+    "avgCpuPctSingleCore": 8.65,
+    "avgCpuPctTotal12Cores": 0.72,
+    "errors": 0
+  },
+  "storageIntegrityAtMinute30": {
+    "sqliteTasksWritten": 185,
+    "tasksJsonMirrorCount": 100,
+    "tasksJsonFirstTaskId": "soak_0185",
+    "tasksJsonLastTaskId": "soak_0086",
+    "tasksJsonSizeKb": 104.5,
+    "allMirroredTasksHaveSttAttributed": true
+  },
+  "verdict": "PASS_ZERO_LEAKS_ZERO_ERRORS"
+}

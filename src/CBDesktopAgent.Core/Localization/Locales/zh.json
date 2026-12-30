@@ -348,5 +348,6 @@
   "wiz_ready_body": "点击启动即可在桌面打开悬浮助手球。\n可随意拖动，或按 Ctrl + Alt + Space 输入文字命令。",
   "msg_no_progress_with_note": "未能验证进一步进展。最新状态：{0}",
   "msg_no_progress": "未能验证新的进展。",
-  "msg_verified_notes_label": "已验证笔记"
+  "msg_verified_notes_label": "已验证笔记",
+  "msg_policy_prompt_rejected": "此步骤被服务商的使用政策过滤器拦截，任务已停止。如需继续，请换一种方式表述您的请求。"
 }

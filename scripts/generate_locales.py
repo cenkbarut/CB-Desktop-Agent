@@ -3973,7 +3973,48 @@ orch_v220 = {
   }
 }
 
+v232_keys = {
+  "tr": {
+    "msg_policy_prompt_rejected": "Bu adım sağlayıcının kullanım politikası filtresine takıldığı için görev durduruldu. İsterseniz isteği farklı bir şekilde ifade edebilirsiniz."
+  },
+  "en": {
+    "msg_policy_prompt_rejected": "This step was blocked by the provider's usage policy filter, so the task was stopped. Please rephrase your request if you'd like to try differently."
+  },
+  "de": {
+    "msg_policy_prompt_rejected": "Dieser Schritt wurde vom Nutzungsrichtlinien-Filter des Anbieters blockiert, weshalb die Aufgabe gestoppt wurde. Bitte formuliere deine Anfrage bei Bedarf anders."
+  },
+  "fr": {
+    "msg_policy_prompt_rejected": "Cette étape a été bloquée par le filtre de politique d'utilisation du fournisseur ; la tâche a donc été arrêtée. Vous pouvez reformuler votre demande si vous souhaitez réessayer autrement."
+  },
+  "es": {
+    "msg_policy_prompt_rejected": "Este paso fue bloqueado por el filtro de políticas de uso del proveedor, por lo que la tarea se detuvo. Si deseas intentarlo de otra manera, reformula tu solicitud."
+  },
+  "it": {
+    "msg_policy_prompt_rejected": "Questo passaggio è stato bloccato dal filtro delle norme di utilizzo del provider, quindi l'attività è stata interrotta. Puoi riformulare la richiesta se desideri riprovare in modo diverso."
+  },
+  "pt": {
+    "msg_policy_prompt_rejected": "Esta etapa foi bloqueada pelo filtro de política de uso do provedor, portanto a tarefa foi interrompida. Reformule sua solicitação se quiser tentar de outra forma."
+  },
+  "ru": {
+    "msg_policy_prompt_rejected": "Этот шаг был заблокирован фильтром политики использования провайдера, поэтому задача остановлена. При желании сформулируйте запрос иначе."
+  },
+  "hy": {
+    "msg_policy_prompt_rejected": "Այս քայլն արգելափակվել է մատակարարի օգտագործման քաղաքականության զտիչով, ուստի առաջադրանքը դադարեցվեց։ Ցանկության դեպքում ձևակերպեք հարցումն այլ կերպ։"
+  },
+  "ar": {
+    "msg_policy_prompt_rejected": "تم إيقاف المهمة لأن هذه الخطوة حُظرت بواسطة مرشح سياسة الاستخدام لدى المزود. يمكنك إعادة صياغة طلبك بشكل مختلف إذا أردت."
+  },
+  "zh": {
+    "msg_policy_prompt_rejected": "此步骤被服务商的使用政策过滤器拦截，任务已停止。如需继续，请换一种方式表述您的请求。"
+  },
+  "ja": {
+    "msg_policy_prompt_rejected": "このステップはプロバイダーの利用ポリシーフィルターによりブロックされたため、タスクを停止しました。必要に応じて別の表現で再度お試しください。"
+  }
+}
+
 for code, vals in orch_v220.items():
+    v220_complete.setdefault(code, {}).update(vals)
+for code, vals in v232_keys.items():
     v220_complete.setdefault(code, {}).update(vals)
 
 en_v220 = v220_complete["en"]

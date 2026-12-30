@@ -1,0 +1,18 @@
+{
+  "version": "2.3.2",
+  "measuredAtUtc": "2026-12-30T10:04:42.6035312+00:00",
+  "observedPreTaskMotionRatio": 0.478,
+  "observedPreTaskContinuousMotionStreak": 10,
+  "succeeded": true,
+  "outcome": "Completed",
+  "wallClockMs": 15612,
+  "modelCalls": 3,
+  "dynamicReplanCount": 0,
+  "unverifiedCancelledRequests": 0,
+  "finalPlayerVolumePct": 96,
+  "videoStayedPlaying": true,
+  "accidentalCanvasCenterClicks": 0,
+  "costUsd": 0.000958,
+  "cacheHitPct": 85.2,
+  "summary": "Tamamland\u0131 ve do\u011Fruland\u0131: Live Media Player\u2019\u0131n kendi Player Volume Slider\u2019\u0131n\u0131 videonun ortas\u0131na t\u0131klamadan y\u00FCkselttim. Oynat\u0131c\u0131 ekranda \u201CPlaying | Volume: 96%\u201D g\u00F6steriyor; video oynatmaya devam ediyor."
+}

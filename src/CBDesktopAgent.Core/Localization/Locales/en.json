@@ -348,5 +348,6 @@
   "wiz_ready_body": "Click Launch to open the floating minimalist assistant orb on your desktop.\nYou can drag the orb anywhere, double-click it to shrink, right-click for quick actions, or press Ctrl + Alt + Space for direct text commands.",
   "msg_no_progress_with_note": "No further progress could be verified. Latest state: {0}",
   "msg_no_progress": "No new progress could be verified.",
-  "msg_verified_notes_label": "Verified notes"
+  "msg_verified_notes_label": "Verified notes",
+  "msg_policy_prompt_rejected": "This step was blocked by the provider's usage policy filter, so the task was stopped. Please rephrase your request if you'd like to try differently."
 }

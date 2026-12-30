@@ -151,6 +151,7 @@ public sealed class ActionExecutionResult
     public bool Blocked { get; init; }
     public bool AbortedByUserTakeover { get; init; }
     public bool AbortedByScreenChange { get; init; }
+    public bool IsBenignWaitTimeout { get; init; }
     public bool RequiresConfirmation { get; init; }
     public string? ConfirmationReason { get; init; }
     public long DurationMs { get; init; }

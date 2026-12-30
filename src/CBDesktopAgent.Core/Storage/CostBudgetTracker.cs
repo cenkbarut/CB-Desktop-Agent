@@ -356,6 +356,24 @@ public sealed class CostBudgetTracker : IDisposable
     }
 
     /// <summary>
+    /// Reassigns a previously logged usage row (e.g. a voice STT transcription row logged before task_id existed)
+    /// to the spawned task's TaskId so GetTaskUsageSummary reconciles 100% of end-to-end cost (STT + Decisions + Responses).
+    /// </summary>
+    public bool ReassignTaskId(long usageRecordId, string newTaskId)
+    {
+        if (usageRecordId <= 0 || string.IsNullOrWhiteSpace(newTaskId)) return false;
+        lock (_lock)
+        {
+            using var conn = OpenConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "UPDATE api_usage SET task_id = $task WHERE id = $id";
+            cmd.Parameters.AddWithValue("$task", newTaskId);
+            cmd.Parameters.AddWithValue("$id", usageRecordId);
+            return cmd.ExecuteNonQuery() > 0;
+        }
+    }
+
+    /// <summary>
     /// Returns exact, single-source-of-truth usage reconciliation for a specific task_id directly from usage_budget.db
     /// (including consumed turns, discarded speculative pre-thinks, Decisions calls, STT calls, and retries — zero hidden spend!).
     /// </summary>

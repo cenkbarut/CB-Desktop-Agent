@@ -348,5 +348,6 @@
   "wiz_ready_body": "Masaüstünüzde yüzen minimalist asistan küresini açmak için Başlat'a tıklayın.\nKüreyi dilediğiniz yere sürükleyebilir, çift tıklayarak küçültebilir, sağ tık menüsünü kullanabilir veya Ctrl + Alt + Space ile yazılı komut verebilirsiniz.",
   "msg_no_progress_with_note": "İşlem ek ilerleme sağlayamadı. Son durum: {0}",
   "msg_no_progress": "İşlemde yeni ilerleme doğrulanamadı.",
-  "msg_verified_notes_label": "Doğrulanan notlar"
+  "msg_verified_notes_label": "Doğrulanan notlar",
+  "msg_policy_prompt_rejected": "Bu adım sağlayıcının kullanım politikası filtresine takıldığı için görev durduruldu. İsterseniz isteği farklı bir şekilde ifade edebilirsiniz."
 }

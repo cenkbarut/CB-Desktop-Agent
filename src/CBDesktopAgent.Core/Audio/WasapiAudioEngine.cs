@@ -317,11 +317,14 @@ public sealed class WasapiAudioEngine : IDisposable
             if (targets.Count == 0)
                 return (false, 0, $"No Windows audio session found for '{q}'.");
 
+            int prevPct = -1;
             int finalPct = 0;
             string matchedLabel = isWebMediaAlias ? q : targets[0].Label;
             foreach (var (s, _, _) in targets)
             {
                 var sv = s.SimpleAudioVolume;
+                int before = (int)Math.Round(sv.Volume * 100);
+                if (before > prevPct) prevPct = before;
                 if (mute.HasValue)
                 {
                     sv.Mute = mute.Value;
@@ -344,7 +347,12 @@ public sealed class WasapiAudioEngine : IDisposable
             }
 
             var lang = languageCode ?? "en";
-            return (true, finalPct, Localization.LocalizationService.FormatForLanguage(lang, "msg_app_vol_set", matchedLabel, finalPct));
+            bool isWebOrMediaApp = isWebMediaAlias ||
+                targets.Any(t => browserProcs.Contains(t.Label) ||
+                    t.Label.Contains("spotify", StringComparison.OrdinalIgnoreCase) ||
+                    t.Label.Contains("vlc", StringComparison.OrdinalIgnoreCase) ||
+                    t.Label.Contains("mpv", StringComparison.OrdinalIgnoreCase));
+            return (true, finalPct, FormatAppVolumeResultMessage(lang, matchedLabel, Math.Max(0, prevPct), finalPct, deltaRatio, absolutePercent, mute, isWebOrMediaApp));
         }
         catch (Exception ex)
         {
@@ -354,6 +362,37 @@ public sealed class WasapiAudioEngine : IDisposable
         {
             foreach (var session in heldSessions) session.Dispose();
         }
+    }
+
+    internal static string FormatAppVolumeResultMessage(
+        string languageCode,
+        string matchedLabel,
+        int prevPct,
+        int finalPct,
+        float? deltaRatio,
+        int? absolutePercent,
+        bool? mute,
+        bool isWebOrMediaApp = false)
+    {
+        string baseMsg = Localization.LocalizationService.FormatForLanguage(languageCode, "msg_app_vol_set", matchedLabel, finalPct);
+        if (mute.HasValue) return baseMsg;
+
+        bool requestedRaise = (deltaRatio.HasValue && deltaRatio.Value > 0f) || (absolutePercent.HasValue && absolutePercent.Value >= 100);
+        bool requestedLower = (deltaRatio.HasValue && deltaRatio.Value < 0f) || (absolutePercent.HasValue && absolutePercent.Value <= 0);
+
+        if (requestedRaise && prevPct >= 100 && finalPct >= 100)
+        {
+            return baseMsg + " [OS_MIXER_AT_MAX: Windows app mixer is already 100%. Note: in-app/web player internal volume sliders are independent — inspect and raise the player's own volume slider if not at maximum.]";
+        }
+        if (requestedRaise && isWebOrMediaApp && finalPct >= 100)
+        {
+            return baseMsg + " [OS_MIXER_REACHED_MAX: Windows app mixer is now 100%. If audio is still quiet, inspect the web/media player's own internal volume slider.]";
+        }
+        if (requestedLower && prevPct <= 0 && finalPct <= 0)
+        {
+            return baseMsg + " [OS_MIXER_AT_MIN: Windows app mixer is already 0%.]";
+        }
+        return baseMsg;
     }
 
     public static List<string> GetActiveAudioSessionNames()

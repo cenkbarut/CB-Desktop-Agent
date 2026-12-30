@@ -45,6 +45,7 @@ public sealed class ResponsesTurnResult
     public UsageRecord? Usage { get; init; }
     public long FirstTokenMs { get; init; }
     public long TotalLatencyMs { get; init; }
+    public string? ErrorCode { get; init; }
     public string? ErrorMessage { get; init; }
     public bool TransportInterrupted { get; init; }
     public int HttpStatusCode { get; init; }
@@ -317,11 +318,13 @@ public sealed class ResponsesClient
                     }
 
                     sw.Stop();
+                    string? httpErrCode = TryExtractJsonErrorCode(errBody);
                     return new ResponsesTurnResult
                     {
                         Success = false,
                         HttpStatusCode = code,
                         TotalLatencyMs = sw.ElapsedMilliseconds,
+                        ErrorCode = httpErrCode,
                         ErrorMessage = FormatFriendlyApiError(code, errBody)
                     };
                 }
@@ -458,6 +461,7 @@ public sealed class ResponsesClient
                                 TotalLatencyMs = sw.ElapsedMilliseconds,
                                 Usage = usageRecord,
                                 TransportInterrupted = recoverableIncomplete,
+                                ErrorCode = string.IsNullOrWhiteSpace(reason) ? null : reason,
                                 ErrorMessage = Localization.LocalizationService.GetForLanguage(responseLanguage ?? _settings.UiLanguage, key)
                             };
                         }
@@ -472,7 +476,8 @@ public sealed class ResponsesClient
                                 ? (string.IsNullOrWhiteSpace(errCode) ? errMsg : $"{errCode}: {errMsg}")
                                 : Localization.LocalizationService.GetForLanguage(responseLanguage ?? _settings.UiLanguage, "msg_response_interrupted"));
 
-                        bool isRecoverable =
+                        bool isPolicyRejection = IsPolicyRejectionError(errCode, errMsg);
+                        bool isRecoverable = !isPolicyRejection && (
                             errCode.Contains("server", StringComparison.OrdinalIgnoreCase) ||
                             errCode.Contains("timeout", StringComparison.OrdinalIgnoreCase) ||
                             errCode.Contains("not_found", StringComparison.OrdinalIgnoreCase) ||
@@ -480,7 +485,7 @@ public sealed class ResponsesClient
                             errMsg.Contains("previous_response_id", StringComparison.OrdinalIgnoreCase) ||
                             errMsg.Contains("server error", StringComparison.OrdinalIgnoreCase) ||
                             errMsg.Contains("incomplete", StringComparison.OrdinalIgnoreCase) ||
-                            string.IsNullOrWhiteSpace(errMsg);
+                            string.IsNullOrWhiteSpace(errMsg));
 
                         return new ResponsesTurnResult
                         {
@@ -488,6 +493,7 @@ public sealed class ResponsesClient
                             TotalLatencyMs = sw.ElapsedMilliseconds,
                             Usage = usageRecord,
                             TransportInterrupted = isRecoverable,
+                            ErrorCode = string.IsNullOrWhiteSpace(errCode) ? null : errCode,
                             ErrorMessage = Truncate(safeErr, 280)
                         };
                     }
@@ -1267,6 +1273,36 @@ public sealed class ResponsesClient
         });
 
         return tools;
+    }
+
+    internal static bool IsPolicyRejectionError(string? errorCode, string? errorMessage)
+    {
+        if (!string.IsNullOrWhiteSpace(errorCode) &&
+            (errorCode.Equals("invalid_prompt", StringComparison.OrdinalIgnoreCase) ||
+             errorCode.Equals("content_filter", StringComparison.OrdinalIgnoreCase) ||
+             errorCode.Equals("content_policy_violation", StringComparison.OrdinalIgnoreCase)))
+            return true;
+        if (!string.IsNullOrWhiteSpace(errorMessage) &&
+            (errorMessage.Contains("invalid_prompt", StringComparison.OrdinalIgnoreCase) ||
+             errorMessage.Contains("violating our usage policy", StringComparison.OrdinalIgnoreCase) ||
+             errorMessage.Contains("content_filter", StringComparison.OrdinalIgnoreCase)))
+            return true;
+        return false;
+    }
+
+    private static string? TryExtractJsonErrorCode(string? body)
+    {
+        if (string.IsNullOrWhiteSpace(body)) return null;
+        try
+        {
+            var node = JsonNode.Parse(body);
+            return node?["error"]?["code"]?.GetValue<string>()
+                ?? node?["code"]?.GetValue<string>();
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private static string FormatFriendlyApiError(int code, string body)

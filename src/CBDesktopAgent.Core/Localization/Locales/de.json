@@ -348,5 +348,6 @@
   "wiz_ready_body": "Klicke auf Starten, um die schwebende Kugel auf dem Desktop zu öffnen.\nZiehen zum Verschieben, Doppelklick zum Minimieren, Rechtsklick für Menü oder Ctrl + Alt + Space für Textbefehle.",
   "msg_no_progress_with_note": "Kein weiterer Fortschritt konnte bestätigt werden. Letzter Stand: {0}",
   "msg_no_progress": "Es konnte kein neuer Fortschritt bestätigt werden.",
-  "msg_verified_notes_label": "Bestätigte Notizen"
+  "msg_verified_notes_label": "Bestätigte Notizen",
+  "msg_policy_prompt_rejected": "Dieser Schritt wurde vom Nutzungsrichtlinien-Filter des Anbieters blockiert, weshalb die Aufgabe gestoppt wurde. Bitte formuliere deine Anfrage bei Bedarf anders."
 }

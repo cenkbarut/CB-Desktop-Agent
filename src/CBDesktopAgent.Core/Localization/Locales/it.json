@@ -348,5 +348,6 @@
   "wiz_ready_body": "Fai clic su Avvia per aprire la sfera fluttuante sul desktop.\nTrascinala dove vuoi o premi Ctrl + Alt + Space per i comandi testuali.",
   "msg_no_progress_with_note": "Impossibile verificare ulteriori progressi. Ultimo stato: {0}",
   "msg_no_progress": "Impossibile verificare nuovi progressi.",
-  "msg_verified_notes_label": "Note verificate"
+  "msg_verified_notes_label": "Note verificate",
+  "msg_policy_prompt_rejected": "Questo passaggio è stato bloccato dal filtro delle norme di utilizzo del provider, quindi l'attività è stata interrotta. Puoi riformulare la richiesta se desideri riprovare in modo diverso."
 }

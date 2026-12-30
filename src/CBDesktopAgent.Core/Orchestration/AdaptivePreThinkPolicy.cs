@@ -215,7 +215,9 @@ public sealed record PreThinkContext(
     int SessionPreThinkInvalidated,
     AdaptiveExecutionCalibrator? Calibrator = null,
     AdaptivePreThinkTracker? Tracker = null,
-    double? ModelLatencyMsEstimate = null);
+    double? ModelLatencyMsEstimate = null,
+    bool IsCompactionImminent = false,
+    bool IsTurnBasedStrategy = false);
 
 public sealed record PreThinkDecision(
     bool ShouldPreThink,
@@ -339,6 +341,18 @@ public sealed class AdaptivePreThinkPolicy
         // State/page transition guard (eliminates navigate_url/open_app vs window_title_changed self-contradiction!)
         if (IsStateTransitionOrContextShiftBatch(ctx.PlannedActions))
             return new(false, 0, 0, 0.0, false, "state_transition_batch");
+
+        // Compaction lifecycle guard: if the next turn will reset/compact the response chain, skip scheduling
+        // a doomed speculative call tied to the soon-to-be-discarded previous_response_id (zero waste & zero cache bust!)
+        if (ctx.IsCompactionImminent)
+            return new(false, 0, 0, 0.0, false, "compaction_imminent");
+
+        // Non-game UI transition wait guard: click/invoke + wait_for_screen_change on standard apps/browsers
+        // explicitly waits for an unseen menu/dialog/download to appear; speculating before it renders is doomed!
+        // Turn-based strategy games (Chess) and realtime games still preserve full parallel overlap!
+        if (!ctx.IsRealtimeGame && !ctx.IsTurnBasedStrategy &&
+            ctx.PlannedActions.Any(a => string.Equals(a.Type, "wait_for_screen_change", StringComparison.OrdinalIgnoreCase)))
+            return new(false, 0, 0, 0.0, false, "expected_ui_transition_wait");
 
         // Stability guard
         if (ctx.ConsecutiveFailures > 0 || ctx.ConsecutiveNoEffect >= 2)
@@ -481,11 +495,12 @@ public sealed class AdaptivePreThinkPolicy
         if (semanticContextChanged)
             return new(false, "semantic_context_changed", PreThinkInvalidationKind.PolicyFault);
 
-        if (!isRealtimeGame && currentScreenState.MotionRatio >= 0.35)
+        bool isSustainedAmbientMotion = currentScreenState.ContinuousMotionStreak >= 2;
+        if (!isRealtimeGame && !isSustainedAmbientMotion && currentScreenState.MotionRatio >= 0.35)
             return new(false, $"unexpected_modal_motion({currentScreenState.MotionRatio:P0})", PreThinkInvalidationKind.PolicyFault);
 
         // Guard against major late-arriving non-realtime page/dialog redraws after capture (even when title stayed identical!)
-        if (!isRealtimeGame && preThinkCapturedScreenEpoch > 0 &&
+        if (!isRealtimeGame && !isSustainedAmbientMotion && preThinkCapturedScreenEpoch > 0 &&
             currentScreenState.Epoch > preThinkCapturedScreenEpoch + 3 &&
             currentScreenState.MotionRatio >= 0.20)
             return new(false, $"post_capture_screen_shift(epoch {preThinkCapturedScreenEpoch}->{currentScreenState.Epoch},motion={currentScreenState.MotionRatio:P0})", PreThinkInvalidationKind.PolicyFault);

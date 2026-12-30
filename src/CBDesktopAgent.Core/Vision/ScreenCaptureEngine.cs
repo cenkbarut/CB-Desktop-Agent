@@ -25,7 +25,9 @@ public sealed record ScreenStateSnapshot(
     string ActiveProcess,
     double MotionRatio,
     bool IsStable,
-    long CapturedTickMs);
+    long CapturedTickMs,
+    int PriorStableStreak = 0,
+    int ContinuousMotionStreak = 0);
 
 /// <summary>
 /// Adaptive Windows screen capture and local vision pre-processor.
@@ -56,6 +58,7 @@ public sealed class ScreenCaptureEngine : IDisposable
     private int _perceptionDemand = (int)PerceptionDemandLevel.Idle;
     private ScreenStateSnapshot _screenState = new(0, IntPtr.Zero, string.Empty, string.Empty, 0.0, true, 0);
     private int _probeStableStreak;
+    private int _probeContinuousMotionStreak;
     private IntPtr _watcherLastHwnd;
     private string _watcherLastTitle = string.Empty;
     private readonly byte[] _probeBufA = new byte[AdaptiveProbeByteCount];
@@ -285,10 +288,26 @@ public sealed class ScreenCaptureEngine : IDisposable
 
         bool changed = !isInitialBaseline && (hwndChanged || significantTitleChanged || visualChanged);
         long epoch = changed ? Interlocked.Increment(ref _screenEpoch) : Interlocked.Read(ref _screenEpoch);
+        int priorStableStreak = (hwndChanged || significantTitleChanged) ? 0 : _probeStableStreak;
+        if (hwndChanged || significantTitleChanged)
+        {
+            _probeContinuousMotionStreak = 0;
+        }
+        else if (visualChanged || motionRatio >= 0.04)
+        {
+            _probeContinuousMotionStreak = Math.Min(_probeContinuousMotionStreak + 1, 100);
+        }
+        else
+        {
+            _probeContinuousMotionStreak = 0;
+        }
         _probeStableStreak = changed ? 0 : Math.Min(_probeStableStreak + 1, 100);
         bool isStable = !changed && _probeStableStreak >= 2;
 
-        var state = new ScreenStateSnapshot(epoch, hwnd, title, procName, motionRatio, isStable, Environment.TickCount64);
+        var state = new ScreenStateSnapshot(
+            epoch, hwnd, title, procName, motionRatio, isStable, Environment.TickCount64,
+            PriorStableStreak: priorStableStreak,
+            ContinuousMotionStreak: _probeContinuousMotionStreak);
         Volatile.Write(ref _screenState, state);
 
         if (changed)
@@ -325,10 +344,17 @@ public sealed class ScreenCaptureEngine : IDisposable
     /// <summary>
     /// Test/synthetic helper to publish a ScreenStateBus event (for deterministic Dynamic Replanning tests).
     /// </summary>
-    internal void PublishSyntheticScreenStateForTest(IntPtr hwnd, string title, string procName, double motionRatio, bool isStable = false)
+    internal void PublishSyntheticScreenStateForTest(
+        IntPtr hwnd,
+        string title,
+        string procName,
+        double motionRatio,
+        bool isStable = false,
+        int priorStableStreak = 0,
+        int continuousMotionStreak = 0)
     {
         long epoch = Interlocked.Increment(ref _screenEpoch);
-        var state = new ScreenStateSnapshot(epoch, hwnd, title, procName, motionRatio, isStable, Environment.TickCount64);
+        var state = new ScreenStateSnapshot(epoch, hwnd, title, procName, motionRatio, isStable, Environment.TickCount64, priorStableStreak, continuousMotionStreak);
         Volatile.Write(ref _screenState, state);
         ScreenStateChanged?.Invoke(state);
     }

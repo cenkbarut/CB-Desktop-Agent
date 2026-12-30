@@ -14,7 +14,8 @@ public sealed record TranscriptionResult(
     double AudioDurationSeconds,
     long LatencyMs,
     decimal EstimatedCostUsd,
-    string? ErrorMessage = null);
+    string? ErrorMessage = null,
+    long UsageRecordId = 0);
 
 /// <summary>
 /// Ultra-fast, high-accuracy multilingual Speech-to-Text client powered by OpenAI gpt-transcribe ($0.0045/min).
@@ -116,7 +117,7 @@ public sealed class TranscribeClient
             return new TranscriptionResult(false, "", durationSec, sw.ElapsedMilliseconds, 0, primary.Error);
 
         decimal actualCost = OpenAiPricingCatalog.EstimateTranscriptionCostUsd(durationSec, primary.ModelUsed);
-        _budget.RecordUsage(new UsageRecord
+        var recorded = _budget.RecordUsage(new UsageRecord
         {
             ModelId = primary.ModelUsed,
             Endpoint = "/v1/audio/transcriptions",
@@ -126,7 +127,7 @@ public sealed class TranscribeClient
             LatencyMs = sw.ElapsedMilliseconds
         });
 
-        return new TranscriptionResult(true, primary.Text, durationSec, sw.ElapsedMilliseconds, actualCost);
+        return new TranscriptionResult(true, primary.Text, durationSec, sw.ElapsedMilliseconds, actualCost, null, recorded.Id);
     }
 
     public static string BuildEffectivePrompt(string? dynamicContextHints, string? languageCode = "auto")

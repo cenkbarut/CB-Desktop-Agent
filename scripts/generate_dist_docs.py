@@ -3,7 +3,7 @@ import datetime
 import os
 
 parser = argparse.ArgumentParser(description="Generate CB Desktop Agent localized distribution documentation.")
-parser.add_argument("--version", default="2.3.1", help="Target release version (e.g. 2.3.1)")
+parser.add_argument("--version", default="2.3.2", help="Target release version (e.g. 2.3.2)")
 args = parser.parse_args()
 VERSION = args.version
 BUILD_DATE = datetime.date.today().isoformat()
@@ -24,6 +24,15 @@ Developer: Cenk Barut
 
     "CHANGELOG.txt": """CB Desktop Agent — Changelog
 Developed by Cenk Barut
+
+[v2.3.2] — 2026-12-30
+ACCU × Compaction Senkronizasyonu, Ortam Video Hareketi Ayrımı, Uyumlu Hata/Bellek Hijyeni, Çift Katmanlı Ses ve Tam Maliyet Mutabakatı:
+- ACCU × Compaction Yaşam Döngüsü Senkronizasyonu & Doğru Telemetri: Compaction eşiğine ulaşılan geçiş adımında eski zincire bağlı ölü Pre-Think başlatılmaz (`compaction_imminent`), `ResetChainForFreshContext()` uçuş halindeki eski Pre-Think'i iptal edip temizler, `activeChainEffort` tüketilen planla birebir hizalanır (0 `low↔medium` salınımı, 0 mid-chain cache patlaması) ve compaction loglarında sıfırlama öncesi gerçek `lastIn` token sayısı raporlanır. Canlı 8-adımlı zincirde %99,1 kesintisiz prompt cache isabeti ve +1.398 ms net paralel örtüşme ($0 israf) doğrulandı.
+- Ortam Video Hareketi vs. Ani Modal Ayrımı (`ScreenStateBus` & `Dynamic Replan`): Mevcut 6,9 KB HALFTONE probuna yalnızca 2 tamsayı (`PriorStableStreak`, `ContinuousMotionStreak`, 0 yeni thread, 0 ek bellek) eklenerek oynayan video/animasyon akışları gerçek ani modal pencerelerden ayrıldı. Gerçek tarayıcı HTML5 yüksek hareketli video (`MotionRatio=0.478`, `ContinuousMotionStreak=10`) E2E testinde 0 yanlış Dynamic Replan ve 0 iptal edilen çağrı doğrulandı; durağan ekranda ani modal (<50 ms) ve pencere/başlık değişimi iptalleri %100 korundu.
+- Zararsız Bekleme Zaman Aşımı İzolasyonu & Ölü Pre-Think Önleme: `wait_for_screen_change` zaman aşımı (`IsBenignWaitTimeout=true`) artık hard-error sayılmaz, çalışan sticky cache zincirini kırmaz ve yanlış `[Verification Guard]` bloku üretmez; oyun-dışı `click + wait_for_screen_change` UI geçişlerinde ölü Pre-Think atlanırken satranç ve gerçek zamanlı oyun örtüşmesi tamamen korunur.
+- Politika Uyumlu `invalid_prompt` Yönetimi, 12 Dil Yerelleştirme & O(n) HTML/SVG Temizleyici: `invalid_prompt` / `content_filter` reddi asla filtre aşma/tekrar denemesi yapmadan görevi temizce `TaskOutcome.Failed` olarak durdurur, 12 dilde yerelleştirilmiş `msg_policy_prompt_rejected` mesajını gösterir ve `session.json` bellek kirlenmesini tamamen engeller. Doğrusal zamanlı `StripHtmlTagBlocksLinear` 500 KB iç içe/kapanmamış SVG+base64 HTML'i 0,1 ms medyanda temizler (`<svg`/`<path` = 0); `StepsExecuted` kaydı 600 karakterle sınırlanır.
+- Çift Katmanlı Ses Kontrolü, Sıfır-Gürültülü Sesli Komutlar & Dürüst Başarı Sınıflandırması: `WasapiAudioEngine.AdjustAppVolume` OS mikseri zaten %100'deyken `[OS_MIXER_AT_MAX]` uyarısı dönerek ajanın video tuvaline tıklamadan oynatıcının kendi ses kaydırıcısını yükseltmesini sağlar (gerçek tarayıcı E2E: %35 → %96, video duraklamadı). `AdaptiveModelRouter` sıfır gürültülü net sesli komutları (`"YouTube'un sesini açar mısın?"`) ve sıralı devam isteklerini (`"Sonra aç."`, `conf=0.29 → SteerActiveTask`) artık `IgnoreNoise` olarak yutmaz. `IsContinuousLoopRequested` geçmiş zamanlı sohbeti (`"bayağı oynadın"`) oyun döngüsü sanmaz; kurtarılabilir web-403 sonrası doğru yanıtlanan sorular `Completed` işaretlenir.
+- Adaptif Düşük Maliyetli Sosyal Sohbet, STT → Görev İlişkilendirmesi & 100 Görevlik `tasks.json`: Ekransız kısa nezaket/onay sohbetleri (`"Teşekkürler."`, `"İyi bari."`) ekran görüntüsü ve masaüstü araç şeması göndermeden `low` muhakeme ile yanıtlanır (-%95,7 maliyet: $0,000041 vs $0,000958); tüm ekran soruları tam görüş + tam muhakemeyi korur. Sesli STT çağrıları `CostBudgetTracker.ReassignTaskId` ile doğan `TaskId`'ye bağlanarak `SttCallCount` ve toplam maliyet %100 mutabakatla raporlanır; `tasks.json` kapasitesi 30 → 100 göreve çıkarıldı (SQLite ana kaynak olarak korundu).
 
 [v2.3.1] — 2026-12-30
 ACCU Gerçek Kullanım Optimizasyonu, Sabit Zincirli Prompt Cache (%85–%99), Adaptif Maliyet Yönetimi ve Sistemsel Sertleştirme:

@@ -348,5 +348,6 @@
   "wiz_ready_body": "Haz clic en Iniciar para abrir el orbe flotante en tu escritorio.\nArrástralo donde quieras o pulsa Ctrl + Alt + Space para escribir comandos.",
   "msg_no_progress_with_note": "No se pudo verificar más progreso. Último estado: {0}",
   "msg_no_progress": "No se pudo verificar ningún progreso nuevo.",
-  "msg_verified_notes_label": "Notas verificadas"
+  "msg_verified_notes_label": "Notas verificadas",
+  "msg_policy_prompt_rejected": "Este paso fue bloqueado por el filtro de políticas de uso del proveedor, por lo que la tarea se detuvo. Si deseas intentarlo de otra manera, reformula tu solicitud."
 }

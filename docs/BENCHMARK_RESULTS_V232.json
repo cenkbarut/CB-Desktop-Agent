@@ -1,0 +1,117 @@
+{
+  "version": "2.3.2",
+  "measuredAtUtc": "2026-12-30T10:01:48.4340022+00:00",
+  "os": "Microsoft Windows NT 10.0.26200.0",
+  "processorCount": 12,
+  "workingSetMb": 188,
+  "privateMemoryMb": 73.9,
+  "benchmarkCpuMs": 3140.6,
+  "uiaControlsFound": 0,
+  "uiaThreadsCreatedDuringBench": 0,
+  "gdiHandlesBeforeStress": 5,
+  "gdiHandlesAfterStress": 5,
+  "gdiDelta": 0,
+  "userHandlesBeforeStress": 16,
+  "userHandlesAfterStress": 15,
+  "userDelta": -1,
+  "wgcSupported": true,
+  "wasapiMicCheck": {
+    "started": true,
+    "chunksCaptured": 0,
+    "pcm24kBytesCaptured": 0,
+    "maxRmsLevel": 1E-05,
+    "error": null
+  },
+  "metrics": [
+    {
+      "MetricName": "adaptive_probe_6_9kb",
+      "SampleCount": 30,
+      "MeanMs": 33.3,
+      "MedianMs": 32.9,
+      "P95Ms": 36,
+      "P99Ms": 36.7,
+      "MinMs": 29.1,
+      "MaxMs": 36.7
+    },
+    {
+      "MetricName": "html_svg_500kb_sanitize",
+      "SampleCount": 20,
+      "MeanMs": 0.7,
+      "MedianMs": 0.1,
+      "P95Ms": 3.5,
+      "P99Ms": 7.4,
+      "MinMs": 0.1,
+      "MaxMs": 7.4
+    },
+    {
+      "MetricName": "local_fast_path_match",
+      "SampleCount": 500,
+      "MeanMs": 0,
+      "MedianMs": 0,
+      "P95Ms": 0,
+      "P99Ms": 0,
+      "MinMs": 0,
+      "MaxMs": 0.1
+    },
+    {
+      "MetricName": "reflex_diff_1280x720",
+      "SampleCount": 40,
+      "MeanMs": 0.2,
+      "MedianMs": 0.1,
+      "P95Ms": 0.1,
+      "P99Ms": 2.6,
+      "MinMs": 0.1,
+      "MaxMs": 2.6
+    },
+    {
+      "MetricName": "screen_capture_no_ocr",
+      "SampleCount": 15,
+      "MeanMs": 44.7,
+      "MedianMs": 48,
+      "P95Ms": 51,
+      "P99Ms": 51,
+      "MinMs": 32,
+      "MaxMs": 51
+    },
+    {
+      "MetricName": "screen_capture_with_ocr",
+      "SampleCount": 10,
+      "MeanMs": 116.3,
+      "MedianMs": 115.5,
+      "P95Ms": 127,
+      "P99Ms": 127,
+      "MinMs": 109,
+      "MaxMs": 127
+    },
+    {
+      "MetricName": "sqlite_fts5_search",
+      "SampleCount": 25,
+      "MeanMs": 0.2,
+      "MedianMs": 0.2,
+      "P95Ms": 0.3,
+      "P99Ms": 0.4,
+      "MinMs": 0.2,
+      "MaxMs": 0.4
+    },
+    {
+      "MetricName": "uia_foreground_inspect",
+      "SampleCount": 15,
+      "MeanMs": 50.1,
+      "MedianMs": 49.1,
+      "P95Ms": 63.7,
+      "P99Ms": 63.7,
+      "MinMs": 47.1,
+      "MaxMs": 63.7
+    },
+    {
+      "MetricName": "user_takeover_abort_ms",
+      "SampleCount": 1,
+      "MeanMs": 0,
+      "MedianMs": 0,
+      "P95Ms": 0,
+      "P99Ms": 0,
+      "MinMs": 0,
+      "MaxMs": 0
+    }
+  ]
+}

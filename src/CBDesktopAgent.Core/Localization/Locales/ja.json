@@ -348,5 +348,6 @@
   "wiz_ready_body": "起動をクリックしてデスクトップにオーブを表示してください。",
   "msg_no_progress_with_note": "これ以上の進捗を確認できませんでした。最新状態：{0}",
   "msg_no_progress": "新しい進捗を確認できませんでした。",
-  "msg_verified_notes_label": "確認済みメモ"
+  "msg_verified_notes_label": "確認済みメモ",
+  "msg_policy_prompt_rejected": "このステップはプロバイダーの利用ポリシーフィルターによりブロックされたため、タスクを停止しました。必要に応じて別の表現で再度お試しください。"
 }

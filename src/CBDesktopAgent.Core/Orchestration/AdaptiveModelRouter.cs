@@ -129,6 +129,14 @@ public sealed class AdaptiveModelRouter
         return true;
     }
 
+    private static readonly Regex DeferredSequentialFollowUpRegex = new(
+        @"(?i)\b(?:sonra|bitince|ardından|ondan\s+sonra|bittiğinde|devamında|then|after\s+that|afterwards|once\s+done|when\s+done|next)\b",
+        RegexOptions.Compiled);
+
+    private static readonly Regex ClearControlOrActionCommandRegex = new(
+        @"(?i)\b(?:aç(?:ar\s*mısın|abilir\s*misin|sana|\s*$|\b)|kıs(?:ar\s*mısın|abilir\s*misin|sana|\s*$|\b)|yükselt\w*|artır\w*|azalt\w*|kapat(?:ır\s*mısın|abilir\s*misin|sana|\s*$|\b)|göster\w*|getir\w*|kaydet\w*|indir(?:ir\s*misin|sana|\s*$)|tıkla\w*|yaz(?:ar\s*mısın|sana)|bul(?:ur\s*musun|sana)|ara(?:r\s*mısın|sana)|oynat\w*|durdur\w*|sesi\w*|open|close|turn\s+(?:up|down)|louder|quieter|volume|mute|unmute|show|save|download|click|play|pause)\b",
+        RegexOptions.Compiled);
+
     internal static MidTaskSpeechAction ResolveMidTaskDecision(
         string chosen,
         double conf,
@@ -146,8 +154,32 @@ public sealed class AdaptiveModelRouter
         if (!isTyped && (noiseProb >= 0.72 || chosen == "ignore_noise"))
             return MidTaskSpeechAction.IgnoreNoise;
 
-        if (!isTyped && chosen == "steer_active_task" && conf < 0.45 && !ExplicitMidTaskSteerKeywords.IsMatch(lowerUtterance))
+        var strippedUtterance = StripNegatedTurkishReportVerbs(lowerUtterance);
+        int semanticWords = CountEffectiveSemanticWords(lowerUtterance);
+        bool isCleanLowNoiseSpeech = noiseProb < 0.15;
+        bool isDeferredSequential = DeferredSequentialFollowUpRegex.IsMatch(lowerUtterance) &&
+            (ClearControlOrActionCommandRegex.IsMatch(strippedUtterance) || ExplicitImperativeActionRegex.IsMatch(strippedUtterance));
+        bool hasClearControlOrAction = ClearControlOrActionCommandRegex.IsMatch(strippedUtterance);
+
+        // High ambient noise with low confidence -> still filter safely!
+        if (!isTyped && noiseProb >= 0.45 && conf < 0.50 && !InstantMidTaskSwitchRegex.IsMatch(lowerUtterance))
             return MidTaskSpeechAction.IgnoreNoise;
+
+        // Single-word meaningless filler with low confidence -> still filter safely!
+        if (!isTyped && semanticWords <= 1 && conf < 0.45 && !ExplicitMidTaskSteerKeywords.IsMatch(lowerUtterance) && !InstantMidTaskSwitchRegex.IsMatch(lowerUtterance))
+            return MidTaskSpeechAction.IgnoreNoise;
+
+        // Zero-noise deferred follow-up while a task is running (e.g. "Sonra aç.", "Bitince öne getir", "Then open it"):
+        // NEVER drop as IgnoreNoise and NEVER destructively cancel the in-progress task — steer/queue it cleanly!
+        if (isCleanLowNoiseSpeech && isDeferredSequential && semanticWords >= 2)
+            return MidTaskSpeechAction.SteerActiveTask;
+
+        if (!isTyped && chosen == "steer_active_task" && conf < 0.45 && !ExplicitMidTaskSteerKeywords.IsMatch(lowerUtterance))
+        {
+            if (isCleanLowNoiseSpeech && conf >= 0.20 && semanticWords >= 2 && hasClearControlOrAction)
+                return MidTaskSpeechAction.SteerActiveTask;
+            return MidTaskSpeechAction.IgnoreNoise;
+        }
 
         // Prevent rhetorical "niye/neden ...?" complaints from being echoed as SteerActiveTask
         if (chosen == "steer_active_task" && conf < 0.65 &&
@@ -155,15 +187,24 @@ public sealed class AdaptiveModelRouter
             !ExplicitMidTaskSteerKeywords.IsMatch(lowerUtterance))
             return MidTaskSpeechAction.ParallelChat;
 
-        // Guard active tasks against ultra-low-confidence (<0.55) misheard VOICE STT glitches killing a running task (e.g. "Bir sayfa indi." conf=0.15)!
+        // Guard active tasks against ultra-low-confidence (<0.55) misheard VOICE STT glitches killing a running task (e.g. "Bir sayfa indi." conf=0.15),
+        // WHILE preserving zero-noise (noiseProb < 0.15) clear user commands (e.g. "YouTube'un sesini biraz açar mısın?" conf=0.24)
+        // by routing them non-destructively to SteerActiveTask (or ReplaceNewTask at conf >= 0.45) instead of silently swallowing them!
         if (chosen == "replace_new_task")
         {
             bool hasClearSwitchOrVerb = InstantMidTaskSwitchRegex.IsMatch(lowerUtterance) ||
-                                        ExplicitImperativeActionRegex.IsMatch(StripNegatedTurkishReportVerbs(lowerUtterance));
+                                        ExplicitImperativeActionRegex.IsMatch(strippedUtterance) ||
+                                        hasClearControlOrAction;
             if (!isTyped && conf < 0.35 && !InstantMidTaskSwitchRegex.IsMatch(lowerUtterance))
+            {
+                if (isCleanLowNoiseSpeech && conf >= 0.20 && semanticWords >= 2 && hasClearControlOrAction)
+                    return MidTaskSpeechAction.SteerActiveTask;
                 return MidTaskSpeechAction.IgnoreNoise;
+            }
             if (!isTyped && conf < 0.55 && !hasClearSwitchOrVerb)
                 return MidTaskSpeechAction.IgnoreNoise;
+            if (!isTyped && conf < 0.45 && !InstantMidTaskSwitchRegex.IsMatch(lowerUtterance) && isCleanLowNoiseSpeech && hasClearControlOrAction)
+                return MidTaskSpeechAction.SteerActiveTask;
             if (isTyped && conf < 0.40 && !hasClearSwitchOrVerb)
                 return MidTaskSpeechAction.SteerActiveTask;
         }
@@ -440,8 +481,9 @@ public sealed class AdaptiveModelRouter
         bool isDirectChatDisplay = IsDirectChatDisplayRequest(userCommand);
         bool hasComplexSignal = !isReadOnlyQuestion && !isDirectChatDisplay && ComplexIndicators.Matches(commandForPositiveSignals).Select(m => m.Value).Distinct().Count() >= 2;
         bool hasLiveLookupSignal = LiveWebLookupIndicators.IsMatch(userCommand);
-        bool hasRoutineSignal = !isReadOnlyQuestion && !isDirectChatDisplay && (asksToInspectTarget || RoutineDesktopIndicators.IsMatch(commandForPositiveSignals) || hasLiveLookupSignal);
-        bool hasChatSignal = isReadOnlyQuestion || isDirectChatDisplay || (ChatOnlyIndicators.IsMatch(userCommand) && !hasRoutineSignal);
+        bool isPureSocialChat = AgentOrchestrator.IsPureSocialOrAcknowledgementChat(userCommand);
+        bool hasRoutineSignal = !isReadOnlyQuestion && !isDirectChatDisplay && !isPureSocialChat && (asksToInspectTarget || RoutineDesktopIndicators.IsMatch(commandForPositiveSignals) || hasLiveLookupSignal);
+        bool hasChatSignal = isReadOnlyQuestion || isDirectChatDisplay || isPureSocialChat || (ChatOnlyIndicators.IsMatch(userCommand) && !hasRoutineSignal);
         if (Regex.IsMatch(userCommand, @"(?i)\b(şimdi buraya ne yazmak istersin|ne düşünüyorsun|ne görüyorsun|what do you see|ne yazmamı önerirsin)\b") &&
             !Regex.IsMatch(userCommand, @"(?i)\b(sonra|ardından|then|ve|and)\b"))
             hasChatSignal = true;

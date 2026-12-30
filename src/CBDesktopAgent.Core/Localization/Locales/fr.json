@@ -348,5 +348,6 @@
   "wiz_ready_body": "Cliquez sur Démarrer pour afficher l'orbe flottant sur votre bureau.\nFaites-le glisser, double-cliquez pour réduire ou appuyez sur Ctrl + Alt + Space pour écrire.",
   "msg_no_progress_with_note": "Aucun progrès supplémentaire n'a pu être vérifié. Dernier état : {0}",
   "msg_no_progress": "Aucun nouveau progrès n'a pu être vérifié.",
-  "msg_verified_notes_label": "Notes vérifiées"
+  "msg_verified_notes_label": "Notes vérifiées",
+  "msg_policy_prompt_rejected": "Cette étape a été bloquée par le filtre de politique d'utilisation du fournisseur ; la tâche a donc été arrêtée. Vous pouvez reformuler votre demande si vous souhaitez réessayer autrement."
 }

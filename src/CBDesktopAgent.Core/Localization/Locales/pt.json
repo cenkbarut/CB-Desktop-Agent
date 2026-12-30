@@ -348,5 +348,6 @@
   "wiz_ready_body": "Clique em Iniciar para abrir a esfera flutuante na área de trabalho.\nArraste para onde quiser ou pressione Ctrl + Alt + Space para comandos escritos.",
   "msg_no_progress_with_note": "Não foi possível verificar mais progresso. Último estado: {0}",
   "msg_no_progress": "Nenhum novo progresso pôde ser verificado.",
-  "msg_verified_notes_label": "Notas verificadas"
+  "msg_verified_notes_label": "Notas verificadas",
+  "msg_policy_prompt_rejected": "Esta etapa foi bloqueada pelo filtro de política de uso do provedor, portanto a tarefa foi interrompida. Reformule sua solicitação se quiser tentar de outra forma."
 }
