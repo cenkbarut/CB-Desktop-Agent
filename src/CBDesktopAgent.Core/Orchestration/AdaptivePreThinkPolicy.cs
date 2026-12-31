@@ -377,6 +377,28 @@ public sealed class AdaptivePreThinkPolicy
         return false;
     }
 
+    internal static bool HasUnseenUiTransitionWait(IReadOnlyList<DesktopAction> actions, double expectedModelLatencyMs)
+    {
+        bool inputMayChangeUi = false;
+        foreach (var action in actions)
+        {
+            switch (action.Type.ToLowerInvariant())
+            {
+                case "wait_for_screen_change":
+                    return true;
+                case "wait" when inputMayChangeUi && action.WaitMs >= expectedModelLatencyMs:
+                    return true;
+                default:
+                    inputMayChangeUi = IsUiTransitionTrigger(action);
+                    break;
+            }
+        }
+        return false;
+    }
+
+    internal static bool IsUiTransitionTrigger(DesktopAction action)
+        => action.Type.ToLowerInvariant() is "click" or "double_click" or "right_click" or "ui_invoke" or "hotkey";
+
     public static PreThinkDecision Evaluate(PreThinkContext ctx)
     {
         if (ctx.PlannedActions == null || ctx.PlannedActions.Count == 0)
@@ -409,7 +431,7 @@ public sealed class AdaptivePreThinkPolicy
         // explicitly waits for an unseen menu/dialog/download to appear; speculating before it renders is doomed!
         // Turn-based strategy games (Chess) and realtime games still preserve full parallel overlap!
         if (!ctx.IsRealtimeGame && !ctx.IsTurnBasedStrategy &&
-            ctx.PlannedActions.Any(a => string.Equals(a.Type, "wait_for_screen_change", StringComparison.OrdinalIgnoreCase)))
+            HasUnseenUiTransitionWait(ctx.PlannedActions, ctx.ModelLatencyMsEstimate ?? ctx.Calibrator?.ModelLatencyMsEwma ?? 2400.0))
             return new(false, 0, 0, 0.0, false, "expected_ui_transition_wait");
 
         // Stability guard

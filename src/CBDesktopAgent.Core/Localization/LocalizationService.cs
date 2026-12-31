@@ -176,6 +176,7 @@ public sealed class LocalizationService
         };
 
         var tokens = System.Text.RegularExpressions.Regex.Matches(text.ToLowerInvariant(), @"[\p{L}']+");
+        var distinctTokens = new HashSet<string>(StringComparer.Ordinal);
         foreach (System.Text.RegularExpressions.Match m in tokens)
         {
             var tok = m.Value.Trim('\'');
@@ -189,6 +190,7 @@ public sealed class LocalizationService
                     scores["tr"] += 3;
                 tok = tok[..apo];
             }
+            if (!distinctTokens.Add(tok)) continue;
             foreach (var kv in LatinLanguageVocab)
             {
                 if (kv.Value.Contains(tok))
@@ -215,7 +217,10 @@ public sealed class LocalizationService
 
         // If tied, prefer fallback if it's one of the tied leaders
         if (bestScore == 0) return fallback;
-        if (bestScore <= secondScore)
+        if (bestScore <= secondScore || (bestLang != fallback && bestScore <= 2 &&
+            LatinLanguageVocab.TryGetValue(bestLang, out var winningVocab) &&
+            distinctTokens.Where(winningVocab.Contains).All(token =>
+                token is "test" or "start" or "ok" or "click" or "pdf" or "excel" or "link" or "video")))
             return fallback;
         return bestLang;
     }

@@ -31,6 +31,7 @@ public sealed class WasapiAudioEngine : IDisposable
     private readonly Queue<byte[]> _preSpeechRing = new();
     private int _preSpeechBytes;
     private int _voicedSpeechBytes;
+    private int _lastVoicedByteOffset;
     private readonly MemoryStream _utteranceBuffer = new(192000);
     private readonly Queue<byte[]> _systemAudioRing = new();
     private int _systemAudioRingBytes;
@@ -698,6 +699,7 @@ public sealed class WasapiAudioEngine : IDisposable
                     if (!HasEnoughVoicedAudio(previousVoicedBytes) && HasEnoughVoicedAudio(_voicedSpeechBytes))
                         emitSpeechStarted = true;
                     _utteranceBuffer.Write(pcm24k, 0, pcm24k.Length);
+                    _lastVoicedByteOffset = (int)_utteranceBuffer.Length;
                     // Cap single utterance at 25 seconds so runaway noise can never stall or waste money
                     if ((now - _speechStartedAt).TotalSeconds >= 25.0)
                         emitUtterance = DequeueSttUtteranceLocked(now, out emitSpeechEndedMs);
@@ -775,7 +777,12 @@ public sealed class WasapiAudioEngine : IDisposable
         long silenceMs = (long)(now - _lastVoiceDetectedAt).TotalMilliseconds;
         bool hasSpeech = HasEnoughVoicedAudio(_voicedSpeechBytes);
         _voicedSpeechBytes = 0;
+        // VAD already waited for the sentence boundary. Retain the end of the
+        // utterance plus a short acoustic tail, without sending the full waiting period.
+        if (hasSpeech)
+            _utteranceBuffer.SetLength(GetSttPayloadLength((int)_utteranceBuffer.Length, _lastVoicedByteOffset));
         var bytes = hasSpeech ? _utteranceBuffer.ToArray() : [];
+        _lastVoicedByteOffset = 0;
         _utteranceBuffer.SetLength(0);
 
         if (!hasSpeech)
@@ -785,6 +792,14 @@ public sealed class WasapiAudioEngine : IDisposable
         }
         endedMs = silenceMs;
         return (bytes, bytes.Length / (TargetSampleRate * 2.0), silenceMs);
+    }
+
+    internal static int GetSttPayloadLength(int capturedBytes, int lastVoicedByteOffset)
+    {
+        const int tailBytes = TargetSampleRate * sizeof(short) * 200 / 1000;
+        return lastVoicedByteOffset is > 0 && lastVoicedByteOffset < capturedBytes
+            ? lastVoicedByteOffset + Math.Min(tailBytes, capturedBytes - lastVoicedByteOffset)
+            : capturedBytes;
     }
 
     internal static bool HasEnoughVoicedAudio(int pcmBytes)

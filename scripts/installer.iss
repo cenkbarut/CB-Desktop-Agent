@@ -1,12 +1,12 @@
-; CB Desktop Agent v2.3.3 — Inno Setup 6 Installer Script
+; CB Desktop Agent v2.3.4 — Inno Setup 6 Installer Script
 ; Developed by Cenk Barut
 
 #define MyAppName "CB Desktop Agent"
 #ifndef MyAppVersion
-  #define MyAppVersion "2.3.3"
+  #define MyAppVersion "2.3.4"
 #endif
 #ifndef MyShortVersion
-  #define MyShortVersion "2.3.3"
+  #define MyShortVersion "2.3.4"
 #endif
 #define MyAppPublisher "Cenk Barut"
 #define MyAppExeName "CBDesktopAgent.exe"
@@ -76,17 +76,17 @@ var
   DataDir: String;
   Choice: Integer;
 begin
-  if CurUninstallStep = usPostUninstall then
+  if (CurUninstallStep = usPostUninstall) and (not UninstallSilent) then
   begin
     DataDir := ExpandConstant('{localappdata}\CBDesktopAgent');
     if DirExists(DataDir) then
     begin
-      Choice := MsgBox(
+      Choice := SuppressibleMsgBox(
         'Kisisel verilerinizi, ayarlarinizi, sifreli API anahtarinizi ve hafiza dosyalarinizi silmek ister misiniz?' + #13#10 +
         'Do you also want to delete your personal settings, encrypted API key, and local memory files?' + #13#10#13#10 +
         'Yes / Evet = Delete personal data' + #13#10 +
         'No / Hayir = Keep personal data',
-        mbConfirmation, MB_YESNO);
+        mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO);
       if Choice = IDYES then
       begin
         DelTree(DataDir, True, True, True);

@@ -45,7 +45,8 @@ public sealed class AgentOrchestrator : IDisposable
 
     private readonly SemaphoreSlim _desktopActionGate = new(1, 1);
     private readonly SemaphoreSlim _dispatch = new(1, 1);
-    private readonly Channel<(byte[] Pcm, double Duration, long Epoch)> _speech = Channel.CreateBounded<(byte[], double, long)>(8);
+    private readonly Channel<(byte[] Pcm, double Duration, long Epoch, long QueuedAt)> _speech =
+        Channel.CreateBounded<(byte[], double, long, long)>(8);
     private readonly Channel<(string Transcript, long Epoch)> _realtimeTranscripts = Channel.CreateBounded<(string, long)>(new BoundedChannelOptions(16)
     {
         SingleReader = true,
@@ -259,7 +260,7 @@ public sealed class AgentOrchestrator : IDisposable
 
     private async Task DrainDiagnosticsLogAsync()
     {
-        var logPath = Path.Combine(AppSettings.GetAppDataRoot(), "diagnostics.log");
+        var logPath = Path.Combine(_memory.AppDataRoot, "diagnostics.log");
         var sb = new StringBuilder();
         try
         {
@@ -364,15 +365,7 @@ public sealed class AgentOrchestrator : IDisposable
             if (!_isDesktopTaskActive) SetState(AgentVisualState.Thinking);
         };
 
-        _realtime.UserTranscriptCompleted += transcript =>
-        {
-            if (_lifetime.IsCancellationRequested || !_settings.MicrophoneEnabled ||
-                _settings.VoiceEngine == VoiceEngineMode.TranscribeStt)
-                return;
-            var cleaned = (transcript ?? string.Empty).Trim();
-            if (cleaned.Length == 0) return;
-            _realtimeTranscripts.Writer.TryWrite((cleaned, Interlocked.Read(ref _epoch)));
-        };
+        _realtime.UserTranscriptCompleted += QueueRealtimeTranscript;
         _realtime.TranscriptionFailedOrEmpty += reason =>
         {
             if (!string.IsNullOrWhiteSpace(reason))
@@ -499,6 +492,16 @@ public sealed class AgentOrchestrator : IDisposable
         await _realtime.ConnectAsync(string.Empty, _lifetime.Token, transcriptOnly: true).ConfigureAwait(false);
     }
 
+    internal void QueueRealtimeTranscript(string? transcript)
+    {
+        if (_lifetime.IsCancellationRequested || !_settings.MicrophoneEnabled ||
+            _settings.VoiceEngine == VoiceEngineMode.TranscribeStt)
+            return;
+        var cleaned = (transcript ?? string.Empty).Trim();
+        if (cleaned.Length == 0) return;
+        _realtimeTranscripts.Writer.TryWrite((cleaned, Interlocked.Read(ref _epoch)));
+    }
+
     private async Task DrainRealtimeTranscriptsAsync()
     {
         try
@@ -516,15 +519,19 @@ public sealed class AgentOrchestrator : IDisposable
                 }
                 LogDiag($"[Realtime Transcript] \"{item.Transcript}\"");
                 HeardTranscriptUpdated?.Invoke(item.Transcript);
-                try
-                {
-                    await SubmitCommandAsync(item.Transcript, InputOrigin.Voice).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException) { }
-                catch (Exception ex) { LogDiag($"[Realtime Transcript Error] {ex.Message}"); }
+                // SubmitCommandAsync arbitrates concurrent user input. Waiting for task completion
+                // here prevents the same transcript channel from delivering a correction or stop.
+                _ = SubmitRealtimeTranscriptAsync(item.Transcript);
             }
         }
         catch (OperationCanceledException) { }
+    }
+
+    private async Task SubmitRealtimeTranscriptAsync(string transcript)
+    {
+        try { await SubmitCommandAsync(transcript, InputOrigin.Voice).ConfigureAwait(false); }
+        catch (OperationCanceledException) { }
+        catch (Exception ex) { LogDiag($"[Realtime Transcript Error] {ex.Message}"); }
     }
 
     internal static List<string> ExtractSttHintsFromUiaTree(string? uiaTree, int maxItems = 6)
@@ -603,7 +610,7 @@ public sealed class AgentOrchestrator : IDisposable
     {
         if (_settings.VoiceEngine != VoiceEngineMode.TranscribeStt || !_settings.MicrophoneEnabled || _lifetime.IsCancellationRequested)
             return;
-        if (!_speech.Writer.TryWrite((pcm, duration, Interlocked.Read(ref _epoch))))
+        if (!_speech.Writer.TryWrite((pcm, duration, Interlocked.Read(ref _epoch), Stopwatch.GetTimestamp())))
         {
             AssistantStreamUpdated?.Invoke(L("msg_audio_queue_full"), true);
             LogDiag("[STT] Pending audio limit reached.");
@@ -617,6 +624,7 @@ public sealed class AgentOrchestrator : IDisposable
             await foreach (var sample in _speech.Reader.ReadAllAsync(_lifetime.Token))
             {
                 if (sample.Epoch != Interlocked.Read(ref _epoch) || !_settings.MicrophoneEnabled) continue;
+                _metrics.RecordMs("stt_queue_wait", Stopwatch.GetElapsedTime(sample.QueuedAt).TotalMilliseconds);
                 await HandleSttUtteranceAsync(sample.Pcm, sample.Duration, sample.Epoch).ConfigureAwait(false);
             }
         }
@@ -647,7 +655,9 @@ public sealed class AgentOrchestrator : IDisposable
         try
         {
             if (!_isDesktopTaskActive) SetState(AgentVisualState.Thinking);
+            var hintsStarted = Stopwatch.GetTimestamp();
             string dynHints = BuildDynamicSttHints();
+            _metrics.RecordMs("stt_hint_build", Stopwatch.GetElapsedTime(hintsStarted).TotalMilliseconds);
             var stt = await _transcribe.TranscribePcm24kAsync(pcmBytes, "voice-stt", dynamicContextHints: dynHints, ct: _lifetime.Token).ConfigureAwait(false);
             if (epoch != Interlocked.Read(ref _epoch) || !_settings.MicrophoneEnabled) return;
             _metrics.RecordMs("stt_transcribe", stt.LatencyMs);
@@ -1055,6 +1065,22 @@ public sealed class AgentOrchestrator : IDisposable
     internal static string? ExtractPositiveActionWithProhibitionConstraint(string userCommand)
     {
         if (string.IsNullOrWhiteSpace(userCommand)) return null;
+
+        // A complete positive request can be followed by a separate prohibition, including
+        // after a list of sources or several paragraphs. Preserve the complete request prefix.
+        var trailingRestriction = Regex.Match(userCommand,
+            @"(?im)(?:^|(?<=[.!?;])\s+)(?:but\s+|ama\s+)?(?:do\s+not|don['\u2019]t|never|sak\u0131n)\s+\S",
+            RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100));
+        if (trailingRestriction.Success && trailingRestriction.Index > 0)
+        {
+            string prefix = userCommand[..trailingRestriction.Index].TrimEnd();
+            if (!ActionSafetyPolicy.IsExplicitNegationCommand(prefix) &&
+                Regex.IsMatch(prefix,
+                    @"(?i)\b(?:research|read|compare|find|collect|compile|create|write|save|open|show|prepare|verify|export|build|update|ara\u015ft\u0131r\w*|oku\w*|haz\u0131rla\w*|kaydet\w*|g\u00f6ster\w*)\b",
+                    RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100)))
+                return prefix;
+        }
+
         var allowed = Regex.Match(userCommand, @"(?i)\b(?:sadece|yalnızca|instead|only)\s+(.+)$");
         if (!allowed.Success)
             allowed = Regex.Match(userCommand, @"(?i)^(.+?\b(?:yaz\w*|hazırla\w*|aktar\w*|kopyala\w*|koy\w*|ekle\w*|doldur\w*|yapıştır\w*|bırak\w*|aç\w*|göster\w*|seç\w*|bitir\w*|tamamla\w*|oyna\w*|raporla\w*|kaydet\w*|düzenle\w*|sırala\w*|araştır\w*|söyle\w*|de\b|write|draft|paste|type|open|finish|complete|play|report|save|edit|say)\b[^;]*?)\s*(?:[.,;?!]+\s*(?:ama|fakat|ancak|but)?|\s+(?:ama|fakat|ancak|ve|but))\s+[^.!?]{0,80}?\b(?:gönderme|iletme|silme|paylaşma|yayınlama|basma|tıklama|yapma|dokunma|bozma|değiştirme|açma|kapatma|don'?t\s+\w+|do\s+not\s+\w+)\b.*$");
@@ -1110,7 +1136,7 @@ public sealed class AgentOrchestrator : IDisposable
             return (true, null);
 
         // Urgent repeated / emphatic multi-phrase stop ("Dur dur.", "Neyse dur bekle.", "Tam vazgeçtim, durur musun?", "Ya niye durdun ki? Neyse dur ya.", "Never mind, stop please.") -> instant <1ms $0 stop!
-        if (Regex.IsMatch(normStop, @"^(?:(?:tamam|tam|hayır|hayir|neyse|lütfen|kanka|abi|ya|hadi|kendine|artık|diyorum|yapmana|gerek|yok|bunu|never\s*mind|forget\s+it|ok|okay|hey|please)\s+){0,5}(?:dur(?:ur\s*musun|abilir\s*misin|ya)?|durdur(?:ur\s*musun)?|bekle|bırak|yeter|yeterli|iptal|vazgeç(?:tim)?|stop|stopp|cancel|abort)(?:\s+(?:dur(?:ur\s*musun|abilir\s*misin)?|durdur(?:ur\s*musun)?|bekle|bırak|yeter|yeterli|artık|lütfen|kanka|ya|diyorum|yapmana|gerek|yok|kendine|tamam|neyse|stop|stopp|cancel|please|now|it)){0,12}$") ||
+        if (Regex.IsMatch(normStop, @"^(?:(?:tamam|tam|lan|hayır|hayir|neyse|lütfen|kanka|abi|ya|hadi|kendine|artık|diyorum|yapmana|gerek|yok|bunu|never\s*mind|forget\s+it|ok|okay|hey|please)\s+){0,5}(?:dur(?:ur\s*musun|abilir\s*misin|ya)?|durdur(?:ur\s*musun)?|bekle|bırak|yeter|yeterli|iptal|vazgeç(?:tim)?|stop|stopp|cancel|abort)(?:\s+(?:dur(?:ur\s*musun|abilir\s*misin)?|durdur(?:ur\s*musun)?|bekle|bırak|yeter|yeterli|artık|lütfen|kanka|ya|diyorum|yapmana|gerek|yok|kendine|tamam|neyse|stop|stopp|cancel|please|now|it)){0,12}$") ||
             Regex.IsMatch(normStop, @"(?:^|\s)(?:neyse\s+dur(?:\s+ya)?|tam\s+vazgeçtim\s+dur(?:ur\s*musun)?|vazgeçtim\s+dur(?:ur\s*musun)?)$"))
             return (true, null);
 
@@ -1157,6 +1183,25 @@ public sealed class AgentOrchestrator : IDisposable
         if (origin == InputOrigin.SystemAudioContext || string.IsNullOrWhiteSpace(userCommand) || _lifetime.IsCancellationRequested)
             return history;
 
+        var stopIntent = ParseStopOrCompoundCommand(userCommand);
+        bool stoppedBeforeAccounting = false;
+        if (stopIntent is { IsStop: true, FollowupCommand: null })
+        {
+            lock (_diagLock)
+            {
+                stoppedBeforeAccounting = _osApprovalWakeTcs == null && _pendingOsApproval == null &&
+                    _pendingActionConfirmation is not { Decision.Task.IsCompleted: false } &&
+                    _pendingSelfShutdown is not { Decision.Task.IsCompleted: false } &&
+                    _pendingPcPower is not { Decision.Task.IsCompleted: false } &&
+                    _takeoverResumeTcs is not { Task.IsCompleted: false };
+            }
+            if (stoppedBeforeAccounting)
+            {
+                StopCurrentTaskGracefully(quiet: true);
+                _metrics.RecordMs("stop_dispatched", sw.Elapsed.TotalMilliseconds);
+            }
+        }
+
         // Reconcile triggering voice STT usage row(s) directly to this spawned task_id so FinalizeTask reports
         // 100% end-to-end cost (STT + Decisions + Responses) with zero orphaned "voice-stt" spend!
         if (sttUsageIds is { Count: > 0 })
@@ -1185,6 +1230,9 @@ public sealed class AgentOrchestrator : IDisposable
                 SetState(_settings.MicrophoneEnabled ? AgentVisualState.Listening : AgentVisualState.Idle);
             return history;
         }
+
+        if (stoppedBeforeAccounting)
+            return Finish("local-stop-override", TL("msg_task_stopped"), true);
 
         // Pending OS (UAC / Elevated App) approval wake-up or fast-path resume (0ms, bypasses Decisions API!)
         PendingOsApprovalCheckpoint? pendingOs = null;
@@ -1566,7 +1614,7 @@ public sealed class AgentOrchestrator : IDisposable
             }
         }
 
-        var (stop, next) = ParseStopOrCompoundCommand(userCommand);
+        var (stop, next) = stopIntent;
         if (stop)
         {
             StopCurrentTaskGracefully(quiet: true);
@@ -2169,6 +2217,7 @@ public sealed class AgentOrchestrator : IDisposable
         string preThinkBaseRespId = string.Empty;
         string? preThinkEffort = null;
         string? activeChainEffort = null;
+        string? chainRequestEffort = null;
         bool activeChainEffortInitialized = false;
         var recentCoreSignatures = new Queue<string>();
         var recentPointClicks = new List<(int X, int Y, int Step)>();
@@ -2219,6 +2268,13 @@ public sealed class AgentOrchestrator : IDisposable
         int pingPongWarnings = 0;
         int sameCoreSigStreak = 0;
         long lastTurnInputTokens = 0;
+        long chainBaseInputTokens = 0;
+        var recentModelSteps = new List<string>();
+        var webReads = new WebReadSession();
+        var webPagesInChain = new HashSet<(string Url, int Offset)>();
+        var unavailableRequestedSources = new HashSet<string>(StringComparer.Ordinal);
+        var taskWrittenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        bool lastBatchWasRoutine = false;
         bool skipRedundantImageNextTurn = false;
         bool lastTurnHadMouseClick = true;
         string? lastSentUiaTree = null;
@@ -2356,13 +2412,16 @@ public sealed class AgentOrchestrator : IDisposable
             preThinkEffort = null;
             prevResponseId = null;
             pendingToolOutputs = null;
+            webPagesInChain.Clear();
             lastSentUiaTree = null;
             lastSentOpenWindows = null;
             skipRedundantImageNextTurn = false;
             lastTurnInputTokens = 0;
+            chainBaseInputTokens = 0;
             stepsSinceCompaction = 0;
             activeChainEffortInitialized = false;
             activeChainEffort = null;
+            chainRequestEffort = null;
         }
 
         if (continuousLoop)
@@ -2497,20 +2556,14 @@ public sealed class AgentOrchestrator : IDisposable
 
             // Adaptive Smart Compaction (cache-preserving!):
             // - Protects OpenAI prompt caching by keeping high-cache chains alive (14-16 steps) and compacting primarily
-            //   on actual token growth (26k/32k) instead of wasteful fixed 5-step resets in Turbo Mode!
+            //   on actual token growth relative to the fresh prompt size.
             bool isLongDocOrResearch = IsLongDocumentOrResearchGoal(originalGoal);
             bool isTurnBasedStrategy = IsTurnBasedStrategyOrBoardGame(currentSnap.ActiveWindowTitle, originalGoal);
             int compactEvery = GetCompactionIntervalSteps(continuousLoop, turboMode, isLongDocOrResearch, isTurnBasedStrategy);
-            long compactTokenLimit = isTurnBasedStrategy ? 28_000 : 24_000;
+            long compactTokenLimit = ComputeChainTokenLimit(chainBaseInputTokens, isTurnBasedStrategy);
             if (ShouldCompactResponseChain(step, stepsSinceCompaction, compactEvery, lastTurnInputTokens, prevResponseId != null, compactTokenLimit, minStepsBeforeTokenCompaction: 3))
             {
                 long preResetInputTokens = lastTurnInputTokens;
-                if (taskNotes.Count == 0 && history.StepsExecuted.Count > 0)
-                {
-                    var recentOk = history.StepsExecuted.Where(s => s.Contains("OK:")).TakeLast(3).ToList();
-                    if (recentOk.Count > 0)
-                        AppendTaskNote($"Auto-checkpoint before step {step}: {string.Join(" | ", recentOk)}");
-                }
                 ResetChainForFreshContext();
                 LogDiag($"[Compaction] Reset response chain at step {step} (every={compactEvery}, lastIn={preResetInputTokens}) with pinned Master Goal + {taskNotes.Count} scratchpad note(s).");
             }
@@ -2533,6 +2586,10 @@ public sealed class AgentOrchestrator : IDisposable
             }
             if (freshSteering is { Count: > 0 })
             {
+                webReads.Clear();
+                webPagesInChain.Clear();
+                // Keep previous failures until new observations fix them, but let a new
+                // scope remove an earlier URL from the set that can block completion.
                 liveSteering = string.Join(" | ", freshSteering);
                 foreach (var dirItem in freshSteering)
                 {
@@ -2597,7 +2654,7 @@ public sealed class AgentOrchestrator : IDisposable
             string? activeObstacleForTurn = obstacleNote;
             string? contractChecklist = goalContract.HasTrackableDeliverables ? goalContract.FormatPromptChecklist() : null;
             var turnPrompt = BuildUserTurnPrompt(
-                userCommand, currentSnap, memorySnippet, includeUiaTree: true, stepIndex: step, history.StepsExecuted,
+                userCommand, currentSnap, memorySnippet, includeUiaTree: true, stepIndex: step, recentModelSteps,
                 continuousLoopMode: continuousLoop, obstacleNote: obstacleNote, liveSteering: liveSteering,
                 isChainedTurn: isChainedTurn, taskNotes: taskNotes,
                 lastSentUiaTree: ref lastSentUiaTree, lastSentOpenWindows: ref lastSentOpenWindows,
@@ -2606,6 +2663,17 @@ public sealed class AgentOrchestrator : IDisposable
                 responseLanguage: turnLang, recentReadExcerpts: recentReadExcerpts,
                 appSkill: activeAppSkill,
                 goalContractChecklist: contractChecklist);
+            var targetArtifact = goalContract.ExplicitTargetPath;
+            if (targetArtifact != null && File.Exists(targetArtifact))
+            {
+                var observed = goalContract.VerifyCompletionEvidence(null, null, null, goalContract.CreatedAtUtc,
+                    GoalContractDirectoryResolverForTest, taskWrittenPaths);
+                if (observed is { Passed: true, VerifiedArtifactPath: not null })
+                {
+                    string notice = $"VERIFIED_ARTIFACT: The requested file exists at '{observed.VerifiedArtifactPath}' and passed local format checks. Use the on-disk evidence when a UI status has changed; verify remaining content or task requirements separately.";
+                    turnPrompt += "\n" + notice;
+                }
+            }
             obstacleNote = null;
             // ALWAYS reset overlay text cleanly on each new step so old step status lines NEVER stack and bloat the box!
             bool resetNext = true;
@@ -2636,6 +2704,7 @@ public sealed class AgentOrchestrator : IDisposable
             // - Locks effort CONSTANT across the entire previous_response_id chain (eliminates medium<->low KV cache thrashing!).
             // - Escalates "low" -> "medium" cleanly ONLY on real obstacle/failure/new strategic context, resetting chain so
             //   we never suffer N-2 cache misses!
+            bool canUpdateChainEffort = !isTerraActive && ResponsesClient.SupportsChainEffortUpdate(activeModel, _settings.OpenAiBaseUrl);
             if (!activeChainEffortInitialized || string.IsNullOrWhiteSpace(prevResponseId))
             {
                 activeChainEffort = SelectInitialChainEffort(
@@ -2650,7 +2719,7 @@ public sealed class AgentOrchestrator : IDisposable
                     repeatedSignatureCount: repeatedSignatureCount);
                 activeChainEffortInitialized = true;
             }
-            else if (string.Equals(activeChainEffort, "low", StringComparison.OrdinalIgnoreCase) &&
+            else if (!canUpdateChainEffort && string.Equals(activeChainEffort, "low", StringComparison.OrdinalIgnoreCase) &&
                      (consecutiveNoEffect >= 2 || consecutiveFailures > 0 || repeatedSignatureCount > 0 ||
                       isTurnBasedStrategy || isReadingOrStroopTask || isTerraActive || isStaticDecisionMoment))
             {
@@ -2660,14 +2729,14 @@ public sealed class AgentOrchestrator : IDisposable
                 activeChainEffortInitialized = true;
                 isChainedTurn = false;
                 turnPrompt = BuildUserTurnPrompt(
-                    userCommand, currentSnap, memorySnippet, includeUiaTree: true, stepIndex: step, history.StepsExecuted,
+                    userCommand, currentSnap, memorySnippet, includeUiaTree: true, stepIndex: step, recentModelSteps,
                     continuousLoopMode: continuousLoop, obstacleNote: activeObstacleForTurn, liveSteering: liveSteering,
                     isChainedTurn: false, taskNotes: taskNotes,
                     lastSentUiaTree: ref lastSentUiaTree, lastSentOpenWindows: ref lastSentOpenWindows,
                     precomputedOpenWindows: precomputedOpenWindows,
                     activeDirectives: activeDirectives, gamePlaybook: activeGamePlaybook,
                     responseLanguage: turnLang, recentReadExcerpts: recentReadExcerpts,
-                    appSkill: activeAppSkill);
+                    appSkill: activeAppSkill, goalContractChecklist: contractChecklist);
             }
 
             var (effortOverride, adaptiveImageDetail, _) = ComputeAdaptiveStepProfile(
@@ -2688,6 +2757,16 @@ public sealed class AgentOrchestrator : IDisposable
                 stickyChainEffort: activeChainEffort,
                 hasActiveChain: !string.IsNullOrWhiteSpace(prevResponseId),
                 stickyProfileManaged: true);
+            // A compacted prompt and a pure tool-result turn both keep the previous task state;
+            // lower effort requires a successful mechanical step, not just a long-running goal.
+            if (canUpdateChainEffort && step > 1)
+            {
+                bool uncertainty = activeObstacleForTurn != null || liveSteering != null || isTurnBasedStrategy ||
+                    isReadingOrStroopTask || isStaticDecisionMoment || consecutiveNoEffect > 0 ||
+                    consecutiveFailures > 0 || repeatedSignatureCount > 0;
+                effortOverride = SelectChainedTurnEffort(effortOverride, lastBatchWasRoutine,
+                    uncertainty, isLongDocOrResearch);
+            }
             int maxTurnActions = (turboMode || continuousLoop) ? 16 : 12;
             bool useHighDetail = string.Equals(adaptiveImageDetail, "high", StringComparison.OrdinalIgnoreCase);
             // Skip re-attaching an unchanged screenshot right after a pure local file/clipboard/web-fetch tool step inside a chained Luna turn
@@ -2797,7 +2876,9 @@ public sealed class AgentOrchestrator : IDisposable
                             turn = pipeTurn;
                             currentSnap = pipeSnap;
                             // Keep activeChainEffort strictly aligned with the consumed plan's actual effort (zero low<->medium drift!)
-                            activeChainEffort = preThinkEffort;
+                            effortOverride = preThinkEffort;
+                            if (!preThinkUsedPrevRespId)
+                                chainRequestEffort = preThinkEffort ?? _settings.ReasoningEffort;
                             activeChainEffortInitialized = true;
                             preWaitSw.Stop();
                             long savedMs = Math.Max(0, pipeTurn.TotalLatencyMs - preWaitSw.ElapsedMilliseconds);
@@ -2908,7 +2989,9 @@ public sealed class AgentOrchestrator : IDisposable
                         turnCts.Token,
                         reasoningEffortOverride: effortOverride,
                         maxActionsPerTurn: maxTurnActions,
-                        imageDetailOverride: useHighDetail ? "high" : "auto", responseLanguage: turnLang).ConfigureAwait(false);
+                        imageDetailOverride: useHighDetail ? "high" : "auto", responseLanguage: turnLang,
+                        useChainEffortUpdate: canUpdateChainEffort, previousChainEffort: activeChainEffort,
+                        chainRequestEffort: chainRequestEffort).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (!ct.IsCancellationRequested)
                 {
@@ -2953,6 +3036,8 @@ public sealed class AgentOrchestrator : IDisposable
             history.ModelCallCount++;
             history.EstimatedCostUsd += turn.Usage?.EstimatedCostUsd ?? 0m;
             lastTurnInputTokens = turn.Usage?.InputTokens ?? lastTurnInputTokens;
+            if (chainBaseInputTokens == 0 && string.IsNullOrWhiteSpace(prevResponseId))
+                chainBaseInputTokens = lastTurnInputTokens;
             if (turn.Success && turn.TotalLatencyMs > 0)
                 _executionCalibrator.RecordModelLatency(turn.TotalLatencyMs);
             _metrics.RecordMs(activeModel.Contains("terra", StringComparison.OrdinalIgnoreCase) ? "terra_inference" : "luna_inference", turn.TotalLatencyMs);
@@ -3023,7 +3108,10 @@ public sealed class AgentOrchestrator : IDisposable
 
             consecutiveToolFormatErrors = 0;
             consecutiveTransientStreamErrors = 0;
+            if (string.IsNullOrWhiteSpace(prevResponseId))
+                chainRequestEffort = effortOverride ?? _settings.ReasoningEffort;
             prevResponseId = turn.ResponseId;
+            activeChainEffort = effortOverride;
             pendingToolOutputs = null;
             AppendTaskNote(turn.ProgressNote);
             foreach (var aNote in turn.PlannedActions.Where(a => !string.IsNullOrWhiteSpace(a.ProgressNote)))
@@ -3244,7 +3332,8 @@ public sealed class AgentOrchestrator : IDisposable
                 }
 
                 // Anti-hallucination guard: never let mark_task_complete claim victory right after an unresolved hard action error!
-                if (turn.TaskCompleted && lastBatchHadHardError && narrationNudgeCount < 2 && !ct.IsCancellationRequested)
+                if (turn.TaskCompleted && lastBatchHadHardError && !lastBatchErrorWasRecoverableSourceBlock &&
+                    narrationNudgeCount < 2 && !ct.IsCancellationRequested)
                 {
                     narrationNudgeCount++;
                     LogDiag($"[Verification Guard] Step {step}: blocked mark_task_complete right after hard action error (nudge #{narrationNudgeCount}).");
@@ -3286,16 +3375,19 @@ public sealed class AgentOrchestrator : IDisposable
                 bool modelClaimedCompleted = turn.TaskCompleted &&
                     (string.IsNullOrWhiteSpace(turn.CompletionOutcome) ||
                      string.Equals(turn.CompletionOutcome, "completed", StringComparison.OrdinalIgnoreCase));
-                if (modelClaimedCompleted && !lastBatchHadHardError && !detectedAppEditLockThisTask &&
-                    evidenceGateRetries < 2 && !ct.IsCancellationRequested)
+                EvidenceVerificationResult? completionEvidence = null;
+                if (modelClaimedCompleted && !ct.IsCancellationRequested &&
+                    (goalContract.RequiresFileEvidence || (!lastBatchHadHardError && !detectedAppEditLockThisTask)))
                 {
                     var evidence = goalContract.VerifyCompletionEvidence(
                         turn.CompletionSummary,
                         currentSnap.OcrSummary,
                         _uiaCache.Tree,
                         goalContract.CreatedAtUtc,
-                        GoalContractDirectoryResolverForTest);
-                    if (!evidence.Passed)
+                        GoalContractDirectoryResolverForTest,
+                        taskWrittenPaths);
+                    completionEvidence = evidence;
+                    if (!evidence.Passed && evidenceGateRetries < 2 && !detectedAppEditLockThisTask)
                     {
                         evidenceGateRetries++;
                         LogDiag($"[Evidence Gate] Step {step}: rejected premature completed ({evidence.DefectCode}, retry #{evidenceGateRetries}).");
@@ -3390,9 +3482,20 @@ public sealed class AgentOrchestrator : IDisposable
                     unverifiedZeroProgress,
                     answeredPureQuestion || cleanDirectChatReply || verifiedStepsDirectReply,
                     recoverableSourceErrorOnly: isQuestionOrLookupGoal && lastBatchErrorWasRecoverableSourceBlock);
-                history.Outcome = honestOutcome;
-                history.Succeeded = honestOutcome == TaskOutcome.Completed;
-                history.StatusSummary = history.Succeeded
+                // A retry budget controls recovery calls, never the evidence required for success.
+                if (honestOutcome == TaskOutcome.Completed && completionEvidence == null && goalContract.RequiresFileEvidence)
+                    completionEvidence = goalContract.VerifyCompletionEvidence(candidateSummary, currentSnap.OcrSummary,
+                        _uiaCache.Tree, goalContract.CreatedAtUtc, GoalContractDirectoryResolverForTest, taskWrittenPaths);
+                var unresolvedRequestedSources = unavailableRequestedSources.Where(url =>
+                    userCommand.Contains(url, StringComparison.Ordinal)).ToArray();
+                bool sourceEvidenceMissing = goalContract.RequiresSources && unresolvedRequestedSources.Length > 0 &&
+                    honestOutcome == TaskOutcome.Completed;
+                bool deliveryUnverified = completionEvidence is { Passed: false };
+                history.Outcome = deliveryUnverified ? TaskOutcome.Unverified : sourceEvidenceMissing ? TaskOutcome.Partial : honestOutcome;
+                history.Succeeded = history.Outcome == TaskOutcome.Completed;
+                history.StatusSummary = deliveryUnverified ? TL("msg_result_unverified") : sourceEvidenceMissing
+                    ? $"{candidateSummary}\n{TL("msg_result_unverified")} {string.Join(", ", unresolvedRequestedSources)}"
+                    : history.Succeeded
                     ? (turn.CompletionSummary ?? (!string.IsNullOrEmpty(turn.AssistantText) ? turn.AssistantText : TL("msg_task_done")))
                     : (turn.TaskCompleted && !string.IsNullOrWhiteSpace(turn.CompletionSummary)
                         ? turn.CompletionSummary!
@@ -3616,6 +3719,7 @@ public sealed class AgentOrchestrator : IDisposable
                 var capturedStep = step + 1;
                 var capturedMaxActions = maxTurnActions;
                 var capturedPrevRespId = preThinkUsedPrevRespId ? turn.ResponseId : null;
+                var capturedRequestEffort = chainRequestEffort;
                 var capturedChainEffort = activeChainEffort; // Chain-consistent reasoning effort -> zero KV cache thrashing!
                 var capturedPriorOutputs = (preThinkUsedPrevRespId && turn.ToolCallIds.Count > 0)
                     ? turn.ToolCallIds.Select(id => new ToolCallOutputItem(id, $"[S{step}/AsyncInFlight] Executing safe batch: {plannedSummary}.", false)).ToList()
@@ -3628,11 +3732,13 @@ public sealed class AgentOrchestrator : IDisposable
                 {
                     await Task.Delay(leadDelayMs, capturedCts.Token).ConfigureAwait(false);
                     capturedCts.Token.ThrowIfCancellationRequested();
+                    long captureStartEpoch = _screen.CurrentScreenState.Epoch;
                     var liveSnap = await _screen.CaptureNowAsync(includeOcr: false, ct: capturedCts.Token).ConfigureAwait(false);
                     if (liveSnap == null || (preHwnd != IntPtr.Zero && liveSnap.ActiveWindowHandle != preHwnd))
                         throw new OperationCanceledException();
+                    capturedCts.Token.ThrowIfCancellationRequested();
                     _executionCalibrator.RecordCaptureOverhead(liveSnap.CaptureDurationMs);
-                    preThinkCapturedScreenEpoch = _screen.CurrentScreenState.Epoch;
+                    preThinkCapturedScreenEpoch = captureStartEpoch;
                     string? dUia = null, dWin = null;
                     var prePrompt = BuildUserTurnPrompt(
                         capturedGoal, liveSnap, memorySnippet, includeUiaTree: !capturedRealtime, stepIndex: capturedStep,
@@ -3640,11 +3746,12 @@ public sealed class AgentOrchestrator : IDisposable
                         obstacleNote: capturedRealtime
                             ? $"REALTIME_GAME_PIPELINE: Currently finishing [{plannedSummary}]. Plan the NEXT smooth continuous maneuver immediately from this live frame!"
                             : $"ASYNC_PRETHINK_PIPELINE: Currently finishing safe batch [{plannedSummary}]. Prepare the NEXT verified conditional step(s) from this live frame (use expected_effect for multi-step chains; never assume unseen outcomes)!",
-                        liveSteering: null, isChainedTurn: preThinkUsedPrevRespId, taskNotes: capturedNotes,
+                        liveSteering: null, isChainedTurn: capturedPrevRespId != null, taskNotes: capturedNotes,
                         lastSentUiaTree: ref dUia, lastSentOpenWindows: ref dWin,
                         activeDirectives: capturedDirectives, gamePlaybook: capturedPlaybook, responseLanguage: turnLang,
-                        appSkill: capturedAppSkill);
-                    RecordPromptTokenBreakdown(history.PromptTokenBreakdown, prePrompt, liveSnap, capturedPriorOutputs, preThinkUsedPrevRespId, isPreThink: true);
+                        appSkill: capturedAppSkill, speculative: true);
+                    capturedCts.Token.ThrowIfCancellationRequested();
+                    RecordPromptTokenBreakdown(history.PromptTokenBreakdown, prePrompt, liveSnap, capturedPriorOutputs, capturedPrevRespId != null, isPreThink: true);
                     Volatile.Write(ref _activePreThinkHttpDispatched, 1);
                     var pipeResult = await _responses.RunTurnAsync(
                         capturedModel,
@@ -3659,7 +3766,9 @@ public sealed class AgentOrchestrator : IDisposable
                         ct: capturedCts.Token,
                         reasoningEffortOverride: capturedChainEffort,
                         maxActionsPerTurn: capturedMaxActions,
-                        imageDetailOverride: "auto", responseLanguage: turnLang).ConfigureAwait(false);
+                        imageDetailOverride: "auto", responseLanguage: turnLang,
+                        useChainEffortUpdate: canUpdateChainEffort, previousChainEffort: capturedChainEffort,
+                        chainRequestEffort: capturedRequestEffort).ConfigureAwait(false);
                     return (pipeResult, liveSnap);
                 }, capturedCts.Token);
             }
@@ -3669,10 +3778,18 @@ public sealed class AgentOrchestrator : IDisposable
             var batchSw = Stopwatch.StartNew();
             try
             {
+                if (!continuousLoop && !isRealtimeGameTurn && !isTurnBasedStrategy &&
+                    preThinkDecision.Reason == "expected_ui_transition_wait")
+                {
+                    var waitBudget = ShortenImplicitTransitionWaits(turn.PlannedActions, userCommand,
+                        _executionCalibrator.ModelLatencyMsEwma);
+                    if (waitBudget.HasValue)
+                        LogDiag($"[Wait] Adaptive re-inspection budget {waitBudget.Value}ms for an implicit UI transition.");
+                }
                 batchResults = await _computerUse.ExecuteBatchAsync(turn.PlannedActions, currentSnap,
                     RequestUserConfirmationAsync, msg => { AssistantStreamUpdated?.Invoke(msg, true); return Task.CompletedTask; },
                     batch.Token, userTaskContext: userCommand, turboMode: turboMode || continuousLoop,
-                    responseLanguage: turnLang).ConfigureAwait(false);
+                    responseLanguage: turnLang, webReads: webReads).ConfigureAwait(false);
             }
             finally
             {
@@ -3729,14 +3846,38 @@ public sealed class AgentOrchestrator : IDisposable
                 return $"{prefix} {(r.Success ? "OK" : "ERR")}: {r.Message}";
             }).ToList();
             history.StepsExecuted.AddRange(stepResultLines.Select(line => FormatPersistedStepLine(line)));
+            lastBatchWasRoutine = IsRoutineExecutionBatch(turn.PlannedActions, batchResults);
+            var modelResultLines = batchResults.Select(FormatModelActionResult).ToList();
+            for (int i = 0; i < modelResultLines.Count && i < turn.PlannedActions.Count; i++)
+            {
+                var action = turn.PlannedActions[i];
+                if (action.Type == "fetch_web_page")
+                {
+                    string url = WebReadSession.GetUrl(action);
+                    if (batchResults[i].Success)
+                    {
+                        unavailableRequestedSources.Remove(url);
+                        int offset = Math.Max(0, action.Offset ?? 0);
+                        bool firstDelivery = webPagesInChain.Add((url, offset));
+                        if (batchResults[i].ReusedObservation && !firstDelivery && !string.IsNullOrEmpty(prevResponseId))
+                            modelResultLines[i] = $"OK: Already read this public page at offset {offset} in this chain. Reuse the earlier result, or use mode=refresh if the page may have changed.";
+                    }
+                    else if (Uri.TryCreate(url, UriKind.Absolute, out _) && !batchResults[i].Blocked &&
+                             IsRecoverableSourceFetchError(batchResults[i]) && userCommand.Contains(url, StringComparison.Ordinal))
+                        unavailableRequestedSources.Add(url);
+                }
+                // Keep bulk source data in its dedicated excerpt store and avoid replaying it as an action.
+                var brief = action.Type is "fetch_web_page" or "read_text_file" or "read_clipboard"
+                    ? $"{action.Type}: {(batchResults[i].Success ? "read" : "failed")}"
+                    : $"{action.Type}: {modelResultLines[i]}";
+                recentModelSteps.Add(FormatPersistedStepLine(brief, 180));
+            }
+            if (recentModelSteps.Count > 6)
+                recentModelSteps.RemoveRange(0, recentModelSteps.Count - 6);
             lock (_diagLock)
             {
-                foreach (var sl in stepResultLines)
-                {
-                    _liveRecentStepsSnapshot.Add(FormatPersistedStepLine(sl, 200));
-                    while (_liveRecentStepsSnapshot.Count > 6)
-                        _liveRecentStepsSnapshot.RemoveAt(0);
-                }
+                _liveRecentStepsSnapshot.Clear();
+                _liveRecentStepsSnapshot.AddRange(recentModelSteps);
             }
 
             // Auto-record verified local file & tab milestones into taskNotes and update lockedTaskHwnd on intentional window switches!
@@ -3745,7 +3886,12 @@ public sealed class AgentOrchestrator : IDisposable
                 if (!batchResults[rIdx].Success) continue;
                 var actType = turn.PlannedActions[rIdx].Type;
                 if (actType == "write_text_file")
+                {
+                    var writtenPath = turn.PlannedActions[rIdx].AppOrPath;
+                    if (!string.IsNullOrWhiteSpace(writtenPath))
+                        taskWrittenPaths.Add(writtenPath);
                     AppendTaskNote($"S{step}: {batchResults[rIdx].Message}");
+                }
                 else if (actType == "read_text_file")
                 {
                     AppendTaskNote($"S{step}: Read '{turn.PlannedActions[rIdx].AppOrPath}' (lines {turn.PlannedActions[rIdx].StartLine ?? 1}+).");
@@ -3755,8 +3901,9 @@ public sealed class AgentOrchestrator : IDisposable
                 {
                     var message = batchResults[rIdx].Message;
                     int markerEnd = message.IndexOf('\n');
-                    AppendTaskNote($"S{step}: Read web source {message[..(markerEnd >= 0 ? markerEnd : Math.Min(350, message.Length))]}");
-                    AppendReadExcerpt($"web:{turn.PlannedActions[rIdx].Url ?? turn.PlannedActions[rIdx].AppOrPath ?? $"S{step}"}", message);
+                    if (!batchResults[rIdx].ReusedObservation)
+                        AppendTaskNote($"S{step}: Read web source {message[..(markerEnd >= 0 ? markerEnd : Math.Min(350, message.Length))]}");
+                    AppendReadExcerpt($"web:{turn.PlannedActions[rIdx].Url ?? turn.PlannedActions[rIdx].AppOrPath ?? $"S{step}"}@{turn.PlannedActions[rIdx].Offset ?? 0}", message);
                 }
                 else if (actType == "read_clipboard")
                 {
@@ -3973,11 +4120,14 @@ public sealed class AgentOrchestrator : IDisposable
                     a.Type is "ui_invoke" or "ui_set_value" or "media_state" or "volume_up" or "volume_down" or
                     "volume_mute" or "set_volume" or "maximize_window" or "focus_window" or "browser_tabs" or
                     "fetch_web_page" or "list_directory" or "read_text_file" or "write_text_file" or "read_clipboard" or "copy_latest_download");
-            if (batchResults.Any(r => r.Success))
+            bool newProgress = batchResults.Any(r => r.Success && !r.ReusedObservation);
+            if (newProgress)
                 successfulStepsInTask++;
             lastBatchHadHardError = batchResults.Any(IsHardActionError);
             lastBatchErrorWasRecoverableSourceBlock = lastBatchHadHardError &&
-                batchResults.Where(IsHardActionError).All(IsRecoverableSourceFetchError);
+                batchResults.Select((result, index) => (result, index)).Where(item => IsHardActionError(item.result))
+                    .All(item => item.index < turn.PlannedActions.Count && turn.PlannedActions[item.index].Type == "fetch_web_page" &&
+                        !item.result.Blocked && IsRecoverableSourceFetchError(item.result));
             bool batchHadOnlyBenignWaitTimeout = !lastBatchHadHardError && batchResults.Count > 0 && batchResults.All(r => r.IsBenignWaitTimeout);
             bool pureLocalDataTurn = turn.PlannedActions.All(a =>
                 a.Type is "list_directory" or "read_text_file" or "read_clipboard" or "fetch_web_page" ||
@@ -3988,13 +4138,13 @@ public sealed class AgentOrchestrator : IDisposable
             lastTurnHadMouseClick = turn.PlannedActions.Any(a => a.Type is "click" or "double_click" or "right_click" or "drag" or "move" or "ui_invoke");
             verificationPending = lastBatchHadHardError;
 
-            if (pureLocalDataTurn && batchResults.All(r => r.Success))
+            if (pureLocalDataTurn && !abortedByFocusShift && batchResults.All(r => !r.AbortedByUserTakeover))
             {
-                // Local file/clipboard tools don't modify the screen—reuse snapshot and skip resending unchanged image on next chained turn!
+                // A public source failure is data evidence, not a failure of physical input.
                 hasFreshSnapFromVerify = true;
                 skipRedundantImageNextTurn = true;
                 consecutiveNoEffect = 0;
-                stepsWithoutRealProgress = 0;
+                stepsWithoutRealProgress = newProgress ? 0 : stepsWithoutRealProgress + 1;
             }
             else if (abortedByFocusShift && !ct.IsCancellationRequested)
             {
@@ -4150,12 +4300,12 @@ public sealed class AgentOrchestrator : IDisposable
             }
             pendingToolOutputs = turn.ToolCallIds.Select(id =>
             {
-                var lines = stepResultLines.Where((_, index) => index < turn.PlannedActions.Count && turn.PlannedActions[index].CallId == id);
+                var lines = modelResultLines.Where((_, index) => index < turn.PlannedActions.Count && turn.PlannedActions[index].CallId == id);
                 return new ToolCallOutputItem(id, string.Join("; ", lines.DefaultIfEmpty("Not executed.")), turn.NativeIds.Contains(id));
             }).ToList();
 
             bool batchHadError = batchResults.Any(IsHardActionError);
-            bool nonEscalatableLocalErrorOnly = batchHadError && batchResults.All(r => r.Success || r.AbortedByScreenChange ||
+            bool nonEscalatableLocalErrorOnly = lastBatchErrorWasRecoverableSourceBlock || batchHadError && batchResults.All(r => r.Success || r.AbortedByScreenChange ||
                 (r.Blocked && (r.Message.StartsWith("Outside the requested scope", StringComparison.OrdinalIgnoreCase) ||
                                r.Message.Contains("Approval target lost", StringComparison.OrdinalIgnoreCase) ||
                                r.Message.Contains("blocked", StringComparison.OrdinalIgnoreCase))) ||
@@ -4167,7 +4317,9 @@ public sealed class AgentOrchestrator : IDisposable
             if (batchHadError && obstacleNote == null)
             {
                 var errDetail = batchResults.LastOrDefault(r => !r.Success)?.Message ?? "Action failed";
-                obstacleNote = $"LAST_ACTION_ERROR: {errDetail}.{failedMethodsHint} Keep MASTER GOAL intact and immediately pivot to a DIFFERENT in-scope method (e.g., browser_tabs, focus_window, ui_invoke, keyboard shortcut, dismiss blocking popup/banner, list_directory/read_text_file/write_text_file, or request_regional_zoom). Never loop on a failing path!";
+                obstacleNote = lastBatchErrorWasRecoverableSourceBlock
+                    ? "SOURCE_RECOVERY: Use successful sources from this batch. For an unavailable page, switch to another authoritative source or use the browser if necessary. Report unsupported facts as unavailable."
+                    : $"LAST_ACTION_ERROR: {errDetail}.{failedMethodsHint} Keep MASTER GOAL intact and immediately pivot to a DIFFERENT in-scope method (e.g., browser_tabs, focus_window, ui_invoke, keyboard shortcut, dismiss blocking popup/banner, list_directory/read_text_file/write_text_file, or request_regional_zoom). Never loop on a failing path!";
             }
             // Never escalate to expensive Terra merely because of local policy/path/focus errors—reserve Terra strictly for genuine repeated visual/UI obstacles!
             if (((batchHadError && !nonEscalatableLocalErrorOnly) || consecutiveNoEffect >= 2) && !continuousLoop && !batch.IsCancellationRequested && !abortedByFocusShift)
@@ -4434,7 +4586,7 @@ public sealed class AgentOrchestrator : IDisposable
           * LOOP ESCAPE: If an action fails or has zero effect, NEVER repeat the same failing step — immediately pivot to an alternative in-scope tool (browser_tabs, ui_invoke, keyboard shortcut, focus_window, scroll, or request_regional_zoom).
         - DETERMINISTIC BROWSER TAB & DEEP WEB RESEARCH RULE:
           * To open a URL or run a Google web search, ALWAYS prefer navigate_url(url='https://... or search query', new_tab=true/false) instead of fragile Ctrl+L + type_text + Enter sequences!
-          * VISIBLE BROWSER + DEEP READING (`navigate_url` + `fetch_web_page`): NEVER leave the browser stranded on `google.com/search`! On news, research, or current-events requests, open at least 1-2 primary source sites visibly in the browser via `navigate_url(url='https://...', new_tab=false)` so the user sees the real source on screen, AND use `fetch_web_page(url='https://...')` to extract full article text cleanly in ~400ms! When a homepage returns `TOP_ARTICLE_URLS`, open/fetch at least 2 actual article detail URLs — NEVER stop at superficial homepage menus or Google snippets!
+          * RESEARCH: Use authoritative direct pages. Follow relevant links and body offsets when needed. Use fetch_web_page for static extracts. If it fails, use the browser or another suitable source. Match numbers to the requested product, date, units, and eligibility. Report unavailable values explicitly. Reuse verified facts and source links from the scratchpad.
           * NO SUPERFICIAL BOUNCING: NEVER rely solely on Google's AI Overview, and NEVER skim homepage headers without reading actual article details! Read at least 2 primary sources thoroughly, record concrete verified facts/numbers/dates/sources in progress_note, and deliver the COMPLETE structured report inside mark_task_complete(summary=...)!
           * SINGLE RESEARCH TAB & TAB PRESERVATION: To protect the user's existing open tabs (YouTube, Kanal D, Docs, etc.), set new_tab=true ONCE on your first search/site, and then REUSE THAT SAME research tab with new_tab=false for follow-up searches and links — NEVER spawn 5+ duplicate Google search tabs!
           * OBSTACLE PERSISTENCE & FULL READING: On any news/article/research website, if a cookie consent banner ('Kabul et', 'Reddet', 'Accept', 'Reject', 'Kapat'), ad modal, or scroll fold hides details, ALWAYS dismiss the banner AND scroll down (or copy/read the actual article body) BEFORE concluding — NEVER stop halfway claiming 'ayrıntılar görünmüyor' when dismissing a banner or scrolling reveals the content!
@@ -4617,7 +4769,7 @@ public sealed class AgentOrchestrator : IDisposable
         // Cross-check model self-report against unmistakable failure/non-verification admissions
         // (prevents T03-style "değişiklikleri doğrulayamadım, yapılmış gibi göstermiyorum" from being stamped Completed!)
         bool admitsNonCompletion = !string.IsNullOrWhiteSpace(text) && Regex.IsMatch(text,
-            @"(?i)(?:güvenilir\s+biçimde\s+doğrulayamadım|yapılmış\s+gibi\s+göstermiyorum|doğrulayamadım|tamamlayamadım|gerçekleştiremedim|uygulayamadım|başarısız\s+oldu|seçim\s+yanlışlıkla|could\s+not\s+verify|unable\s+to\s+complete|failed\s+to\s+complete|cannot\s+confirm\s+completion)",
+            @"(?i)(?:güvenilir\s+biçimde\s+doğrulayamadım|yapılmış\s+gibi\s+göstermiyorum|doğrulayamadım|tamamlayamadım|gerçekleştiremedim|uygulayamadım|başarısız\s+oldu|seçim\s+yanlışlıkla|could\s+not\s+verify|unable\s+to\s+complete|failed\s+to\s+complete|cannot\s+confirm\s+(?:completion|success)|did\s+not\s+progress|ilerlemedi|sonu\u00e7\s+ekran\u0131\s+g\u00f6r\u00fcnmedi|ba\u015far\u0131l\u0131\s+oldu\u011funu\s+s\u00f6yleyemem)",
             RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100));
 
         if (taskCompleted)
@@ -4706,6 +4858,53 @@ public sealed class AgentOrchestrator : IDisposable
         Add(bucket, isChainedTurn ? "turn_delta_prompt" : "goal_and_context", Math.Max(0, totalPromptTok - accounted));
     }
 
+    internal static string? SelectChainedTurnEffort(string? baselineEffort, bool priorBatchWasRoutine,
+        bool uncertainty, bool researchOrDocument)
+    {
+        if (uncertainty) return null;
+        if (priorBatchWasRoutine) return "low";
+        return researchOrDocument ? null : baselineEffort;
+    }
+
+    internal static bool IsRoutineExecutionBatch(IReadOnlyList<DesktopAction> actions, IReadOnlyList<ActionExecutionResult> results)
+        => actions.Count > 0 && actions.Count == results.Count && results.All(result => result.Success) &&
+           actions.All(a => a.Type is "click" or "double_click" or "move" or "scroll" or "hotkey" or
+               "ui_invoke" or "ui_set_value" or "type_text" or "paste" or "drag" or "hold_keys" or "mouse_delta");
+
+    internal static int? ShortenImplicitTransitionWaits(IReadOnlyList<DesktopAction> actions,
+        string userGoal, double modelLatencyMs)
+    {
+        // Keep user-requested timing and resumable long-running operations intact.
+        if (Regex.IsMatch(userGoal, @"(?i)\b(wait\w*|bekle\w*|warten|attendre|espera\w*|download\w*|install\w*|render\w*|indir\w*|y[\u00fcu]kle\w*|saniye|second\w*)\b",
+            RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100)))
+            return null;
+
+        int budgetMs = (int)Math.Clamp(Math.Ceiling(modelLatencyMs), 350, 10_000);
+        bool changed = false;
+        for (int i = 1; i < actions.Count; i++)
+        {
+            var action = actions[i];
+            if (action.Type.Equals("wait", StringComparison.OrdinalIgnoreCase) &&
+                action.WaitMs > budgetMs && AdaptivePreThinkPolicy.IsUiTransitionTrigger(actions[i - 1]))
+            {
+                action.WaitMs = budgetMs;
+                changed = true;
+            }
+        }
+        return changed ? budgetMs : null;
+    }
+
+    internal static string FormatModelActionResult(ActionExecutionResult result)
+        => $"{(result.Success ? "OK" : "ERR")}: {result.ModelMessage ?? result.Message}";
+
+    internal static long ComputeChainTokenLimit(long initialInputTokens, bool isTurnBasedStrategy)
+    {
+        long nominalLimit = isTurnBasedStrategy ? 28_000 : 24_000;
+        // A large fresh prompt should still have room to make progress before another reset.
+        long basePromptAllowance = Math.Clamp(initialInputTokens - nominalLimit / 3, 0, nominalLimit / 2);
+        return nominalLimit + basePromptAllowance;
+    }
+
     internal static bool ShouldCompactResponseChain(
         int step,
         int stepsSinceCompaction,
@@ -4716,7 +4915,11 @@ public sealed class AgentOrchestrator : IDisposable
         int minStepsBeforeTokenCompaction = 3)
     {
         if (step <= 1 || !hasPrevResponseId) return false;
-        if (stepsSinceCompaction >= compactEvery) return true;
+        // Retain useful response context for low-token turns. The step ceiling
+        // still bounds chains when the provider omits token counts.
+        if (stepsSinceCompaction >= 2L * compactEvery ||
+            (stepsSinceCompaction >= compactEvery && lastTurnInputTokens >= tokenLimit / 2))
+            return true;
         long emergencyTokenCeiling = Math.Max(tokenLimit * 2, 48_000);
         if (lastTurnInputTokens >= emergencyTokenCeiling) return true;
         return stepsSinceCompaction >= Math.Max(1, minStepsBeforeTokenCompaction) && lastTurnInputTokens >= tokenLimit;
@@ -6111,7 +6314,8 @@ public sealed class AgentOrchestrator : IDisposable
         string? responseLanguage = null,
         IReadOnlyList<(string Label, string Excerpt)>? recentReadExcerpts = null,
         string? appSkill = null,
-        string? goalContractChecklist = null)
+        string? goalContractChecklist = null,
+        bool speculative = false)
     {
         var sb = new StringBuilder();
 
@@ -6191,14 +6395,23 @@ public sealed class AgentOrchestrator : IDisposable
             if (hwnd != IntPtr.Zero)
             {
                 long uiaCacheTtl = continuousLoopMode ? 4800 : 1800;
-                if (_uiaCache.Hwnd != hwnd || _uiaCache.Title != snap!.ActiveWindowTitle ||
-                    Environment.TickCount64 - _uiaCache.At > uiaCacheTtl || (!continuousLoopMode && snap.ChangeRatioFromPrevious > 0.035))
-                    _uiaCache = (hwnd, snap!.ActiveWindowTitle, Environment.TickCount64, _uia.FormatForegroundTreeForPrompt(36, hwnd, snap));
-
-                if (!isChainedTurn || !string.Equals(_uiaCache.Tree, lastSentUiaTree, StringComparison.Ordinal))
+                string currentTree;
+                if (speculative)
                 {
-                    sb.AppendLine($"UIA CONTROLS (exact 1:1 screenshot coordinates—use click=(x,y) or ui_invoke directly):\n{_uiaCache.Tree}");
-                    lastSentUiaTree = _uiaCache.Tree;
+                    currentTree = _uia.FormatForegroundTreeForPrompt(36, hwnd, snap);
+                }
+                else
+                {
+                    if (_uiaCache.Hwnd != hwnd || _uiaCache.Title != snap!.ActiveWindowTitle ||
+                        Environment.TickCount64 - _uiaCache.At > uiaCacheTtl || (!continuousLoopMode && snap.ChangeRatioFromPrevious > 0.035))
+                        _uiaCache = (hwnd, snap!.ActiveWindowTitle, Environment.TickCount64, _uia.FormatForegroundTreeForPrompt(36, hwnd, snap));
+                    currentTree = _uiaCache.Tree;
+                }
+
+                if (!isChainedTurn || !string.Equals(currentTree, lastSentUiaTree, StringComparison.Ordinal))
+                {
+                    sb.AppendLine($"UIA CONTROLS (exact screenshot coordinates; use click or ui_invoke):\n{currentTree}");
+                    lastSentUiaTree = currentTree;
                 }
                 else
                 {

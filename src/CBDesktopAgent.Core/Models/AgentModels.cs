@@ -148,6 +148,8 @@ public sealed class ActionExecutionResult
     public bool Success { get; init; }
     public ActionExecutionLayer LayerUsed { get; init; }
     public string Message { get; init; } = string.Empty;
+    public string? ModelMessage { get; init; }
+    internal bool ReusedObservation { get; init; }
     public bool Blocked { get; init; }
     public bool AbortedByUserTakeover { get; init; }
     public bool AbortedByScreenChange { get; init; }

@@ -509,7 +509,7 @@ public sealed class V233RealUsageHardeningTests : IDisposable
         Assert.Equal("invalid_pdf_header", badHeader.DefectCode);
 
         // 4. Valid PDF on disk BUT visible #ERROR! on screen -> REJECTED!
-        File.WriteAllText(pdfPath, "%PDF-1.7\n" + new string('0', 512));
+        WriteMinimalPdf(pdfPath);
         var screenErr = contract.VerifyCompletionEvidence("Kaydedildi.", "QNB | #ERROR! | 2588", "", started, _ => fakeDesktop);
         Assert.False(screenErr.Passed);
         Assert.Equal("visible_formula_or_formatting_error", screenErr.DefectCode);
@@ -841,8 +841,10 @@ public sealed class V233RealUsageHardeningTests : IDisposable
         }
     }
 
-    [Fact]
-    public async Task V233_E2E_Orchestrator_EvidenceGateAndAutonomousContinuation_DeliverVerifiedDesktopPdf()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task V233_E2E_Orchestrator_EvidenceGateAndAutonomousContinuation_DeliverVerifiedDesktopPdf(bool createArtifact)
     {
         using var budget = new CostBudgetTracker(_settings, _tempDir);
         using var mem = new MemoryStore(_tempDir);
@@ -878,7 +880,8 @@ public sealed class V233RealUsageHardeningTests : IDisposable
             else
             {
                 // Now real PDF file is actually written on Desktop -> Evidence Gate accepts!
-                File.WriteAllText(Path.Combine(fakeDesktop, "banka_mevduat.pdf"), "%PDF-1.7\n" + new string('A', 512));
+                if (createArtifact)
+                    WriteMinimalPdf(Path.Combine(fakeDesktop, "banka_mevduat.pdf"));
                 body = SseCompleted("resp_ev_3", """[{"type":"function_call","call_id":"call_3","name":"mark_task_complete","arguments":"{\"outcome\":\"completed\",\"summary\":\"5 bankanın mevduat tablosu ve grafiği masaüstüne banka_mevduat.pdf olarak kaydedildi.\"}"}]""");
             }
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(body, Encoding.UTF8, "text/event-stream") });
@@ -898,9 +901,11 @@ public sealed class V233RealUsageHardeningTests : IDisposable
 
         var result = await orch.SubmitCommandAsync("5 bankanın mevduat tablosunu yap, grafik ekle ve PDF olarak masaüstüne kaydet", InputOrigin.Text);
 
-        Assert.True(result.Succeeded, $"Expected verified completion on Turn 3, got {result.Outcome}: {result.StatusSummary}");
-        Assert.Equal(3, turnNo);
-        Assert.Contains("banka_mevduat.pdf", result.StatusSummary);
+        Assert.Equal(createArtifact, result.Succeeded);
+        Assert.Equal(createArtifact ? TaskOutcome.Completed : TaskOutcome.Unverified, result.Outcome);
+        Assert.Equal(createArtifact ? 3 : 4, turnNo);
+        if (createArtifact)
+            Assert.Contains("banka_mevduat.pdf", result.StatusSummary);
     }
 
     [Fact]
@@ -1074,4 +1079,77 @@ public sealed class V233RealUsageHardeningTests : IDisposable
         t.Join();
         Assert.Null(threadEx);
     }
+
+    [Fact]
+    public async Task RealtimeStopDoesNotWaitForEarlierTranscriptTask()
+    {
+        _settings.ScreenTrackingEnabled = true;
+        using var budget = new CostBudgetTracker(_settings, _tempDir);
+        using var memory = new MemoryStore(_tempDir);
+        var secrets = new DpapiSecretStore(_tempDir);
+        secrets.SaveApiKey("sk-test-isolated-realtime-0987654321");
+        using var audio = new WasapiAudioEngine(_settings);
+        using var screen = new ScreenCaptureEngine(_settings);
+        var input = new NativeInputEngine();
+        var uia = new UiAutomationEngine();
+        var safety = new ActionSafetyPolicy();
+        using var takeover = new UserTakeoverMonitor();
+        var motor = new ComputerUseEngine(_settings, input, uia, screen, safety, new ElevationService(), takeover);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handler = new StubHttpHandler(async (request, ct) =>
+        {
+            if (request.RequestUri!.AbsolutePath.EndsWith("/decisions", StringComparison.Ordinal))
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"answers":[{"name":"route_target","choice":"routine_desktop","confidence":0.99}]}""")
+                };
+            started.TrySetResult();
+            try { await Task.Delay(TimeSpan.FromSeconds(20), ct); }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                cancelled.TrySetResult();
+                throw;
+            }
+            throw new InvalidOperationException("The pending model call was not cancelled.");
+        });
+        using var http = new HttpClient(handler);
+        var decisions = new DecisionsClient(http, _settings, secrets, budget);
+        using var realtime = new RealtimeClient(_settings, secrets, budget);
+        var fast = new LocalFastPathExecutor();
+        using var agent = new AgentOrchestrator(_settings, secrets, screen, audio, input, uia, takeover,
+            motor, new TranscribeClient(http, _settings, secrets, budget), realtime, decisions,
+            new ResponsesClient(http, _settings, secrets, budget),
+            new AdaptiveModelRouter(_settings, fast, decisions, memory), fast, memory, budget, safety, new MetricsCollector());
+        _settings.MicrophoneEnabled = true;
+        _settings.VoiceEngine = VoiceEngineMode.RealtimeMini;
+        agent.QueueRealtimeTranscript("Select the requested area by dragging from 150,220 to 450,220.");
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        agent.QueueRealtimeTranscript("Stop, stop.");
+        await cancelled.Task.WaitAsync(TimeSpan.FromSeconds(3));
+    }
+
+    private static void WriteMinimalPdf(string path)
+    {
+        var document = new StringBuilder("%PDF-1.4\n");
+        var offsets = new List<int> { 0 };
+        foreach (var body in new[]
+        {
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R >>",
+            "<< /Length 0 >>\nstream\nendstream"
+        })
+        {
+            offsets.Add(document.Length);
+            document.Append($"{offsets.Count - 1} 0 obj\n{body}\nendobj\n");
+        }
+        int xref = document.Length;
+        document.Append("xref\n0 5\n0000000000 65535 f \n");
+        foreach (int offset in offsets.Skip(1))
+            document.Append($"{offset:D10} 00000 n \n");
+        document.Append($"trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n");
+        File.WriteAllText(path, document.ToString(), Encoding.ASCII);
+    }
+
 }

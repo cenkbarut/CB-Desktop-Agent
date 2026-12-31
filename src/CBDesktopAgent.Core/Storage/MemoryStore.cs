@@ -40,10 +40,12 @@ public sealed class MemoryStore : IDisposable
         }
     }
 
+    internal string AppDataRoot { get; }
+
     public MemoryStore(string? rootDir = null)
     {
-        var baseDir = rootDir ?? AppSettings.GetAppDataRoot();
-        _memoryDir = Path.Combine(baseDir, "memory");
+        AppDataRoot = rootDir ?? AppSettings.GetAppDataRoot();
+        _memoryDir = Path.Combine(AppDataRoot, "memory");
         Directory.CreateDirectory(_memoryDir);
         _dbPath = Path.Combine(_memoryDir, "memory.db");
         _connectionString = new SqliteConnectionStringBuilder { DataSource = _dbPath, DefaultTimeout = 5 }.ToString();

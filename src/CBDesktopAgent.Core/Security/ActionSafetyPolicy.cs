@@ -444,6 +444,18 @@ public sealed class ActionSafetyPolicy
         (ActionRiskLevel, string, string) Deny(string kind) =>
             (ActionRiskLevel.Blocked, kind, $"Outside the requested scope: {kind}.");
 
+        // A positive task with a separate prohibition does not authorize the excluded surface.
+        bool noAppLaunch = Asked(@"(?i)\b(?:do\s+not|don['\u2019]t|never)\s+(?:open|launch|start)\s+(?:any\s+)?(?:external\s+)?(?:apps|applications|programs)\b|(?:uygulama|program)\s+a(?:\u00e7|\u0063)ma\w*");
+        bool noBrowserLaunch = Asked(@"(?i)\b(?:do\s+not|don['\u2019]t|never)\s+(?:open|launch|use)\s+(?:the\s+)?(?:apps?\s+(?:or|and)\s+)?(?:browser|new\s+tabs?)\b|(?:taray\u0131c\u0131|yeni\s+sekme)\s+a\u00e7ma\w*");
+        if (noAppLaunch && (action.Type == "open_app" || action.OpenAfter == true))
+            return Deny("application launch prohibited by the user");
+        if (noBrowserLaunch && (action.Type == "navigate_url" || UiAutomationEngine.IsBrowserProcess(proc) &&
+            (Chord(0x11, 0x54) || Chord(0x11, 0x4E) || control && Match(label, @"^(?:new tab|open new tab|yeni sekme)\b"))))
+            return Deny("browser navigation prohibited by the user");
+        if (noBrowserLaunch && action.Type == "open_app" &&
+            Match(resolvedLaunchTarget ?? action.AppOrPath ?? action.Text ?? "", @"(?i)(?:^https?://|\b(?:chrome|msedge|edge|brave|firefox|opera|vivaldi|browser)\b)"))
+            return Deny("browser launch prohibited by the user");
+
         // Safe local user-profile file/clipboard tools (automatic when path is within safe user boundaries)
         if (action.Type is "read_text_file" or "list_directory" or "write_text_file" or "read_clipboard")
         {

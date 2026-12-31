@@ -1,3 +1,4 @@
+using System.IO.Compression;
 using System.Text;
 using System.Text.RegularExpressions;
 using CBDesktopAgent.Core.Models;
@@ -87,22 +88,20 @@ public sealed class GoalContract
         }
     }
 
+    private bool _defaultedDeliveryLocation;
+
+    internal bool RequiresFileEvidence => !string.IsNullOrEmpty(ExplicitTargetPath) ||
+        (!string.IsNullOrEmpty(TargetDirectoryKind) && !string.IsNullOrEmpty(ExpectedFileExtension));
+
     public string FormatPromptChecklist()
     {
         if (!HasTrackableDeliverables) return string.Empty;
-        var sb = new StringBuilder();
-        sb.AppendLine("GOAL_CONTRACT_CHECKLIST (PERSISTENT USER REQUIREMENTS — preserve all items unless explicitly changed by the user):");
-        foreach (var req in Requirements)
-            sb.AppendLine($"  [{(req.IsCompleted ? "DONE" : "PENDING")}] {req.Key}: {req.Description}");
-        if (!string.IsNullOrEmpty(ExpectedFileExtension) || !string.IsNullOrEmpty(TargetDirectoryKind))
-        {
-            string fmt = string.IsNullOrEmpty(ExpectedFileExtension) ? "requested file" : ExpectedFileExtension;
-            string loc = !string.IsNullOrEmpty(ExplicitTargetPath)
-                ? ExplicitTargetPath
-                : (string.IsNullOrEmpty(TargetDirectoryKind) ? "requested folder" : TargetDirectoryKind);
-            sb.AppendLine($"  [DELIVERY_TARGET] Format={fmt} | Location={loc} (MUST verify actual file exists, is non-empty, and has valid content before calling mark_task_complete!)");
-        }
-        return sb.ToString().TrimEnd();
+        var requirements = string.Join(" | ", Requirements.Select(req =>
+            $"{(req.IsCompleted ? "DONE" : "PENDING")} {req.Key} ({req.Description})"));
+        var target = !string.IsNullOrEmpty(ExpectedFileExtension) || !string.IsNullOrEmpty(TargetDirectoryKind)
+            ? $" | DELIVERY_TARGET Format={ExpectedFileExtension} | Location={ExplicitTargetPath ?? TargetDirectoryKind}{(_defaultedDeliveryLocation ? " (default)" : "")}"
+            : string.Empty;
+        return $"GOAL_CONTRACT_CHECKLIST: {requirements}{target}";
     }
 
     private void UpsertRequirement(string key, string description)
@@ -143,6 +142,7 @@ public sealed class GoalContract
         var explicitPath = Regex.Match(clean, @"(?<path>[A-Za-z]:\\[^\r\n""'<>|]+?\.[A-Za-z0-9]{2,5})\b", RegexOptions.CultureInvariant, RxTimeout);
         if (explicitPath.Success)
         {
+            _defaultedDeliveryLocation = false;
             ExplicitTargetPath = explicitPath.Groups["path"].Value.Trim();
             TargetDirectoryKind = Path.GetDirectoryName(ExplicitTargetPath);
             var extFromPath = Path.GetExtension(ExplicitTargetPath).ToLowerInvariant();
@@ -152,18 +152,21 @@ public sealed class GoalContract
         else if (Regex.IsMatch(clean, @"(?i)\b(masaüstü\w*|masüastü\w*|desktop)\b", RegexOptions.CultureInvariant, RxTimeout) &&
                  Regex.IsMatch(clean, @"(?i)\b(kaydet\w*|indir\w*|aktar\w*|kopyala\w*|taşı\w*|oluştur\w*|save|export|download|put|place|copy)\b", RegexOptions.CultureInvariant, RxTimeout))
         {
+            _defaultedDeliveryLocation = false;
             TargetDirectoryKind = "Desktop";
             UpsertRequirement("output_location", "Save/export the final file directly to Desktop");
         }
         else if (Regex.IsMatch(clean, @"(?i)\b(belgeler\w*|documents)\b", RegexOptions.CultureInvariant, RxTimeout) &&
                  Regex.IsMatch(clean, @"(?i)\b(kaydet\w*|indir\w*|aktar\w*|save|export|download)\b", RegexOptions.CultureInvariant, RxTimeout))
         {
+            _defaultedDeliveryLocation = false;
             TargetDirectoryKind = "Documents";
             UpsertRequirement("output_location", "Save/export the final file to Documents");
         }
         else if (Regex.IsMatch(clean, @"(?i)\b(indirilenler\w*|downloads)\b", RegexOptions.CultureInvariant, RxTimeout) &&
                  Regex.IsMatch(clean, @"(?i)\b(kaydet\w*|indir\w*|save|export|download)\b", RegexOptions.CultureInvariant, RxTimeout))
         {
+            _defaultedDeliveryLocation = false;
             TargetDirectoryKind = "Downloads";
             UpsertRequirement("output_location", "Download/save the final file to Downloads");
         }
@@ -171,7 +174,10 @@ public sealed class GoalContract
                  Regex.IsMatch(clean, @"(?i)\b(indir\w*|kaydet\w*|dışa\s+aktar\w*|download|export|save)\b", RegexOptions.CultureInvariant, RxTimeout))
         {
             if (string.IsNullOrEmpty(TargetDirectoryKind))
+            {
+                _defaultedDeliveryLocation = true;
                 TargetDirectoryKind = "Downloads";
+            }
             UpsertRequirement("output_location", $"Save/export the final {ExpectedFileExtension} file");
         }
 
@@ -292,7 +298,8 @@ public sealed class GoalContract
         string? screenOcrSummary,
         string? uiaTree,
         DateTimeOffset taskStartedAtUtc,
-        Func<string, string?>? directoryPathResolverOverride = null)
+        Func<string, string?>? directoryPathResolverOverride = null,
+        IReadOnlyCollection<string>? taskWrittenPaths = null)
     {
         // 1. Check visible unresolved data/formula/truncation errors on screen or admitted in summary
         string combinedVisible = $"{screenOcrSummary}\n{uiaTree}";
@@ -316,23 +323,29 @@ public sealed class GoalContract
         }
 
         // 2. File delivery existence + header/content integrity check (NEVER accepts unverified claim or empty/corrupted file!)
-        if (!string.IsNullOrEmpty(ExplicitTargetPath) ||
-            (!string.IsNullOrEmpty(TargetDirectoryKind) && !string.IsNullOrEmpty(ExpectedFileExtension)))
+        if (!RequiresFileEvidence) return new EvidenceVerificationResult(true, null, null);
+
+        if (_defaultedDeliveryLocation && taskWrittenPaths != null)
         {
-            var fileCheck = VerifyDeliveredFileOnDisk(taskStartedAtUtc, directoryPathResolverOverride);
-            if (!fileCheck.Passed)
-                return fileCheck;
-            return fileCheck;
+            foreach (var path in taskWrittenPaths)
+            {
+                if (!string.Equals(Path.GetExtension(path), ExpectedFileExtension, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (File.Exists(path) && ValidateFileContentIntegrity(path).Passed)
+                    return new EvidenceVerificationResult(true, null, null, path);
+            }
         }
 
-        return new EvidenceVerificationResult(true, null, null);
+        return VerifyDeliveredFileOnDisk(taskStartedAtUtc, directoryPathResolverOverride, completionSummary);
     }
 
     private EvidenceVerificationResult VerifyDeliveredFileOnDisk(
         DateTimeOffset taskStartedAtUtc,
-        Func<string, string?>? directoryPathResolverOverride)
+        Func<string, string?>? directoryPathResolverOverride,
+        string? completionSummary)
     {
-        DateTime cutoffUtc = taskStartedAtUtc.UtcDateTime.AddSeconds(-15);
+        // File timestamps may be quantized by the filesystem or the Windows clock.
+        DateTime cutoffUtc = taskStartedAtUtc.UtcDateTime.AddMilliseconds(-250);
 
         if (!string.IsNullOrEmpty(ExplicitTargetPath))
         {
@@ -343,6 +356,11 @@ public sealed class GoalContract
                     "missing_target_file",
                     $"EVIDENCE_VERIFICATION_GATE: Required file '{ExplicitTargetPath}' does not exist on disk. Actually export/save the file to '{ExplicitTargetPath}' and verify it before calling mark_task_complete.");
             }
+            if (Regex.IsMatch(OriginalGoal, @"(?i)\b(save|create|write|export|download|update|overwrite|kaydet\w*|olu\u015ftur\w*|yaz\w*|indir\w*|g\u00fcncelle\w*)\b",
+                    RegexOptions.CultureInvariant, RxTimeout) &&
+                !WasProducedDuringTask(new FileInfo(ExplicitTargetPath), cutoffUtc))
+                return new(false, "stale_target_file",
+                    "EVIDENCE_VERIFICATION_GATE: The requested output file predates this task. Verify that the current changes are saved to it.");
             var contentCheck = ValidateFileContentIntegrity(ExplicitTargetPath);
             return contentCheck.Passed
                 ? new EvidenceVerificationResult(true, null, null, ExplicitTargetPath)
@@ -351,14 +369,15 @@ public sealed class GoalContract
 
         string? targetDir = ResolveTargetDirectory(TargetDirectoryKind!, directoryPathResolverOverride);
         if (string.IsNullOrEmpty(targetDir) || !Directory.Exists(targetDir))
-            return new EvidenceVerificationResult(true, null, null); // Unresolvable custom path -> don't false-block
+            return new EvidenceVerificationResult(false, "delivery_folder_unavailable",
+                $"EVIDENCE_VERIFICATION_GATE: Could not inspect the requested output folder ({TargetDirectoryKind}). Confirm the save location.");
 
         string ext = ExpectedFileExtension ?? string.Empty;
         try
         {
             var candidates = Directory.EnumerateFiles(targetDir, string.IsNullOrEmpty(ext) ? "*" : $"*{ext}", SearchOption.TopDirectoryOnly)
                 .Select(p => new FileInfo(p))
-                .Where(fi => fi.Exists && fi.LastWriteTimeUtc >= cutoffUtc && !fi.Name.EndsWith(".crdownload", StringComparison.OrdinalIgnoreCase) && !fi.Name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase))
+                .Where(fi => fi.Exists && WasProducedDuringTask(fi, cutoffUtc) && !fi.Name.EndsWith(".crdownload", StringComparison.OrdinalIgnoreCase) && !fi.Name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase))
                 .OrderByDescending(fi => fi.LastWriteTimeUtc)
                 .ToList();
 
@@ -371,20 +390,30 @@ public sealed class GoalContract
                     $"EVIDENCE_VERIFICATION_GATE: No newly saved/downloaded {expectedDesc} was found in '{targetDir}' (Target={TargetDirectoryKind}). Do NOT claim completion until the {expectedDesc} is actually saved/copied into '{targetDir}' and verified non-empty!");
             }
 
-            foreach (var fi in candidates)
-            {
-                var integrity = ValidateFileContentIntegrity(fi.FullName);
-                if (integrity.Passed)
-                    return new EvidenceVerificationResult(true, null, null, fi.FullName);
-            }
+            var mentioned = candidates.Where(fi => MentionsArtifact(completionSummary, fi.Name)).ToList();
+            if (mentioned.Count == 1)
+                return ValidateFileContentIntegrity(mentioned[0].FullName);
+            bool namesAnotherArtifact = !string.IsNullOrWhiteSpace(ext) && Regex.IsMatch(completionSummary ?? "",
+                @"[\w-]" + Regex.Escape(ext) + @"(?![\w-])", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, RxTimeout);
+            if (candidates.Count == 1 && !namesAnotherArtifact)
+                return ValidateFileContentIntegrity(candidates[0].FullName);
 
-            return ValidateFileContentIntegrity(candidates[0].FullName);
+            return new(false, "ambiguous_delivery_file",
+                "EVIDENCE_VERIFICATION_GATE: Identify the exact exported file by name and verify it. Other recently saved files do not prove delivery.");
         }
-        catch
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            return new EvidenceVerificationResult(true, null, null);
+            return new EvidenceVerificationResult(false, "delivery_folder_unreadable",
+                $"EVIDENCE_VERIFICATION_GATE: Unable to read the output folder ({TargetDirectoryKind}). Check that the file is accessible.");
         }
     }
+
+    private static bool WasProducedDuringTask(FileInfo file, DateTime cutoffUtc)
+        => file.LastWriteTimeUtc >= cutoffUtc || file.CreationTimeUtc >= cutoffUtc;
+
+    private static bool MentionsArtifact(string? summary, string name)
+        => Regex.IsMatch(summary ?? "", @"(?<![\w.-])" + Regex.Escape(name) + @"(?![\w-])",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, RxTimeout);
 
     internal static EvidenceVerificationResult ValidateFileContentIntegrity(string filePath)
     {
@@ -407,6 +436,9 @@ public sealed class GoalContract
                 int read = fs.Read(hdr);
                 if (read < 5 || hdr[0] != (byte)'%' || hdr[1] != (byte)'P' || hdr[2] != (byte)'D' || hdr[3] != (byte)'F' || hdr[4] != (byte)'-')
                     return new EvidenceVerificationResult(false, "invalid_pdf_header", $"EVIDENCE_VERIFICATION_GATE: File '{fi.Name}' does not have a valid %PDF- header. Export a real PDF file.");
+                if (!HasPdfCrossReference(fs))
+                    return new(false, "incomplete_pdf_structure",
+                        $"EVIDENCE_VERIFICATION_GATE: PDF '{fi.Name}' has no valid cross-reference and end marker. Export it again.");
                 return new EvidenceVerificationResult(true, null, null, filePath);
             }
 
@@ -414,11 +446,17 @@ public sealed class GoalContract
             {
                 if (fi.Length < 512)
                     return new EvidenceVerificationResult(false, "corrupted_ooxml_too_small", $"EVIDENCE_VERIFICATION_GATE: Office document '{fi.Name}' is too small ({fi.Length} bytes). Re-save cleanly.");
-                Span<byte> hdr = stackalloc byte[2];
-                using var fs = File.OpenRead(filePath);
-                int read = fs.Read(hdr);
-                if (read < 2 || hdr[0] != (byte)'P' || hdr[1] != (byte)'K')
-                    return new EvidenceVerificationResult(false, "invalid_ooxml_header", $"EVIDENCE_VERIFICATION_GATE: File '{fi.Name}' is not a valid OpenXML archive. Export/save in real {ext} format.");
+                using var package = ZipFile.OpenRead(filePath);
+                string mainPart = ext switch
+                {
+                    ".xlsx" => "xl/workbook.xml",
+                    ".docx" => "word/document.xml",
+                    _ => "ppt/presentation.xml"
+                };
+                if (package.GetEntry("[Content_Types].xml") is not { Length: > 0 } ||
+                    package.GetEntry(mainPart) is not { Length: > 0 })
+                    return new(false, "invalid_ooxml_package",
+                        $"EVIDENCE_VERIFICATION_GATE: '{fi.Name}' is missing required {ext} parts.");
                 return new EvidenceVerificationResult(true, null, null, filePath);
             }
 
@@ -443,10 +481,33 @@ public sealed class GoalContract
 
             return new EvidenceVerificationResult(true, null, null, filePath);
         }
-        catch
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or ArgumentException)
         {
-            return new EvidenceVerificationResult(true, null, null, filePath);
+            return new EvidenceVerificationResult(false, "delivered_file_unreadable",
+                "EVIDENCE_VERIFICATION_GATE: The delivered file could not be opened for verification.");
         }
+    }
+
+    private static bool HasPdfCrossReference(Stream stream)
+    {
+        int tailLength = (int)Math.Min(8192, stream.Length);
+        var tail = new byte[tailLength];
+        stream.Position = stream.Length - tailLength;
+        stream.ReadExactly(tail);
+        string text = Encoding.ASCII.GetString(tail);
+        var eof = text.LastIndexOf("%%EOF", StringComparison.Ordinal);
+        if (eof <= 0 || !string.IsNullOrWhiteSpace(text[(eof + 5)..])) return false;
+        var start = text.LastIndexOf("startxref", eof, StringComparison.Ordinal);
+        if (start < 0 || start + 9 >= eof ||
+            !long.TryParse(text.AsSpan(start + 9, eof - start - 9).Trim(), out long offset) ||
+            offset < 0 || offset >= stream.Length - tailLength + start)
+            return false;
+
+        stream.Position = offset;
+        Span<byte> marker = stackalloc byte[64];
+        int count = stream.ReadAtLeast(marker, (int)Math.Min(marker.Length, stream.Length - offset));
+        var xref = Encoding.ASCII.GetString(marker[..count]).TrimStart();
+        return Regex.IsMatch(xref, @"^(?:xref\s|\d+\s+\d+\s+obj\b)", RegexOptions.CultureInvariant, RxTimeout);
     }
 
     private static string? ResolveTargetDirectory(string kind, Func<string, string?>? overrideResolver)

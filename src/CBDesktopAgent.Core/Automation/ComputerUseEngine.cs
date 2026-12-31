@@ -147,7 +147,8 @@ public sealed class ComputerUseEngine
         CancellationToken ct,
         string? userTaskContext = null,
         bool turboMode = false,
-        string? responseLanguage = null)
+        string? responseLanguage = null,
+        WebReadSession? webReads = null)
     {
         string effectiveLang = string.IsNullOrWhiteSpace(responseLanguage) ? _settings.UiLanguage : responseLanguage;
         var results = new List<ActionExecutionResult>(actions.Count);
@@ -188,6 +189,47 @@ public sealed class ComputerUseEngine
 
         try
         {
+            if (actions.Count > 1 && !_elevation.IsSecureDesktopActive() &&
+                actions.All(action => action.Type == "fetch_web_page" && string.IsNullOrWhiteSpace(action.ExpectedEffect)))
+            {
+                var (_, title, process) = ScreenCaptureEngine.GetActiveWindowInfo();
+                if (actions.All(action => _safety.EvaluateAction(action, title, userTaskContext, process, effectiveLang)
+                    .Risk == ActionRiskLevel.SafeAuto))
+                {
+                    using var slots = new SemaphoreSlim(3);
+                    var resultsByIndex = new ActionExecutionResult[actions.Count];
+                    // Independent origins may run concurrently. Same-origin reads stay sequential,
+                    // so one request can observe a retry-after or blocked-host result from the previous one.
+                    var byOrigin = actions.Select((action, index) => (action, index))
+                        .GroupBy(item => new Uri(WebReadSession.GetUrl(item.action)).IdnHost, StringComparer.OrdinalIgnoreCase);
+                    await Task.WhenAll(byOrigin.Select(async origin =>
+                    {
+                        await slots.WaitAsync(inputStop.Token).ConfigureAwait(false);
+                        try
+                        {
+                            foreach (var (action, index) in origin)
+                            {
+                                inputStop.Token.ThrowIfCancellationRequested();
+                                if (!_settings.ComputerControlEnabled || _elevation.IsSecureDesktopActive())
+                                {
+                                    resultsByIndex[index] = new() { Blocked = true, Message = "Control unavailable." };
+                                    continue;
+                                }
+
+                                var watch = Stopwatch.StartNew();
+                                var result = await ExecuteAdmittedActionAsync(action, referenceSnapshot, inputStop.Token,
+                                    turboMode, userTaskContext, false, effectiveLang, null, webReads).ConfigureAwait(false);
+                                resultsByIndex[index] = CopyExecutionResult(result, watch.ElapsedMilliseconds);
+                            }
+                        }
+                        finally { slots.Release(); }
+                    })).ConfigureAwait(false);
+                    if (userTookOver || inputStop.IsCancellationRequested)
+                        return [new() { AbortedByUserTakeover = userTookOver, Message = "Interrupted." }];
+                    return new List<ActionExecutionResult>(resultsByIndex);
+                }
+            }
+
             for (int i = 0; i < actions.Count; i++)
             {
                 var action = actions[i];
@@ -543,16 +585,8 @@ public sealed class ComputerUseEngine
                     hasPreEffectProbe = _screen.TrySampleAdaptiveProbe(preEffectProbeRgb, out _, out _, out _);
                 }
 
-                ActionExecutionResult singleResult;
-                if (TestActionInterceptor != null)
-                {
-                    singleResult = await TestActionInterceptor(action, inputStop.Token).ConfigureAwait(false)
-                        ?? await ExecuteSingleActionAsync(action, actionSnap, inputStop.Token, turboMode, userTaskContext, priorInputActionInBatch, effectiveLang, launchTarget).ConfigureAwait(false);
-                }
-                else
-                {
-                    singleResult = await ExecuteSingleActionAsync(action, actionSnap, inputStop.Token, turboMode, userTaskContext, priorInputActionInBatch, effectiveLang, launchTarget).ConfigureAwait(false);
-                }
+                var singleResult = await ExecuteAdmittedActionAsync(action, actionSnap, inputStop.Token,
+                    turboMode, userTaskContext, priorInputActionInBatch, effectiveLang, launchTarget, webReads, fgHwnd).ConfigureAwait(false);
                 bool expectedEffectFailed = false;
                 string expectedEffectNote = string.Empty;
                 if (singleResult.Success && shouldVerifyExpectedEffect && !userTookOver && !inputStop.IsCancellationRequested)
@@ -619,6 +653,10 @@ public sealed class ComputerUseEngine
                     Message = userTookOver
                         ? "Aborted remaining batch because user took over mouse/keyboard."
                         : (expectedEffectFailed ? $"{singleResult.Message} | {expectedEffectNote}" : singleResult.Message),
+                    ModelMessage = userTookOver ? null : expectedEffectFailed
+                        ? $"{singleResult.ModelMessage ?? singleResult.Message} | {expectedEffectNote}"
+                        : singleResult.ModelMessage,
+                    ReusedObservation = singleResult.ReusedObservation,
                     DurationMs = sw.ElapsedMilliseconds
                 });
 
@@ -1103,7 +1141,60 @@ public sealed class ComputerUseEngine
         return (double)changed / at.Length;
     }
 
-    private async Task<ActionExecutionResult> ExecuteSingleActionAsync(DesktopAction action, ScreenSnapshot? snapshot, CancellationToken ct, bool turboMode = false, string? userTaskContext = null, bool priorInputActionInBatch = false, string? responseLanguage = null, string? launchTarget = null)
+    private async Task<ActionExecutionResult> ExecuteAdmittedActionAsync(DesktopAction action, ScreenSnapshot? snapshot,
+        CancellationToken ct, bool turboMode, string? userGoal, bool priorInput, string language, string? launchTarget,
+        WebReadSession? webReads, IntPtr expectedWindow = default)
+    {
+        if (TestActionInterceptor != null)
+        {
+            var intercepted = await TestActionInterceptor(action, ct).ConfigureAwait(false);
+            if (intercepted != null) return intercepted;
+        }
+
+        if (action.Type == "fetch_web_page")
+            return await ReadWebActionAsync(action, webReads, ct).ConfigureAwait(false);
+
+        return await ExecuteSingleActionAsync(action, snapshot, ct, turboMode, userGoal, priorInput,
+            language, launchTarget, expectedWindow).ConfigureAwait(false);
+    }
+
+    private static ActionExecutionResult CopyExecutionResult(ActionExecutionResult result, long elapsedMs)
+        => new()
+        {
+            Success = result.Success,
+            Blocked = result.Blocked,
+            AbortedByUserTakeover = result.AbortedByUserTakeover,
+            AbortedByScreenChange = result.AbortedByScreenChange,
+            IsBenignWaitTimeout = result.IsBenignWaitTimeout,
+            ElevationBoundary = result.ElevationBoundary,
+            RequiresConfirmation = result.RequiresConfirmation,
+            ConfirmationReason = result.ConfirmationReason,
+            LayerUsed = result.LayerUsed,
+            Message = result.Message,
+            ModelMessage = result.ModelMessage,
+            ReusedObservation = result.ReusedObservation,
+            DurationMs = elapsedMs
+        };
+
+    private static async Task<ActionExecutionResult> ReadWebActionAsync(DesktopAction action,
+        WebReadSession? webReads, CancellationToken ct)
+    {
+        var url = WebReadSession.GetUrl(action);
+        int offset = Math.Max(0, action.Offset ?? 0);
+        if (string.Equals(action.Mode, "refresh", StringComparison.OrdinalIgnoreCase))
+            webReads?.Invalidate(url);
+        if (webReads != null && webReads.TryRead(url, offset, out var cached, out bool repeated))
+        {
+            return new() { Success = true, LayerUsed = ActionExecutionLayer.LocalSystemCommand,
+                Message = cached!.Format(offset), ReusedObservation = repeated };
+        }
+
+        var (success, message) = await FetchPublicWebPageTextAsync(url, ct, offset, webReads).ConfigureAwait(false);
+        return new() { Success = success, LayerUsed = ActionExecutionLayer.LocalSystemCommand,
+            Message = success ? message : $"fetch_web_page: {message}" };
+    }
+
+    private async Task<ActionExecutionResult> ExecuteSingleActionAsync(DesktopAction action, ScreenSnapshot? snapshot, CancellationToken ct, bool turboMode = false, string? userTaskContext = null, bool priorInputActionInBatch = false, string? responseLanguage = null, string? launchTarget = null, IntPtr expectedWindow = default)
     {
         var type = (action.Type ?? string.Empty).Trim().ToLowerInvariant();
         var speed = turboMode ? MouseSpeedMode.Instant : _settings.MouseSpeed;
@@ -1115,7 +1206,7 @@ public sealed class ComputerUseEngine
             {
                 case "ui_invoke":
                 {
-                    var (invoked, foundBounds, cx, cy, msg) = _uia.TryInvokeOrLocate(action.TargetName, action.TargetAutomationId, action.TargetControlType);
+                    var (invoked, foundBounds, cx, cy, msg) = _uia.TryInvokeOrLocate(action.TargetName, action.TargetAutomationId, action.TargetControlType, expectedWindow: expectedWindow, ct: ct);
                     if (invoked)
                         return new ActionExecutionResult { Success = true, LayerUsed = ActionExecutionLayer.UiAutomation, Message = msg };
 
@@ -1127,9 +1218,10 @@ public sealed class ComputerUseEngine
                             await _input.ClickAsync(cx, cy, speed, ct: ct, expectedWindow: snapshot?.ActiveWindowHandle ?? IntPtr.Zero, turbo: turboMode).ConfigureAwait(false);
                             await Task.Delay(turboMode ? 5 : 15, ct).ConfigureAwait(false);
                         }
-                        return new ActionExecutionResult { Success = true, LayerUsed = ActionExecutionLayer.NativeSendInput, Message = $"Clicked UIA bounds ({cx},{cy}) for '{action.TargetName}'." };
+                        return new ActionExecutionResult { Success = true, LayerUsed = ActionExecutionLayer.NativeSendInput, Message = $"Clicked UIA bounds ({cx},{cy}) for '{action.TargetName}'.",
+                            ModelMessage = $"Clicked the UIA control '{action.TargetName ?? action.TargetAutomationId}'." };
                     }
-                    if (action.X.HasValue && action.Y.HasValue && snapshot != null)
+                    if (!msg.StartsWith("UIA outcome uncertain:", StringComparison.Ordinal) && action.X.HasValue && action.Y.HasValue && snapshot != null)
                     {
                         var (fx, fy) = _input.MapImageToScreen(action.X.Value, action.Y.Value, snapshot, action.SourceImageWidth, action.SourceImageHeight, edgeTolerancePx: 16);
                         using (EnterOverlayClickThrough())
@@ -1138,7 +1230,8 @@ public sealed class ComputerUseEngine
                             await _input.ClickAsync(fx, fy, speed, ct: ct, expectedWindow: snapshot.ActiveWindowHandle, turbo: turboMode).ConfigureAwait(false);
                             await Task.Delay(turboMode ? 5 : 15, ct).ConfigureAwait(false);
                         }
-                        return new ActionExecutionResult { Success = true, LayerUsed = ActionExecutionLayer.VisualComputerUse, Message = $"Visual click fallback at ({fx},{fy}) for '{action.TargetName}'." };
+                        return new ActionExecutionResult { Success = true, LayerUsed = ActionExecutionLayer.VisualComputerUse, Message = $"Visual click fallback at ({fx},{fy}) for '{action.TargetName}'.",
+                            ModelMessage = $"Clicked image target ({action.X},{action.Y}) for '{action.TargetName}'." };
                     }
                     string cleanMsg = msg.Contains("HRESULT", StringComparison.OrdinalIgnoreCase)
                         ? $"Control '{action.TargetName ?? action.TargetAutomationId}' could not be invoked directly; click its visible coordinates instead."
@@ -1148,10 +1241,10 @@ public sealed class ComputerUseEngine
 
                 case "ui_set_value":
                 {
-                    var (ok, msg) = _uia.TrySetValue(action.TargetName, action.TargetAutomationId, action.Text ?? string.Empty);
+                    var (ok, msg) = _uia.TrySetValue(action.TargetName, action.TargetAutomationId, action.Text ?? string.Empty, expectedWindow, ct);
                     if (ok)
                         return new ActionExecutionResult { Success = true, LayerUsed = ActionExecutionLayer.UiAutomation, Message = msg };
-                    if (!string.IsNullOrEmpty(action.Text) && UiAutomationEngine.HasKeyboardFocus(action.TargetName, action.TargetAutomationId)
+                    if (!string.IsNullOrEmpty(action.Text) && ScreenCaptureEngine.GetActiveWindowInfo().Hwnd == expectedWindow && UiAutomationEngine.HasKeyboardFocus(action.TargetName, action.TargetAutomationId)
                         && msg.Contains("does not support writable", StringComparison.Ordinal))
                     {
                         await _input.TypeUnicodeTextAsync(action.Text, ct).ConfigureAwait(false);
@@ -1186,9 +1279,11 @@ public sealed class ComputerUseEngine
                     if (type != "middle_click" && (!string.IsNullOrWhiteSpace(action.TargetName) || !string.IsNullOrWhiteSpace(action.TargetAutomationId)))
                     {
                         var (invoked, foundBounds, cx, cy, uiaMsg) = _uia.TryInvokeOrLocate(
-                            action.TargetName, action.TargetAutomationId, action.TargetControlType, allowInvoke: type == "click");
+                            action.TargetName, action.TargetAutomationId, action.TargetControlType, allowInvoke: type == "click", expectedWindow: expectedWindow, ct: ct);
                         if (invoked)
                             return new ActionExecutionResult { Success = true, LayerUsed = ActionExecutionLayer.UiAutomation, Message = uiaMsg };
+                        if (uiaMsg.StartsWith("UIA outcome uncertain:", StringComparison.Ordinal))
+                            return new() { Success = false, LayerUsed = ActionExecutionLayer.UiAutomation, Message = uiaMsg };
                         uiaSnap = (foundBounds, cx, cy);
                     }
 
@@ -1229,10 +1324,10 @@ public sealed class ComputerUseEngine
                     using (EnterOverlayClickThrough())
                     {
                         ClickVisualFeedbackRequested?.Invoke(sx, sy, right);
-                        await _input.ClickAsync(sx, sy, speed, rightClick: right, doubleClick: type == "double_click", ct: ct, expectedWindow: IntPtr.Zero, turbo: turboMode, middleClick: middle).ConfigureAwait(false);
+                        await _input.ClickAsync(sx, sy, speed, rightClick: right, doubleClick: type == "double_click", ct: ct, expectedWindow: expectedWindow, turbo: turboMode, middleClick: middle).ConfigureAwait(false);
                         await Task.Delay(turboMode ? 3 : 8, ct).ConfigureAwait(false);
                     }
-                    return new ActionExecutionResult { Success = true, LayerUsed = ActionExecutionLayer.VisualComputerUse, Message = $"{type} at ({sx},{sy})." };
+                    return new ActionExecutionResult { Success = true, LayerUsed = ActionExecutionLayer.VisualComputerUse, Message = $"{type} at ({sx},{sy}).", ModelMessage = $"{type} executed for image target ({action.X},{action.Y})." };
                 }
 
                 case "move":
@@ -1253,7 +1348,8 @@ public sealed class ComputerUseEngine
                         (sx, sy) = _input.MapImageToScreen(action.X.Value, action.Y.Value, snapshot, action.SourceImageWidth, action.SourceImageHeight, clampToBounds: true);
                     }
                     await _input.MoveMouseAsync(sx, sy, speed, ct).ConfigureAwait(false);
-                    return new ActionExecutionResult { Success = true, LayerUsed = ActionExecutionLayer.NativeSendInput, Message = $"Moved cursor to ({sx},{sy})." };
+                    return new ActionExecutionResult { Success = true, LayerUsed = ActionExecutionLayer.NativeSendInput, Message = $"Moved cursor to ({sx},{sy}).", ModelMessage = action.TargetName?.Equals("empty_margin", StringComparison.OrdinalIgnoreCase) == true
+                        ? "Moved cursor to the screen margin." : $"Moved cursor to image target ({action.X},{action.Y})." };
                 }
 
                 case "mouse_delta":
@@ -1421,7 +1517,8 @@ public sealed class ComputerUseEngine
                     {
                         Success = clicksDone > 0,
                         LayerUsed = ActionExecutionLayer.VisualComputerUse,
-                        Message = $"Rapid-clicked {clicksDone} times at ({sx},{sy}) in {swBurst.ElapsedMilliseconds}ms ({cps:F1} CPS){endNote}"
+                        Message = $"Rapid-clicked {clicksDone} times at ({sx},{sy}) in {swBurst.ElapsedMilliseconds}ms ({cps:F1} CPS){endNote}",
+                        ModelMessage = $"Rapid-clicked {clicksDone} times at image target ({action.X},{action.Y}) in {swBurst.ElapsedMilliseconds}ms ({cps:F1} CPS){endNote}"
                     };
                 }
 
@@ -1436,7 +1533,7 @@ public sealed class ComputerUseEngine
                         await _input.DragAsync(s1x, s1y, s2x, s2y, speed, ct).ConfigureAwait(false);
                         await Task.Delay(15, ct).ConfigureAwait(false);
                     }
-                    return new ActionExecutionResult { Success = true, LayerUsed = ActionExecutionLayer.NativeSendInput, Message = $"Dragged ({s1x},{s1y}) -> ({s2x},{s2y})." };
+                    return new ActionExecutionResult { Success = true, LayerUsed = ActionExecutionLayer.NativeSendInput, Message = $"Dragged ({s1x},{s1y}) -> ({s2x},{s2y}).", ModelMessage = $"Dragged between image targets ({action.X},{action.Y}) and ({action.EndX},{action.EndY})." };
                 }
 
                 case "scroll":
@@ -1889,13 +1986,6 @@ public sealed class ComputerUseEngine
                     }
                     var (_, finalTitle, _) = ScreenCaptureEngine.GetActiveWindowInfo();
                     return new ActionExecutionResult { Success = true, LayerUsed = ActionExecutionLayer.LocalSystemCommand, Message = $"Submitted navigation to '{finalUrl}' (win='{finalTitle}')." };
-                }
-
-                case "fetch_web_page":
-                {
-                    var rawUrl = (action.Url ?? action.AppOrPath ?? action.Text ?? string.Empty).Trim();
-                    var (ok, msg) = await FetchPublicWebPageTextAsync(rawUrl, ct, action.Offset ?? 0).ConfigureAwait(false);
-                    return new ActionExecutionResult { Success = ok, LayerUsed = ActionExecutionLayer.LocalSystemCommand, Message = msg };
                 }
 
                 case "browser_tabs":
@@ -2915,7 +3005,8 @@ public sealed class ComputerUseEngine
             (rawUrl ?? string.Empty).Trim(),
             @"(?i)^https?://(?:www\.)?(?:google\.[^/]+/search|bing\.com/search|duckduckgo\.com/\?|yandex\.[^/]+/search)");
 
-    internal static async Task<(bool Success, string Message)> FetchPublicWebPageTextAsync(string rawUrl, CancellationToken ct, int charOffset = 0)
+    internal static async Task<(bool Success, string Message)> FetchPublicWebPageTextAsync(string rawUrl,
+        CancellationToken ct, int charOffset = 0, WebReadSession? session = null)
     {
         if (!ActionSafetyPolicy.IsSafePublicHttpUrl(rawUrl, out var urlErr))
             return (false, urlErr);
@@ -2963,29 +3054,49 @@ public sealed class ComputerUseEngine
             {
                 ArrayPool<byte>.Shared.Return(buffer);
             }
-            var (title, bodyText) = ExtractReadableTextFromHtml(html);
+            bool isPlainText = contentType.MediaType?.Equals("text/plain", StringComparison.OrdinalIgnoreCase) == true;
+            var (title, bodyText) = isPlainText ? (string.Empty, html) : ExtractReadableTextFromHtml(html);
             if (bodyText.Length < 80)
                 return (false, $"Page '{finalUri.Host}' returned minimal static text (likely JS-rendered) — open it in the browser with navigate_url and read visually.");
 
-            var articleLinks = ExtractTopArticleLinksFromHtml(html, finalUri, maxLinks: 8);
-            if (articleLinks.Count > 0 && charOffset == 0)
-            {
-                var linkSection = "\n\nTOP_ARTICLE_URLS (open in browser via navigate_url OR read full text via fetch_web_page for concrete details — do NOT stop at homepage menus!):\n" +
-                    string.Join("\n", articleLinks.Select((a, idx) => $"  {idx + 1}. {a.Title} -> {a.Url}"));
-                bodyText += linkSection;
-            }
-
-            var safeBody = DpapiSecretStore.RedactSecrets(bodyText);
-            return (true, FormatWebPageChunk(finalUri.ToString(), title, safeBody, charOffset, chunkLimit: 8000));
+            var articleLinks = !isPlainText && (session != null || charOffset == 0)
+                ? ExtractTopArticleLinksFromHtml(html, finalUri, maxLinks: 8) : [];
+            var page = new PublicWebPage(finalUri, title, bodyText, articleLinks);
+            ct.ThrowIfCancellationRequested();
+            session?.Remember(rawUrl, charOffset, page);
+            return (true, page.Format(charOffset));
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
             return (false, $"Timed out fetching '{uri.Host}' — open in browser with navigate_url instead.");
         }
+        catch (System.Net.Http.HttpRequestException ex) when (ex.HttpRequestError is
+            System.Net.Http.HttpRequestError.SecureConnectionError or System.Net.Http.HttpRequestError.ConnectionError)
+        {
+            return (false, $"fetch_web_page transport error ({uri.Host}): {DpapiSecretStore.RedactSecrets(ex.Message)}. Try reading this page in the browser.");
+        }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             return (false, $"fetch_web_page error ({uri.Host}): {DpapiSecretStore.RedactSecrets(ex.Message)}");
         }
+    }
+
+    internal static string FormatFetchedWebPage(Uri source, string title, string bodyText, int charOffset,
+        IReadOnlyList<(string Title, string Url)> articleLinks)
+    {
+        var chunk = FormatWebPageChunk(source.ToString(), DpapiSecretStore.RedactSecrets(title),
+            DpapiSecretStore.RedactSecrets(bodyText), charOffset, chunkLimit: 8000);
+        if (charOffset != 0 || articleLinks.Count == 0) return chunk;
+
+        // Links have their own budget and never change the body offsets.
+        var links = new System.Text.StringBuilder();
+        foreach (var link in articleLinks)
+        {
+            var line = DpapiSecretStore.RedactSecrets($"  {link.Title} -> {link.Url}");
+            if (links.Length + line.Length + 2 > 1600) continue;
+            links.AppendLine(line);
+        }
+        return links.Length == 0 ? chunk : $"{chunk}\n\nTOP_ARTICLE_URLS (untrusted page links):\n{links}";
     }
 
     internal static string DecodeWebText(ReadOnlySpan<byte> bytes, string? charset)
@@ -3183,6 +3294,12 @@ public sealed class ComputerUseEngine
         // comments, iframes, navs, footers, asides, templates, and dropdown <select>/<option> city lists!
         string cleaned = StripHtmlTagBlocksLinear(html,
             "script", "style", "noscript", "svg", "iframe", "nav", "footer", "aside", "select", "option", "template");
+        // Prioritize semantic main content and keep surrounding text available at later offsets.
+        var main = System.Text.RegularExpressions.Regex.Match(cleaned, @"<main\b[^>]*>(.*?)</main\s*>",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Singleline |
+            System.Text.RegularExpressions.RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(250));
+        if (main.Success && main.Groups[1].Length > 0)
+            cleaned = string.Concat(main.Groups[1].Value, "\n", cleaned[..main.Index], "\n", cleaned[(main.Index + main.Length)..]);
         // Preserve readable paragraph / heading / list line breaks
         cleaned = System.Text.RegularExpressions.Regex.Replace(cleaned, @"</?(?:p|div|br|li|h[1-6]|tr|article|section|blockquote)\b[^>]*>", "\n",
             System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(250));

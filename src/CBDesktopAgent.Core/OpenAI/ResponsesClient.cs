@@ -161,7 +161,10 @@ public sealed class ResponsesClient
         string? reasoningEffortOverride = null,
         int maxActionsPerTurn = 6,
         string? imageDetailOverride = null,
-        string? responseLanguage = null)
+        string? responseLanguage = null,
+        bool useChainEffortUpdate = false,
+        string? previousChainEffort = null,
+        string? chainRequestEffort = null)
     {
         var apiKey = _secrets.LoadApiKey();
         if (string.IsNullOrWhiteSpace(apiKey))
@@ -180,7 +183,8 @@ public sealed class ResponsesClient
         var result = await ExecuteStreamingRequestAsync(
             apiKey, modelId, systemInstructions, userContextMessage, screenshot,
             includeComputerTools, tryNative, taskId, previousResponseId, priorToolOutputs, onTextDelta, ct,
-            reasoningEffortOverride, maxActionsPerTurn, imageDetailOverride, responseLanguage).ConfigureAwait(false);
+            reasoningEffortOverride, maxActionsPerTurn, imageDetailOverride, responseLanguage,
+            useChainEffortUpdate, previousChainEffort, chainRequestEffort).ConfigureAwait(false);
 
         // Automatic fallback if native computer_use_preview tool is rejected
         if (!result.Success && includeComputerTools && tryNative && result.HttpStatusCode is 400 or 404 &&
@@ -189,10 +193,27 @@ public sealed class ResponsesClient
             result = await ExecuteStreamingRequestAsync(
                 apiKey, modelId, systemInstructions, userContextMessage, screenshot,
                 includeComputerTools, tryNativeComputerTool: false, taskId, previousResponseId, priorToolOutputs, onTextDelta, ct,
-                reasoningEffortOverride, maxActionsPerTurn, imageDetailOverride, responseLanguage).ConfigureAwait(false);
+                reasoningEffortOverride, maxActionsPerTurn, imageDetailOverride, responseLanguage,
+            useChainEffortUpdate, previousChainEffort, chainRequestEffort).ConfigureAwait(false);
         }
 
         return result;
+    }
+
+    internal static bool SupportsChainEffortUpdate(string modelId, string baseUrl)
+        => modelId.StartsWith("gpt-6-", StringComparison.OrdinalIgnoreCase) &&
+           string.Equals(baseUrl.TrimEnd('/'), "https://api.openai.com/v1", StringComparison.OrdinalIgnoreCase);
+
+    internal static void AppendChainEffortUpdate(JsonArray input, string defaultEffort, string desiredEffort,
+        string? previousEffort)
+    {
+        if (string.Equals(desiredEffort, previousEffort ?? defaultEffort, StringComparison.OrdinalIgnoreCase))
+            return;
+        input.Add(new JsonObject
+        {
+            ["type"] = "configuration_update",
+            ["reasoning"] = new JsonObject { ["effort"] = desiredEffort }
+        });
     }
 
     private async Task<ResponsesTurnResult> ExecuteStreamingRequestAsync(
@@ -211,7 +232,10 @@ public sealed class ResponsesClient
         string? reasoningEffortOverride = null,
         int maxActionsPerTurn = 6,
         string? imageDetailOverride = null,
-        string? responseLanguage = null)
+        string? responseLanguage = null,
+        bool useChainEffortUpdate = false,
+        string? previousChainEffort = null,
+        string? chainRequestEffort = null)
     {
         var sw = Stopwatch.StartNew();
         long firstTokenMs = 0;
@@ -245,6 +269,15 @@ public sealed class ResponsesClient
             }
         }
 
+        var effort = string.IsNullOrWhiteSpace(reasoningEffortOverride) ? _settings.ReasoningEffort : reasoningEffortOverride;
+        if (useChainEffortUpdate && !string.IsNullOrWhiteSpace(previousResponseId) &&
+            SupportsChainEffortUpdate(modelId, _settings.OpenAiBaseUrl))
+        {
+            var baseEffort = chainRequestEffort ?? _settings.ReasoningEffort;
+            AppendChainEffortUpdate(inputArr, baseEffort, effort, previousChainEffort ?? _settings.ReasoningEffort);
+            effort = baseEffort;
+        }
+
         var contentArr = new JsonArray
         {
             new JsonObject { ["type"] = "input_text", ["text"] = userContextMessage }
@@ -269,7 +302,6 @@ public sealed class ResponsesClient
             ["content"] = contentArr
         });
 
-        var effort = string.IsNullOrWhiteSpace(reasoningEffortOverride) ? _settings.ReasoningEffort : reasoningEffortOverride;
         var payload = new JsonObject
         {
             ["model"] = modelId,
@@ -1259,7 +1291,7 @@ public sealed class ResponsesClient
                                 ["target_automation_id"] = new JsonObject { ["type"] = "string" },
                                 ["app_or_path"] = new JsonObject { ["type"] = "string", ["description"] = "App name/path, URL, or user-profile file/folder path (supports Desktop\\..., Documents\\..., Downloads\\..., %USERPROFILE%)." },
                                 ["arguments"] = new JsonObject { ["type"] = "string" },
-                                ["mode"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("create", "overwrite", "append", "replace", "keystrokes", "auto", "centroid", "fixed", "list", "switch", "close_matching", "keep_only", "continuous"), ["description"] = "write_text_file: create/overwrite/append/replace; type_text: keystrokes/auto; watch_and_click_change: centroid (new target center) or fixed (ROI center); browser_tabs: list/switch/close_matching/keep_only; rapid_click: continuous (until stopped/takeover)." },
+                                ["mode"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("create", "overwrite", "append", "replace", "keystrokes", "auto", "centroid", "fixed", "list", "switch", "close_matching", "keep_only", "continuous", "refresh"), ["description"] = "write_text_file: create/overwrite/append/replace; fetch_web_page: refresh; type_text: keystrokes/auto; watch_and_click_change: centroid (new target center) or fixed (ROI center); browser_tabs: list/switch/close_matching/keep_only; rapid_click: continuous (until stopped/takeover)." },
                                 ["repeat_count"] = new JsonObject { ["type"] = "integer", ["description"] = "For watch_and_click_change: target visual-change clicks to execute locally at ~40-120ms ($0 cost, 1..45; auto-stops on results screen)." },
                                 ["click_first_x"] = new JsonObject { ["type"] = "integer", ["description"] = "Optional screenshot X (>0) to click INSIDE watch_and_click_change immediately before watching (e.g. Aim Trainer Target #1 or Reaction Time Start). OMIT completely if not needed; NEVER pass 0." },
                                 ["click_first_y"] = new JsonObject { ["type"] = "integer", ["description"] = "Optional screenshot Y (>0) to click INSIDE watch_and_click_change immediately before watching. OMIT completely if not needed; NEVER pass 0." },
@@ -1267,8 +1299,8 @@ public sealed class ResponsesClient
                                 ["keep_tabs"] = new JsonObject { ["type"] = "array", ["items"] = new JsonObject { ["type"] = "string" }, ["description"] = "For browser_tabs mode='keep_only': list of tab title keywords to KEEP (e.g. ['Daha 17', 'Kanal D']); surgically closes all other tabs ONLY after verifying every keep target exists!" },
                                 ["target_tabs"] = new JsonObject { ["type"] = "array", ["items"] = new JsonObject { ["type"] = "string" }, ["description"] = "For browser_tabs mode='close_matching': list of tab title keywords to close." },
                                 ["tab_index"] = new JsonObject { ["type"] = "integer", ["description"] = "For browser_tabs mode='switch': exact 1-based tab number from OPEN_TABS list (e.g. 5) so similar titles never collide!" },
-                                ["url"] = new JsonObject { ["type"] = "string", ["description"] = "For navigate_url (direct URL or search query) OR fetch_web_page (public http/https URL to cleanly extract up to 12,000 chars of article/table text in ~400ms without cookie banners!)." },
-                                ["offset"] = new JsonObject { ["type"] = "integer", ["description"] = "Optional 0-based character offset for fetch_web_page when reading subsequent 12,000-char chunks of a very long web document." },
+                                ["url"] = new JsonObject { ["type"] = "string", ["description"] = "For navigate_url (direct URL or search query) OR fetch_web_page (public HTTP(S) URL. Batch independent source reads together. Successful pages may be reused during the task; set mode=refresh for a current reading when needed.)." },
+                                ["offset"] = new JsonObject { ["type"] = "integer", ["description"] = "Optional 0-based character offset for fetch_web_page when reading subsequent chunks of a long web document. Use the next offset in the tool result." },
                                 ["new_tab"] = new JsonObject { ["type"] = "boolean", ["description"] = "For navigate_url: set true ONCE on your first search/site so the user's open tabs are preserved, then set false to reuse that same research tab for follow-up searches/links!" },
                                 ["duration_ms"] = new JsonObject { ["type"] = "integer", ["description"] = "Duration in ms: for rapid_click (200..10000), hold_keys (100..3000, e.g. 750ms diagonal WASD move), or mouse_hold (100..4000, e.g. 900ms mining/attack)." },
                                 ["button"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("left", "right", "middle"), ["description"] = "For mouse_hold: which mouse button to hold down ('left' for mining/attack, 'right' for aim/place/eat)." },

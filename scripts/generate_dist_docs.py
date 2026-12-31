@@ -3,7 +3,7 @@ import datetime
 import os
 
 parser = argparse.ArgumentParser(description="Generate CB Desktop Agent localized distribution documentation.")
-parser.add_argument("--version", default="2.3.3", help="Target release version (e.g. 2.3.3)")
+parser.add_argument("--version", default="2.3.4", help="Target release version (e.g. 2.3.4)")
 args = parser.parse_args()
 VERSION = args.version
 BUILD_DATE = datetime.date.today().isoformat()
@@ -24,6 +24,10 @@ Developer: Cenk Barut
 
     "CHANGELOG.txt": """CB Desktop Agent — Changelog
 Developed by Cenk Barut
+
+[v2.3.4]
+- Güncel ekran ve odak denetimleri, sesli görev kesme, çok kaynaklı araştırma ve dosya teslim kanıtı geliştirildi.
+- Sessiz kaldırma kullanıcı verilerini korur.
 
 [v2.3.3] — 2026-12-30
 Veri Bütünlüğü, Şeffaf İptal Maliyet Muhasebesi, Güvenli UAC/UIPI Sınıflandırması ve Otomatik Devam, GoalContract & Kanıt Tabanlı Doğrulama, 3D/Pointer-Lock Adaptasyonu ve Responsive Panel:

@@ -1,22 +1,34 @@
 param(
-    [string]$Version = "2.3.3"
+    [ValidatePattern('^\d+\.\d+\.\d+$')]
+    [string]$Version = "2.3.4"
 )
 $ErrorActionPreference = "Stop"
 
 $dotnet = Join-Path $env:LOCALAPPDATA "Microsoft\dotnet\dotnet.exe"
 if (-not (Test-Path $dotnet)) { $dotnet = "dotnet" }
 
-$distRoot = Join-Path $PSScriptRoot "..\dist\CB Desktop Agent v$Version"
+$repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
+$distRoot = Join-Path $repoRoot "dist\CB Desktop Agent v$Version"
 $appOut = Join-Path $distRoot "App"
 
-if (Test-Path $appOut) { Remove-Item -Recurse -Force $appOut }
+foreach ($path in @((Join-Path $repoRoot 'dist'), $distRoot, $appOut)) {
+    if ((Test-Path -LiteralPath $path) -and ((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Release output must not be a reparse point: $path"
+    }
+}
+if (Test-Path -LiteralPath $appOut) {
+    if ((Resolve-Path -LiteralPath $appOut).Path -ne $appOut) { throw "Unexpected publish path: $appOut" }
+    Remove-Item -LiteralPath $appOut -Recurse -Force
+}
 New-Item -ItemType Directory -Force -Path $appOut | Out-Null
 
 # Generate matching localized dist documentation before packaging
 $distDocsScript = Join-Path $PSScriptRoot "generate_dist_docs.py"
 if (Test-Path $distDocsScript) {
     $py = Get-Command python -ErrorAction SilentlyContinue
-    if ($py) { & python $distDocsScript --version $Version }
+    if (!$py) { throw 'Python is required to generate distribution documentation.' }
+    & python $distDocsScript --version $Version
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
 Write-Host "=== Publishing Self-Contained win-x64 Release (CBDesktopAgent.exe v$Version) ===" -ForegroundColor Cyan
@@ -57,21 +69,20 @@ if ($iscc) {
     & $iscc "/DMyAppVersion=$Version" "/DMyShortVersion=$Version" (Join-Path $PSScriptRoot "installer.iss")
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 } else {
-    Write-Warning "Inno Setup (ISCC.exe) not found; skipped CBDesktopAgent_Setup.exe compilation."
+    throw 'Inno Setup (ISCC.exe) is required to build the installer.'
 }
 
 # Generate SHA256SUMS.txt for reproducible integrity verification
 $shaLines = @()
 $setupPath = Join-Path $distRoot "CBDesktopAgent_Setup.exe"
-if (Test-Path $setupPath) {
-    $h = (Get-FileHash -Path $setupPath -Algorithm SHA256).Hash.ToLowerInvariant()
-    $shaLines += "$h  CBDesktopAgent_Setup.exe"
-}
+if (!(Test-Path -LiteralPath $setupPath)) { throw "Installer not found: $setupPath" }
+$h = (Get-FileHash -LiteralPath $setupPath -Algorithm SHA256).Hash.ToLowerInvariant()
+$shaLines += "$h  CBDesktopAgent_Setup.exe"
 if (Test-Path $exePath) {
     $h = (Get-FileHash -Path $exePath -Algorithm SHA256).Hash.ToLowerInvariant()
     $shaLines += "$h  App/CBDesktopAgent.exe"
 }
 $shaPath = Join-Path $distRoot "SHA256SUMS.txt"
-Set-Content -Path $shaPath -Value ($shaLines -join "`r`n") -Encoding UTF8
+Set-Content -LiteralPath $shaPath -Value $shaLines -Encoding ascii
 Write-Host "SHA-256 manifest written: $shaPath" -ForegroundColor Green
 Get-Content $shaPath

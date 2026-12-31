@@ -445,18 +445,29 @@ public sealed class UiAutomationEngine
         return sb.ToString();
     }
 
-    public (bool Success, string Message) TryInvokeControl(string? targetName, string? automationId, string? controlType = null)
+    internal static bool CanApplyUiaAction(IntPtr expected, IntPtr foreground, long now, long expiresAt, CancellationToken ct)
+        => expected != IntPtr.Zero && expected == foreground && now < expiresAt && !ct.IsCancellationRequested;
+
+    private static void EnsureCurrentUiaTarget(IntPtr hwnd, long expiresAt, CancellationToken ct)
+    {
+        if (!CanApplyUiaAction(hwnd, GetForegroundWindow(), Environment.TickCount64, expiresAt, ct))
+            throw new InvalidOperationException("The foreground changed or the action expired. Inspect the current view.");
+    }
+
+    public (bool Success, string Message) TryInvokeControl(string? targetName, string? automationId, string? controlType = null, IntPtr expectedWindow = default, CancellationToken ct = default)
     {
         var hwnd = GetForegroundWindow();
-        if (hwnd == IntPtr.Zero || IsOwnProcessWindow(hwnd) || IsHungAppWindow(hwnd) || IsUiaCoolingDown(hwnd))
+        if (hwnd == IntPtr.Zero || (expectedWindow != IntPtr.Zero && expectedWindow != hwnd) ||
+            IsOwnProcessWindow(hwnd) || IsHungAppWindow(hwnd) || IsUiaCoolingDown(hwnd))
             return (false, $"UIA unavailable or cooling down for foreground window.");
 
-        if (TryRunBoundedUia(hwnd, DefaultActionTimeoutMs, () => TryInvokeControlCore(hwnd, targetName, automationId, controlType), out var res))
+        long expiresAt = Environment.TickCount64 + DefaultActionTimeoutMs;
+        if (TryRunBoundedUia(hwnd, DefaultActionTimeoutMs, () => TryInvokeControlCore(hwnd, targetName, automationId, controlType, expiresAt, ct), out var res))
             return res;
         return (false, $"UIA invoke timed out after {DefaultActionTimeoutMs}ms (fallback to visual click).");
     }
 
-    private (bool Success, string Message) TryInvokeControlCore(IntPtr hwnd, string? targetName, string? automationId, string? controlType)
+    private (bool Success, string Message) TryInvokeControlCore(IntPtr hwnd, string? targetName, string? automationId, string? controlType, long expiresAt, CancellationToken ct)
     {
         var el = FindControlInWindow(hwnd, targetName, automationId, controlType);
         if (el == null)
@@ -466,24 +477,29 @@ public sealed class UiAutomationEngine
         {
             if (el.TryGetCurrentPattern(InvokePattern.Pattern, out object invObj) && invObj is InvokePattern invoke)
             {
+                EnsureCurrentUiaTarget(hwnd, expiresAt, ct);
                 invoke.Invoke();
                 return (true, $"UIA Invoke succeeded on '{targetName}'.");
             }
             if (el.TryGetCurrentPattern(TogglePattern.Pattern, out object togObj) && togObj is TogglePattern toggle)
             {
+                EnsureCurrentUiaTarget(hwnd, expiresAt, ct);
                 toggle.Toggle();
                 return (true, $"UIA Toggle succeeded on '{el.Current.Name}'.");
             }
             if (el.TryGetCurrentPattern(SelectionItemPattern.Pattern, out object selObj) && selObj is SelectionItemPattern sel)
             {
+                EnsureCurrentUiaTarget(hwnd, expiresAt, ct);
                 sel.Select();
                 return (true, $"UIA Select succeeded on '{el.Current.Name}'.");
             }
             if (el.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out object expObj) && expObj is ExpandCollapsePattern exp)
             {
+                EnsureCurrentUiaTarget(hwnd, expiresAt, ct);
                 exp.Expand();
                 return (true, $"UIA Expand succeeded on '{el.Current.Name}'.");
             }
+            EnsureCurrentUiaTarget(hwnd, expiresAt, ct);
             el.SetFocus();
             return (false, $"Control '{el.Current.Name}' focused but has no InvokePattern (fallback to visual click).");
         }
@@ -493,18 +509,24 @@ public sealed class UiAutomationEngine
         }
     }
 
-    public (bool Success, string Message) TrySetValue(string? targetName, string? automationId, string value)
+    public (bool Success, string Message) TrySetValue(string? targetName, string? automationId, string value, IntPtr expectedWindow = default, CancellationToken ct = default)
     {
         var hwnd = GetForegroundWindow();
-        if (hwnd == IntPtr.Zero || IsOwnProcessWindow(hwnd) || IsHungAppWindow(hwnd) || IsUiaCoolingDown(hwnd))
+        if (hwnd == IntPtr.Zero || (expectedWindow != IntPtr.Zero && expectedWindow != hwnd) ||
+            IsOwnProcessWindow(hwnd) || IsHungAppWindow(hwnd) || IsUiaCoolingDown(hwnd))
             return (false, "UIA unavailable or cooling down for foreground window.");
 
-        if (TryRunBoundedUia(hwnd, DefaultActionTimeoutMs, () => TrySetValueCore(hwnd, targetName, automationId, value), out var res))
+        long expiresAt = Environment.TickCount64 + DefaultActionTimeoutMs;
+        if (TryRunBoundedUia(hwnd, DefaultActionTimeoutMs, () => TrySetValueCore(hwnd, targetName, automationId, value, expiresAt, ct), out var res))
             return res;
         return (false, $"UIA SetValue timed out after {DefaultActionTimeoutMs}ms (fallback to SendInput typing).");
     }
 
-    private (bool Success, string Message) TrySetValueCore(IntPtr hwnd, string? targetName, string? automationId, string value)
+    internal static bool HasEquivalentText(string actual, string requested)
+        => string.Equals(actual, requested, StringComparison.Ordinal) ||
+           string.Equals(actual.ReplaceLineEndings("\n"), requested.ReplaceLineEndings("\n"), StringComparison.Ordinal);
+
+    private (bool Success, string Message) TrySetValueCore(IntPtr hwnd, string? targetName, string? automationId, string value, long expiresAt, CancellationToken ct)
     {
         var el = FindControlInWindow(hwnd, targetName, automationId, null);
         if (el == null)
@@ -514,10 +536,22 @@ public sealed class UiAutomationEngine
         {
             if (el.TryGetCurrentPattern(ValuePattern.Pattern, out object valObj) && valObj is ValuePattern vp && !vp.Current.IsReadOnly)
             {
+                EnsureCurrentUiaTarget(hwnd, expiresAt, ct);
                 vp.SetValue(value);
-                if (vp.Current.Value != value) return (false, "Value was not confirmed.");
-                return (true, $"UIA ValuePattern set on '{el.Current.Name}'.");
+                if (HasEquivalentText(vp.Current.Value, value))
+                    return (true, $"UIA ValuePattern set on '{el.Current.Name}'.");
+
+                // Some providers acknowledge SetValue before the accessibility value updates.
+                // Read the same element again; never write a second time or move keyboard focus.
+                for (int attempt = 0; attempt < 3 && GetForegroundWindow() == hwnd; attempt++)
+                {
+                    Thread.Sleep(30);
+                    if (GetForegroundWindow() == hwnd && HasEquivalentText(vp.Current.Value, value))
+                        return (true, $"UIA ValuePattern set on '{el.Current.Name}'.");
+                }
+                return (false, "The control did not confirm the value. Inspect the current input before retrying.");
             }
+            EnsureCurrentUiaTarget(hwnd, expiresAt, ct);
             el.SetFocus();
             return (false, "Control does not support writable ValuePattern (fallback to SendInput typing).");
         }
@@ -535,15 +569,19 @@ public sealed class UiAutomationEngine
         string? targetName,
         string? automationId,
         string? controlType = null,
-        bool allowInvoke = true)
+        bool allowInvoke = true, IntPtr expectedWindow = default, CancellationToken ct = default)
     {
         var hwnd = GetForegroundWindow();
-        if (hwnd == IntPtr.Zero || IsOwnProcessWindow(hwnd) || IsHungAppWindow(hwnd) || IsUiaCoolingDown(hwnd))
+        if (hwnd != IntPtr.Zero && UiaInFlightHwnds.ContainsKey(hwnd))
+            return (false, false, 0, 0, "UIA outcome uncertain: another lookup is still in flight.");
+        if (hwnd == IntPtr.Zero || (expectedWindow != IntPtr.Zero && expectedWindow != hwnd) ||
+            IsOwnProcessWindow(hwnd) || IsHungAppWindow(hwnd) || IsUiaCoolingDown(hwnd))
             return (false, false, 0, 0, "UIA unavailable or cooling down for foreground window.");
 
-        if (TryRunBoundedUia(hwnd, DefaultActionTimeoutMs, () => TryInvokeOrLocateCore(hwnd, targetName, automationId, controlType, allowInvoke), out var res))
+        long expiresAt = Environment.TickCount64 + DefaultActionTimeoutMs;
+        if (TryRunBoundedUia(hwnd, DefaultActionTimeoutMs, () => TryInvokeOrLocateCore(hwnd, targetName, automationId, controlType, allowInvoke, expiresAt, ct), out var res))
             return res;
-        return (false, false, 0, 0, $"UIA lookup timed out after {DefaultActionTimeoutMs}ms.");
+        return (false, false, 0, 0, $"UIA outcome uncertain: lookup exceeded {DefaultActionTimeoutMs}ms or another lookup is in flight.");
     }
 
     private (bool Invoked, bool FoundBounds, int CenterX, int CenterY, string Message) TryInvokeOrLocateCore(
@@ -551,7 +589,7 @@ public sealed class UiAutomationEngine
         string? targetName,
         string? automationId,
         string? controlType,
-        bool allowInvoke)
+        bool allowInvoke, long expiresAt, CancellationToken ct)
     {
         var el = FindControlInWindow(hwnd, targetName, automationId, controlType);
         if (el == null)
@@ -563,26 +601,33 @@ public sealed class UiAutomationEngine
             {
                 if (el.TryGetCurrentPattern(InvokePattern.Pattern, out object invObj) && invObj is InvokePattern invoke)
                 {
+                    EnsureCurrentUiaTarget(hwnd, expiresAt, ct);
                     invoke.Invoke();
                     return (true, false, 0, 0, $"UIA Invoke succeeded on '{targetName ?? el.Current.Name}'.");
                 }
                 if (el.TryGetCurrentPattern(TogglePattern.Pattern, out object togObj) && togObj is TogglePattern toggle)
                 {
+                    EnsureCurrentUiaTarget(hwnd, expiresAt, ct);
                     toggle.Toggle();
                     return (true, false, 0, 0, $"UIA Toggle succeeded on '{el.Current.Name}'.");
                 }
                 if (el.TryGetCurrentPattern(SelectionItemPattern.Pattern, out object selObj) && selObj is SelectionItemPattern sel)
                 {
+                    EnsureCurrentUiaTarget(hwnd, expiresAt, ct);
                     sel.Select();
                     return (true, false, 0, 0, $"UIA Select succeeded on '{el.Current.Name}'.");
                 }
                 if (el.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out object expObj) && expObj is ExpandCollapsePattern exp)
                 {
+                    EnsureCurrentUiaTarget(hwnd, expiresAt, ct);
                     exp.Expand();
                     return (true, false, 0, 0, $"UIA Expand succeeded on '{el.Current.Name}'.");
                 }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                return (false, false, 0, 0, $"UIA outcome uncertain: {ex.Message}");
+            }
         }
 
         try

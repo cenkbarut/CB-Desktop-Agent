@@ -55,7 +55,7 @@ public sealed class TrayIconService : IDisposable
         _menu.Items.Add(_mExit);
 
         var v = typeof(TrayIconService).Assembly.GetName().Version;
-        var ver = v != null ? $"{v.Major}.{v.Minor}.{Math.Max(0, v.Build)}" : "2.3.3";
+        var ver = v != null ? $"{v.Major}.{v.Minor}.{Math.Max(0, v.Build)}" : "2.3.4";
         _notifyIcon = new NotifyIcon
         {
             Icon = appIcon ?? SystemIcons.Application,

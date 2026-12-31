@@ -1,9 +1,15 @@
-# CB Desktop Agent v2.3.3
+# CB Desktop Agent v2.3.4
 
 **Developed by Cenk Barut**  
 Target Platform: Windows 10 (Build 19041+) & Windows 11 x64 (.NET 10 / WPF)
 
 Modern, multilingual, economical, adaptive Windows AI Computer Use Agent powered by your own OpenAI API key (BYOK), with **text-only animated streaming responses** (AI voice output / TTS permanently disabled).
+
+## v2.3.4
+
+This release strengthens foreground and UI Automation checks, lets voice interruptions reach an active task, and keeps file evidence visible across model turns. Independent public sources can be read concurrently. Silent uninstall preserves the local profile.
+
+[Release notes](docs/RELEASE_NOTES_V234.md) · [Windows installer and SHA-256](https://github.com/cenkbarut/CB-Desktop-Agent/releases/tag/v2.3.4)
 
 ## What's New in v2.3.3 (Data Integrity, Transparent Cancelled-Call Cost Accounting, Safe UAC Auto-Resume, GoalContract & Evidence Verification, 3D Pointer-Lock Adaptation & Responsive HUD)
 

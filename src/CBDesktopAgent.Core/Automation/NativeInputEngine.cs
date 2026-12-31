@@ -466,7 +466,8 @@ public sealed class NativeInputEngine
     internal static List<(ushort Vk, bool Shift, bool UseUnicode, char RawChar)> PlanKeystrokes(
         string text,
         Func<char, short>? vkScanner = null,
-        bool capsLockOn = false)
+        bool capsLockOn = false,
+        bool literalTabs = false)
     {
         var plan = new List<(ushort Vk, bool Shift, bool UseUnicode, char RawChar)>(text.Length);
         if (string.IsNullOrEmpty(text)) return plan;
@@ -483,7 +484,9 @@ public sealed class NativeInputEngine
             }
             if (ch is '\n' or '\t')
             {
-                plan.Add((ch == '\n' ? (ushort)0x0D : (ushort)0x09, false, false, ch));
+                // In text mode a TSV delimiter must arrive as text, not change the focused control.
+                plan.Add(ch == '\t' && literalTabs ? ((ushort)0, false, true, ch) :
+                    (ch == '\n' ? (ushort)0x0D : (ushort)0x09, false, false, ch));
                 continue;
             }
             if (ch < 0x20)
@@ -592,7 +595,7 @@ public sealed class NativeInputEngine
         IntPtr hkl = GetKeyboardLayout(fgThread);
         if (hkl == IntPtr.Zero) hkl = GetKeyboardLayout(0);
         bool capsLockOn = (GetKeyState(0x14) & 1) != 0;
-        var plan = PlanKeystrokes(text, ch => VkKeyScanEx(ch, hkl), capsLockOn);
+        var plan = PlanKeystrokes(text, ch => VkKeyScanEx(ch, hkl), capsLockOn, literalTabs: !forceKeystrokes);
         if (plan.Count == 0) return;
 
         // Adaptive clipboard-free SendInput pacing:
@@ -640,7 +643,7 @@ public sealed class NativeInputEngine
             var step = plan[idx];
             bool hasMore = idx + 1 < plan.Count;
 
-            if (step.RawChar is '\n' or '\t')
+            if ((step.RawChar is '\n' or '\t') && !step.UseUnicode)
             {
                 ushort keyVk = step.RawChar == '\n' ? (ushort)0x0D : (ushort)0x09;
                 ushort keyScan = MapScanCode(keyVk, hkl);
